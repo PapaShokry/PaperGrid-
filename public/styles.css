@@ -374,3 +374,4 @@ textarea.field-input { min-height: 66px; resize: vertical; line-height: 1.5; }
 .chart-card .icon-btn.tiny { opacity: .6; }
 .chart-card:hover .icon-btn.tiny { opacity: 1; }
 .modal details > summary { padding: 4px 0; }
+.topbar-tools { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
