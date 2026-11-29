@@ -597,12 +597,16 @@ function createApp(store, jobs, indexer, watcher, options) {
   library.register({ route, sendJson, sendError, readBody, store, jobs, indexer, watcher, util, files, broadcast });
   routes12.register({ route, sendJson, sendError, readBody, store, jobs, indexer, watcher, broadcast, runDocsQuery, logAsk, opts, util, applyDocPatch, reminders, automation, routes });
 
+  require('./routes15').register({ route, sendJson, readBody, store, jobs, files, broadcast });
+  require('./agent').register({ route, sendJson, readBody, store, jobs, indexer, watcher, automation, files, opts, getPort: () => (opts.getPort ? opts.getPort() : null) });
+
   // ---------- static files ----------
   const STATIC = {
     '/': 'index.html',
     '/index.html': 'index.html',
     '/app.js': 'app.js',
     '/v12.js': 'v12.js',
+    '/v15.js': 'v15.js',
     '/styles.css': 'styles.css',
     '/favicon.svg': 'favicon.svg'
   };

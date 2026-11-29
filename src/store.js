@@ -67,6 +67,8 @@ const DEFAULT_SETTINGS = {
   versioning: { enabled: true, maxVersions: 30, maxFileMB: 100 },
   reminders: { enabled: true, leadDays: [30, 7, 1], desktop: true },
   api: { tokens: [] },
+  agent: { enabled: false, allowWrite: false, tokenHash: '', tokenPrefix: '', createdAt: null, lastUsedAt: null },
+  ollama: { host: '' },
   backup: { dir: '', auto: false, everyHours: 24, keep: 14, includeText: true, includeSecrets: false, lastBackupAt: null, lastError: null },
   drive: { clientId: '', clientSecret: '', refreshToken: '', folderId: '', folderName: 'PaperGrid Backups', auto: false, lastBackupAt: null, lastError: null },
   theme: 'light'
@@ -158,7 +160,7 @@ class Store {
       this.db.settings.ai = Object.assign({}, DEFAULT_SETTINGS.ai, (loaded.settings || {}).ai || {});
       this.db.settings.vlm = Object.assign({}, DEFAULT_SETTINGS.vlm, (loaded.settings || {}).vlm || {});
       this.db.settings.embed = Object.assign({}, DEFAULT_SETTINGS.embed, (loaded.settings || {}).embed || {});
-      for (const k of ['autoArrange', 'naming', 'versioning', 'reminders', 'api', 'backup', 'drive']) {
+      for (const k of ['autoArrange', 'naming', 'versioning', 'reminders', 'api', 'backup', 'drive', 'agent', 'ollama']) {
         this.db.settings[k] = Object.assign({}, DEFAULT_SETTINGS[k], (loaded.settings || {})[k] || {});
       }
       for (const k of ['rules', 'charts', 'webhooks', 'askHistory']) if (!Array.isArray(this.db[k])) this.db[k] = [];

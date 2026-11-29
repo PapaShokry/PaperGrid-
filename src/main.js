@@ -113,7 +113,8 @@ async function startServer(opts) {
   const indexer = new Indexer(store, jobs);
   const watcher = new Watcher(store, indexer, (msg) => { if (!opts.quiet) console.log(msg); });
   const log = opts.quiet ? null : (line) => console.log(line);
-  const server = createApp(store, jobs, indexer, watcher, { version: VERSION, log });
+  let livePort = null;
+  const server = createApp(store, jobs, indexer, watcher, { version: VERSION, log, getPort: () => livePort });
 
   const preferred = Number(opts.port || store.db.settings.port || 8737);
   let port = null;
@@ -129,6 +130,7 @@ async function startServer(opts) {
   }
   if (!port) throw lastError || new Error('Could not find a free port');
 
+  livePort = port;
   const url = 'http://127.0.0.1:' + port + '/';
   writeServerInfo(dataDir, { pid: process.pid, port, url, startedAt: new Date().toISOString() });
 
