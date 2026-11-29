@@ -5,7 +5,7 @@
 //      kept running in the tray so watched folders stay indexed,
 //   3. the window (renderer), created on demand and fully released when you close it.
 // A splash screen shows immediately while the engine starts.
-const { app, BrowserWindow, Menu, Tray, shell, nativeImage, dialog, utilityProcess } = require('electron');
+const { app, BrowserWindow, Menu, Tray, shell, nativeImage, dialog, utilityProcess, ipcMain } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -118,7 +118,8 @@ function createWindow() {
   const opts = Object.assign({
     width: 1360, height: 860, minWidth: 900, minHeight: 600,
     title: 'PaperGrid', backgroundColor: '#ffffff', show: false,
-    icon: iconPath(), autoHideMenuBar: true
+    icon: iconPath(), autoHideMenuBar: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.js') }
   }, st.bounds || {});
   win = new BrowserWindow(opts);
   Menu.setApplicationMenu(null);
@@ -268,6 +269,10 @@ async function boot() {
   buildTray();
 
   updater = createUpdater();
+  ipcMain.handle('pg:update-state', () => (updater ? updater.publicState() : null));
+  ipcMain.handle('pg:update-check', async () => { if (updater) await updater.check('inapp'); return updater ? updater.publicState() : null; });
+  ipcMain.handle('pg:update-install', () => { if (updater) updater.install(); });
+  ipcMain.handle('pg:update-download', () => { if (updater) updater.openDownload(); });
   const st = () => loadState().autoUpdate !== false;
   setTimeout(() => { if (st()) updater.check(false); }, 30 * 1000).unref();
   setInterval(() => { if (st()) updater.check(false); }, 6 * 60 * 60 * 1000).unref();
@@ -291,6 +296,10 @@ function createUpdater() {
   return make({
     getWindow: () => win,
     beforeInstall: () => { killEngineNow(); },
-    onState: () => { try { if (tray) tray.setContextMenu(buildMenu()); } catch (e) { /* ignore */ } }
+    windowOpen: () => win && !win.isDestroyed() && win.isVisible(),
+    onState: () => {
+      try { if (tray) tray.setContextMenu(buildMenu()); } catch (e) { /* ignore */ }
+      try { if (win && !win.isDestroyed() && updater) win.webContents.send('pg:update-state', updater.publicState()); } catch (e) { /* ignore */ }
+    }
   });
 }

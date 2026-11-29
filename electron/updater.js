@@ -11,7 +11,8 @@ const OWNER = 'PapaShokry';
 const REPO = 'PaperGrid-';
 const RELEASES = 'https://github.com/' + OWNER + '/' + REPO + '/releases/latest';
 
-function createUpdater({ getWindow, beforeInstall, onState }) {
+function createUpdater({ getWindow, beforeInstall, onState, windowOpen }) {
+  const inappOpen = () => { try { return !!(windowOpen && windowOpen()); } catch (e) { return false; } };
   let au = null;
   let manual = false;
   let state = { status: 'idle', version: null };
@@ -33,12 +34,14 @@ function createUpdater({ getWindow, beforeInstall, onState }) {
         set({ status: 'downloading', version: info.version });
         note('PaperGrid update', 'Downloading version ' + info.version + ' in the background.');
       });
+      au.on('download-progress', (pr) => set({ status: 'downloading', percent: Math.round(pr.percent || 0) }));
       au.on('update-not-available', () => {
         set({ status: 'current' });
-        if (manual) { manual = false; dialog.showMessageBox(parentOpts(), { type: 'info', title: 'PaperGrid', message: 'You are on the latest version (' + app.getVersion() + ').' }); }
+        if (manual === true) { manual = false; dialog.showMessageBox(parentOpts(), { type: 'info', title: 'PaperGrid', message: 'You are on the latest version (' + app.getVersion() + ').' }); }
       });
       au.on('update-downloaded', (info) => {
         set({ status: 'ready', version: info.version });
+        if (inappOpen()) return;
         dialog.showMessageBox(parentOpts(), {
           type: 'question', title: 'PaperGrid update',
           message: 'PaperGrid ' + info.version + ' is ready to install.',
@@ -48,7 +51,7 @@ function createUpdater({ getWindow, beforeInstall, onState }) {
       });
       au.on('error', (err) => {
         set({ status: 'error', error: String((err && err.message) || err) });
-        if (manual) { manual = false; dialog.showErrorBox('PaperGrid update', 'Could not check for updates.\n' + String((err && err.message) || err)); }
+        if (manual === true) { manual = false; dialog.showErrorBox('PaperGrid update', 'Could not check for updates.\n' + String((err && err.message) || err)); }
       });
     } catch (e) { au = null; }
   }
@@ -68,6 +71,7 @@ function createUpdater({ getWindow, beforeInstall, onState }) {
       const latest = String(rel.tag_name || '').replace(/^v/i, '');
       if (isNewer(latest, app.getVersion())) {
         set({ status: 'available', version: latest });
+        if (userInitiated === 'inapp') return;
         const r = await dialog.showMessageBox(parentOpts(), {
           type: 'info', title: 'PaperGrid update', message: 'PaperGrid ' + latest + ' is available (you have ' + app.getVersion() + ').',
           detail: portable ? 'The portable build cannot update itself. Download the new one from GitHub.' : 'Download it from GitHub.',
@@ -76,21 +80,24 @@ function createUpdater({ getWindow, beforeInstall, onState }) {
         if (r.response === 0) shell.openExternal(rel.html_url || RELEASES);
       } else {
         set({ status: 'current' });
-        if (userInitiated) dialog.showMessageBox(parentOpts(), { type: 'info', title: 'PaperGrid', message: 'You are on the latest version (' + app.getVersion() + ').' });
+        if (userInitiated === true) dialog.showMessageBox(parentOpts(), { type: 'info', title: 'PaperGrid', message: 'You are on the latest version (' + app.getVersion() + ').' });
       }
     } catch (err) {
       set({ status: 'error', error: String((err && err.message) || err) });
-      if (userInitiated) dialog.showErrorBox('PaperGrid update', 'Could not check for updates.\n' + String((err && err.message) || err));
+      if (userInitiated === true) dialog.showErrorBox('PaperGrid update', 'Could not check for updates.\n' + String((err && err.message) || err));
     }
   }
 
   function check(userInitiated) {
     if (state.status === 'ready' && au) { install(); return; }
-    if (au) { manual = !!userInitiated; return au.checkForUpdates().catch(() => {}); }
+    if (au) { manual = userInitiated === true; return au.checkForUpdates().catch(() => {}); }
     return checkRelease(userInitiated);
   }
 
-  return { check, getState: () => state, mode: au ? 'auto' : 'manual' };
+  function publicState() {
+    return Object.assign({}, state, { current: app.getVersion(), mode: au ? 'auto' : 'manual', portable });
+  }
+  return { check, install: () => { if (au && state.status === 'ready') install(); }, getState: () => state, publicState, mode: au ? 'auto' : 'manual', openDownload: () => shell.openExternal(RELEASES) };
 }
 
 module.exports = { createUpdater };

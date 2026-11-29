@@ -491,3 +491,71 @@
   }
   start();
 })();
+
+// ---------- app updates (desktop app only) ----------
+(function () {
+  const U = window.papergridUpdate;
+  if (!U) return; // plain browser or server build: no updater
+  let st = null;
+  const subs = [];
+  function describe(s) {
+    if (!s) return { text: '', btn: null };
+    const v = s.version ? ' ' + s.version : '';
+    switch (s.status) {
+      case 'checking': return { text: 'Checking for updates...', btn: null };
+      case 'downloading': return { text: 'Downloading PaperGrid' + v + (s.percent ? ' (' + s.percent + '%)' : '...'), btn: null, pct: s.percent || 0 };
+      case 'ready': return { text: 'PaperGrid' + v + ' is ready. Restart to install it.', btn: { label: 'Restart and update', act: 'install' }, kind: 'ready' };
+      case 'available': return { text: 'PaperGrid' + v + ' is available (you have ' + s.current + ').', btn: { label: 'Download', act: 'download' }, kind: 'new' };
+      case 'current': return { text: 'You are on the latest version (' + s.current + ').', btn: { label: 'Check again', act: 'check' } };
+      case 'error': return { text: 'Could not check for updates: ' + (s.error || 'unknown error'), btn: { label: 'Try again', act: 'check' }, kind: 'error' };
+      default: return { text: 'Version ' + (s.current || '') + '.', btn: { label: 'Check for updates', act: 'check' } };
+    }
+  }
+  async function act(a) {
+    if (a === 'install') return U.install();
+    if (a === 'download') return U.openDownload();
+    st = await U.check(); render();
+  }
+  function render() {
+    const d = describe(st);
+    const banner = document.getElementById('updBanner');
+    if (banner) {
+      const show = st && ['downloading', 'ready', 'available'].includes(st.status);
+      banner.hidden = !show;
+      banner.className = 'upd-banner ' + (d.kind || '');
+      banner.innerHTML = '<span class="upd-msg"></span>' + (d.pct !== undefined ? '<span class="upd-bar"><i style="width:' + d.pct + '%"></i></span>' : '') + (d.btn && show ? '<button class="primary-btn" data-act="' + d.btn.act + '">' + d.btn.label + '</button>' : '');
+      banner.querySelector('.upd-msg').textContent = d.text;
+    }
+    const vb = document.getElementById('verBtn');
+    if (vb && st) {
+      vb.hidden = false;
+      document.getElementById('verNum').textContent = st.current;
+      document.getElementById('verDot').hidden = !['available', 'downloading', 'ready'].includes(st.status);
+    }
+    subs.forEach((f) => f());
+  }
+  window.pgUpdateBind = function (box) {
+    if (!box) return;
+    const draw = () => {
+      const d = describe(st);
+      box.innerHTML = '<span class="upd-line"></span>' + (d.btn ? '<button class="ghost-btn" data-act="' + d.btn.act + '">' + d.btn.label + '</button>' : '');
+      box.querySelector('.upd-line').textContent = d.text + (st && st.portable ? ' (Portable build: updates are downloaded manually.)' : '');
+    };
+    box.addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) act(b.dataset.act); });
+    subs.push(() => { if (box.isConnected) draw(); });
+    draw();
+  };
+  function mount() {
+    const main = document.querySelector('.main');
+    if (main && !document.getElementById('updBanner')) {
+      const b = document.createElement('div'); b.id = 'updBanner'; b.hidden = true;
+      b.addEventListener('click', (e) => { const x = e.target.closest('[data-act]'); if (x) act(x.dataset.act); });
+      main.insertBefore(b, main.firstChild);
+    }
+    const vb = document.getElementById('verBtn');
+    if (vb) vb.addEventListener('click', () => { if (typeof openSettingsModal === 'function') openSettingsModal(); });
+    U.onState((s) => { st = s; render(); });
+    U.getState().then((s) => { st = s; render(); });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount); else mount();
+})();

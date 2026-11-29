@@ -1337,6 +1337,7 @@ function openSettingsModal() {
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button class="ghost-btn" id="libCheck">Count files on disk</button><button class="ghost-btn" id="libPurge">Remove missing entries</button><button class="ghost-btn" id="libRebuild">Rebuild index</button><button class="ghost-btn" id="libReset" style="color:#c0392b">Reset everything</button></div>' +
       '<div id="libConfirm"></div>' +
       '<div class="section-title">About</div>' +
+      '<div id="updBox" class="upd-box"></div>' +
       '<dl class="meta-list"><dt>Version</dt><dd>' + esc(state.boot.version) + '</dd><dt>Data folder</dt><dd>' + esc(state.boot.dataDir) + '</dd><dt>Platform</dt><dd>' + esc(state.boot.platform) + '</dd></dl>',
     footer: '<button class="ghost-btn" id="testVlm">Test vision</button><button class="ghost-btn" id="testEmb">Test embeddings</button><button class="ghost-btn" id="buildIndex">Build semantic index</button><button class="ghost-btn" id="testAi">Test AI</button><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="saveSettings">Save</button>'
   });
@@ -1356,6 +1357,7 @@ function openSettingsModal() {
     catch (err) { $('#libBox', wrap).textContent = err.message; }
   }
   loadHealth(false);
+  if (window.pgUpdateBind) window.pgUpdateBind($('#updBox', wrap));
   $('#libCheck', wrap).addEventListener('click', () => { $('#libBox', wrap).textContent = 'Counting files…'; loadHealth(true); });
   $('#libPurge', wrap).addEventListener('click', async () => {
     try {

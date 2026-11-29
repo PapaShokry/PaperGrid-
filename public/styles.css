@@ -375,3 +375,14 @@ textarea.field-input { min-height: 66px; resize: vertical; line-height: 1.5; }
 .chart-card:hover .icon-btn.tiny { opacity: 1; }
 .modal details > summary { padding: 4px 0; }
 .topbar-tools { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+
+.upd-banner { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: #e8f1ff; color: #17408b; border-bottom: 1px solid #bcd3f7; font-size: 13px; }
+.upd-banner[hidden] { display: none; }
+.upd-banner .upd-msg { flex: 1; }
+.upd-banner.ready { background: #e6f6ea; color: #17602f; border-color: #b6e2c3; }
+.upd-banner.error { background: #fdecea; color: #8a2a1f; border-color: #f2c0ba; }
+.upd-bar { width: 120px; height: 6px; border-radius: 3px; background: rgba(0,0,0,.12); overflow: hidden; }
+.upd-bar i { display: block; height: 100%; background: currentColor; width: 0; transition: width .3s; }
+.ver-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e0452c; margin-left: 6px; }
+.upd-box { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0 10px; }
+.upd-box .upd-line { font-size: 13px; }
