@@ -103,6 +103,8 @@ async function embedTexts(settings, texts) {
   return data.map((d) => normalizeVec(d.embedding));
 }
 
+const IDLE_UNLOAD_MS = 10 * 60 * 1000;
+
 class Embedder {
   constructor(store, getSettings) {
     this.store = store;
@@ -122,7 +124,25 @@ class Embedder {
 
   _file(id) { return path.join(this.dir, id + '.json'); }
 
+  // Vectors are only held in memory while semantic search or Ask is in use. After
+  // IDLE_UNLOAD_MS without use they are dropped and re-read from disk on demand.
+  _touch() {
+    this.lastUse = Date.now();
+    if (this._timer) return;
+    this._timer = setInterval(() => this.unloadIfIdle(), 60 * 1000);
+    if (this._timer.unref) this._timer.unref();
+  }
+
+  unloadIfIdle(now) {
+    if (!this.loaded || this.working || this.queue.length) return false;
+    if ((now || Date.now()) - (this.lastUse || 0) < IDLE_UNLOAD_MS) return false;
+    this.mem = new Map();
+    this.loaded = false;
+    return true;
+  }
+
   _load() {
+    this._touch();
     if (this.loaded) return;
     this.loaded = true;
     try { fs.mkdirSync(this.dir, { recursive: true }); } catch (e) { return; }

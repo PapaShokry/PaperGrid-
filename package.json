@@ -1,6 +1,6 @@
 {
   "name": "papergrid",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "PaperGrid - an Airtable-style local document manager with Paperless-ngx style indexing, pluggable OCR and AI summaries",
   "main": "src/main.js",
@@ -20,7 +20,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@hyzyla/pdfium": "3.0.0"
+    "@hyzyla/pdfium": "3.0.0",
+    "electron-updater": "^6.6.2"
   },
   "devDependencies": {
     "@yao-pkg/pkg": "^5.16.1",
@@ -76,7 +77,14 @@
     },
     "portable": {
       "artifactName": "PaperGrid-Portable-${version}.exe"
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "PapaShokry",
+        "repo": "PaperGrid-"
+      }
+    ]
   },
   "author": "PapaShokry"
 }

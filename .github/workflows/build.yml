@@ -47,6 +47,12 @@ jobs:
       - run: npm ci
       - name: Build installer and portable app
         run: npm run dist:desktop
+      - name: Check the update manifest exists
+        shell: pwsh
+        run: |
+          Get-ChildItem dist-desktop | Select-Object Name, Length
+          if (-not (Test-Path dist-desktop\latest.yml)) { Write-Host "latest.yml missing"; exit 1 }
+          Get-Content dist-desktop\latest.yml
       - name: Self test the packaged desktop app
         shell: pwsh
         run: |
@@ -59,6 +65,7 @@ jobs:
           path: |
             dist-desktop/PaperGrid-Setup-*.exe
             dist-desktop/PaperGrid-Portable-*.exe
+            dist-desktop/latest.yml
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
@@ -66,3 +73,5 @@ jobs:
           files: |
             dist-desktop/PaperGrid-Setup-*.exe
             dist-desktop/PaperGrid-Portable-*.exe
+            dist-desktop/latest.yml
+            dist-desktop/PaperGrid-Setup-*.exe.blockmap

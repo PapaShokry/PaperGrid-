@@ -1,15 +1,38 @@
 'use strict';
-// PaperGrid desktop shell: a real window, tray icon and installer around the same
-// local server. The server still binds to 127.0.0.1 only; the window just shows it.
-const { app, BrowserWindow, Menu, Tray, shell, nativeImage, dialog } = require('electron');
+// PaperGrid desktop shell. Three separate pieces so memory is split sensibly:
+//   1. this small main process (tray, updates, window management),
+//   2. the engine in its own process (indexing, search, watchers), always light and
+//      kept running in the tray so watched folders stay indexed,
+//   3. the window (renderer), created on demand and fully released when you close it.
+// A splash screen shows immediately while the engine starts.
+const { app, BrowserWindow, Menu, Tray, shell, nativeImage, dialog, utilityProcess } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
 const isSelftest = process.argv.includes('--selftest');
+
+function settingsFile() { return path.join(app.getPath('userData'), 'window.json'); }
+function loadState() { try { return JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); } catch (e) { return {}; } }
+function patchState(p) {
+  try { fs.writeFileSync(settingsFile(), JSON.stringify(Object.assign({}, loadState(), p))); } catch (e) { /* ignore */ }
+}
+
+// Low memory mode (default on): no GPU process and a smaller JS heap in the window.
+// Costs a little smoothness on big animations; the grid and charts are unaffected.
+const lowMemory = loadState().lowMemory !== false;
+if (lowMemory && !isSelftest) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('js-flags', '--max-old-space-size=512');
+}
+
 let win = null;
+let splash = null;
 let tray = null;
-let running = null;
+let engine = null;
+let engineInfo = null;
+let enginePromise = null;
 let quitting = false;
+let updater = null;
 
 const gotLock = isSelftest ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -22,29 +45,68 @@ if (!gotLock) {
   });
 }
 
-function iconPath() {
-  return path.join(__dirname, '..', 'build', 'icon.png');
+function iconPath() { return path.join(__dirname, '..', 'build', 'icon.png'); }
+
+// ---------- splash ----------
+function showSplash() {
+  splash = new BrowserWindow({
+    width: 420, height: 270, frame: false, resizable: false, movable: true, transparent: true,
+    skipTaskbar: false, alwaysOnTop: false, show: false, icon: iconPath(), title: 'PaperGrid',
+    webPreferences: { backgroundThrottling: false }
+  });
+  splash.once('ready-to-show', () => { if (splash && !splash.isDestroyed()) { splash.show(); splash.webContents.executeJavaScript('setVersion(' + JSON.stringify('v' + app.getVersion()) + ')').catch(() => {}); } });
+  splash.loadFile(path.join(__dirname, 'splash.html'));
+  splash.on('closed', () => { splash = null; });
+}
+function splashStatus(text) {
+  if (splash && !splash.isDestroyed()) splash.webContents.executeJavaScript('setStatus(' + JSON.stringify(text) + ')').catch(() => {});
+}
+function closeSplash() { if (splash && !splash.isDestroyed()) splash.close(); splash = null; }
+
+// ---------- engine process ----------
+function startEngine() {
+  if (enginePromise) return enginePromise;
+  enginePromise = new Promise((resolve, reject) => {
+    engine = utilityProcess.fork(path.join(__dirname, '..', 'src', 'engine.js'), [], {
+      serviceName: 'PaperGrid engine', stdio: 'ignore', execArgv: ['--max-old-space-size=1024']
+    });
+    let settled = false;
+    engine.on('message', (m) => {
+      if (!m) return;
+      if (m.type === 'alive') engine.postMessage({ type: 'start', options: {} });
+      else if (m.type === 'status') splashStatus(m.text);
+      else if (m.type === 'ready') { engineInfo = m; settled = true; resolve(m); }
+      else if (m.type === 'error' && !settled) { settled = true; reject(new Error(m.message)); }
+    });
+    engine.on('exit', (code) => {
+      engine = null; enginePromise = null;
+      if (!settled) { settled = true; reject(new Error('The engine stopped (exit code ' + code + ')')); return; }
+      if (!quitting) {
+        // The engine died while running: bring it back, then reload the window.
+        engineInfo = null;
+        startEngine().then(() => { if (win && !win.isDestroyed()) win.loadURL(engineInfo.url); }).catch(() => {});
+      }
+    });
+  });
+  return enginePromise;
 }
 
-function settingsFile() {
-  return path.join(app.getPath('userData'), 'window.json');
+function stopEngine() {
+  const e = engine;
+  if (!e) return;
+  try { e.postMessage({ type: 'quit' }); } catch (err) { /* ignore */ }
+  setTimeout(() => { try { e.kill(); } catch (err) { /* ignore */ } }, 2500).unref();
+}
+function killEngineNow() {
+  quitting = true;
+  try { if (engine) engine.postMessage({ type: 'quit' }); } catch (e) { /* ignore */ }
+  const e = engine;
+  setTimeout(() => { try { if (e) e.kill(); } catch (err) { /* ignore */ } }, 400);
 }
 
-function loadWindowState() {
-  try { return JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); } catch (e) { return {}; }
-}
-
-function saveWindowState() {
-  if (!win || win.isDestroyed()) return;
-  try {
-    const prev = loadWindowState();
-    const state = Object.assign({}, prev, { maximized: win.isMaximized() });
-    if (!win.isMaximized() && !win.isMinimized()) state.bounds = win.getBounds();
-    fs.writeFileSync(settingsFile(), JSON.stringify(state));
-  } catch (e) { /* ignore */ }
-}
-
+// ---------- main window ----------
 function showWindow() {
+  if (!engineInfo) return;
   if (!win || win.isDestroyed()) return createWindow();
   if (win.isMinimized()) win.restore();
   win.show();
@@ -52,20 +114,20 @@ function showWindow() {
 }
 
 function createWindow() {
-  const state = loadWindowState();
+  const st = loadState();
   const opts = Object.assign({
     width: 1360, height: 860, minWidth: 900, minHeight: 600,
     title: 'PaperGrid', backgroundColor: '#ffffff', show: false,
     icon: iconPath(), autoHideMenuBar: true
-  }, state.bounds || {});
+  }, st.bounds || {});
   win = new BrowserWindow(opts);
   Menu.setApplicationMenu(null);
-  if (state.maximized) win.maximize();
-  win.once('ready-to-show', () => win.show());
-  win.loadURL(running.url);
+  if (st.maximized) win.maximize();
+  win.once('ready-to-show', () => { win.show(); closeSplash(); });
+  win.loadURL(engineInfo.url);
 
-  // Links to other sites open in the normal browser, never inside the app window.
-  const isInternal = (u) => u.startsWith(running.url.replace(/\/$/, ''));
+  const base = engineInfo.url.replace(/\/$/, '');
+  const isInternal = (u) => u.startsWith(base);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (!isInternal(url)) shell.openExternal(url);
     return { action: isInternal(url) ? 'allow' : 'deny' };
@@ -74,24 +136,73 @@ function createWindow() {
     if (!isInternal(url)) { e.preventDefault(); shell.openExternal(url); }
   });
   win.webContents.on('did-fail-load', (e, code, desc, url, isMain) => {
-    if (isMain && code !== -3) setTimeout(() => { if (win && !win.isDestroyed()) win.loadURL(running.url); }, 1500);
+    if (isMain && code !== -3) setTimeout(() => { if (win && !win.isDestroyed() && engineInfo) win.loadURL(engineInfo.url); }, 1500);
   });
   win.webContents.on('page-title-updated', (e) => e.preventDefault());
 
-  win.on('close', (e) => {
-    saveWindowState();
-    if (!quitting && tray) { e.preventDefault(); win.hide(); }
+  // Closing the window really closes it, which releases the window's memory. The engine
+  // and tray keep running so watched folders stay indexed.
+  win.on('close', () => {
+    try {
+      const s = { maximized: win.isMaximized() };
+      if (!win.isMaximized() && !win.isMinimized()) s.bounds = win.getBounds();
+      patchState(s);
+    } catch (e) { /* ignore */ }
+    if (!quitting && !loadState().trayHintShown) {
+      patchState({ trayHintShown: true });
+      try { if (tray && tray.displayBalloon) tray.displayBalloon({ title: 'PaperGrid is still running', content: 'It keeps your watched folders indexed from the tray. Right-click the icon to quit.' }); } catch (e) { /* ignore */ }
+    }
   });
   win.on('closed', () => { win = null; });
 }
 
-function buildTray() {
-  const img = nativeImage.createFromPath(iconPath()).resize({ width: 16, height: 16 });
-  tray = new Tray(img);
-  tray.setToolTip('PaperGrid');
-  const menu = () => Menu.buildFromTemplate([
+// ---------- tray ----------
+function mb(kb) { return Math.round(kb / 1024) + ' MB'; }
+function memoryLines() {
+  const lines = [];
+  try {
+    const m = app.getAppMetrics();
+    let win_ = 0; let eng = 0; let shell_ = 0;
+    for (const p of m) {
+      const kb = (p.memory && (p.memory.privateBytes || p.memory.workingSetSize)) || 0;
+      if (engine && p.pid === engine.pid) eng += kb;
+      else if (p.type === 'Browser') shell_ += kb;
+      else win_ += kb;
+    }
+    lines.push('Engine (indexing, search): ' + mb(eng));
+    lines.push('Window: ' + (win && !win.isDestroyed() ? mb(win_) : 'closed, 0 MB'));
+    lines.push('App shell: ' + mb(shell_));
+    lines.push('Total: ' + mb(eng + win_ + shell_));
+  } catch (e) { lines.push('Memory: unavailable'); }
+  return lines;
+}
+
+function updateLabel() {
+  const s = updater ? updater.getState() : { status: 'idle' };
+  if (s.status === 'ready') return 'Restart to install update ' + s.version;
+  if (s.status === 'downloading') return 'Downloading update ' + (s.version || '') + '...';
+  if (s.status === 'available') return 'Update ' + s.version + ' available';
+  return 'Check for updates';
+}
+
+function buildMenu() {
+  const st = loadState();
+  const mem = memoryLines().map((label) => ({ label, enabled: false }));
+  return Menu.buildFromTemplate([
     { label: 'Open PaperGrid', click: showWindow },
     { type: 'separator' },
+    ...mem,
+    {
+      label: 'Low memory mode (restarts PaperGrid)', type: 'checkbox', checked: st.lowMemory !== false,
+      click: (item) => { patchState({ lowMemory: item.checked }); app.relaunch(); app.quit(); }
+    },
+    { type: 'separator' },
+    { label: 'PaperGrid ' + app.getVersion(), enabled: false },
+    { label: updateLabel(), click: () => updater && updater.check(true) },
+    {
+      label: 'Check for updates automatically', type: 'checkbox', checked: st.autoUpdate !== false,
+      click: (item) => patchState({ autoUpdate: item.checked })
+    },
     {
       label: 'Start with Windows', type: 'checkbox',
       checked: app.getLoginItemSettings().openAtLogin,
@@ -100,32 +211,86 @@ function buildTray() {
     { type: 'separator' },
     { label: 'Quit PaperGrid (stops watching folders)', click: () => app.quit() }
   ]);
-  tray.setContextMenu(menu());
-  tray.on('click', showWindow);
-  tray.on('right-click', () => tray.setContextMenu(menu()));
 }
 
+function buildTray() {
+  const img = nativeImage.createFromPath(iconPath()).resize({ width: 16, height: 16 });
+  tray = new Tray(img);
+  tray.setToolTip('PaperGrid');
+  tray.setContextMenu(buildMenu());
+  tray.on('click', showWindow);
+  tray.on('right-click', () => tray.setContextMenu(buildMenu()));
+  tray.on('mouse-enter', () => { try { tray.setToolTip('PaperGrid - ' + memoryLines().slice(-1)[0]); } catch (e) { /* ignore */ } });
+}
+
+// ---------- boot ----------
 async function boot() {
-  const { startServer, VERSION } = require('../src/main');
   if (isSelftest) {
     const { runSelftest } = require('../src/selftest');
+    const { VERSION } = require('../src/main');
     const result = await runSelftest({ version: VERSION });
     console.log(JSON.stringify(result));
-    // Prove the window layer works too: create a hidden window and load a page.
     const probe = new BrowserWindow({ show: false });
     await probe.loadURL('data:text/html,<title>ok</title>');
     const title = probe.getTitle();
     console.log('electron window ok: ' + (title === 'ok'));
-    app.exit(result.ok && title === 'ok' ? 0 : 1);
+    // Prove the separate engine process starts, serves and stops.
+    let engineOk = false;
+    try {
+      const info = await startEngine();
+      const r = await fetch(info.url + 'api/health', { signal: AbortSignal.timeout(5000) });
+      engineOk = r.ok;
+    } catch (e) { console.log('engine error: ' + e.message); }
+    console.log('engine process ok: ' + engineOk);
+    quitting = true;
+    try { if (engine) engine.kill(); } catch (e) { /* ignore */ }
+    app.exit(result.ok && title === 'ok' && engineOk ? 0 : 1);
     return;
   }
-  running = await startServer({ open: false, quiet: true });
+
+  const hidden = process.argv.includes('--hidden');
+  const splashAt = Date.now();
+  if (!hidden) showSplash();
+  splashStatus('Starting the engine');
+  try {
+    await startEngine();
+  } catch (err) {
+    closeSplash();
+    dialog.showErrorBox('PaperGrid could not start', String((err && err.message) || err));
+    app.exit(1);
+    return;
+  }
+  splashStatus('Opening your window');
+  // Keep the splash up long enough to read, so it never flashes.
+  const minMs = Number(process.env.PAPERGRID_SPLASH_MS || 1200);
+  const left = minMs - (Date.now() - splashAt);
+  if (left > 0 && !hidden) await new Promise((r) => setTimeout(r, left));
   buildTray();
-  app.on('before-quit', () => {
+
+  updater = createUpdater();
+  const st = () => loadState().autoUpdate !== false;
+  setTimeout(() => { if (st()) updater.check(false); }, 30 * 1000).unref();
+  setInterval(() => { if (st()) updater.check(false); }, 6 * 60 * 60 * 1000).unref();
+
+  app.on('before-quit', (e) => {
+    if (quitting) return;
     quitting = true;
-    saveWindowState();
-    try { if (running && running.shutdown) running.shutdown(0); } catch (e) { /* ignore */ }
+    patchState({});
+    if (engine) {
+      e.preventDefault();
+      stopEngine();
+      setTimeout(() => app.exit(0), 900);
+    }
   });
   app.on('window-all-closed', () => { /* stay in the tray */ });
-  if (!process.argv.includes('--hidden')) createWindow();
+  if (!hidden) createWindow();
+}
+
+function createUpdater() {
+  const { createUpdater: make } = require('./updater');
+  return make({
+    getWindow: () => win,
+    beforeInstall: () => { killEngineNow(); },
+    onState: () => { try { if (tray) tray.setContextMenu(buildMenu()); } catch (e) { /* ignore */ } }
+  });
 }

@@ -154,6 +154,12 @@ See the Model guide in the app. Local: Qwen2.5-VL 3B for reading scans (3.2 GB, 
 
 PaperGrid is now a real desktop program: an installer, its own window, a tray icon and optional start with Windows. It is built with Electron and wraps the same local server, which still listens on 127.0.0.1 only. Build it yourself with `npm run dist:desktop` (on Windows).
 
+## New in 1.4
+
+- **Updates from GitHub.** The installed app checks the GitHub releases shortly after start and every 6 hours, downloads a newer version in the background and asks you to restart (or installs when you quit). Tray menu: *Check for updates* and an automatic-check switch. The portable build cannot replace itself, so it only tells you a newer release exists and opens the download page. The installer is unsigned, so Windows SmartScreen may warn on each new version.
+- **Loading screen.** A splash window shows immediately and stays until the main window is ready.
+- **Split resources.** The app is now three parts: a small shell, a separate engine process (indexing, search, folder watching) and the window. Closing the window really closes it and frees its memory; the engine keeps watching from the tray. Low memory mode (default on, tray menu) turns off the GPU process and caps the window's JavaScript heap. The tray menu lists memory per part. Semantic search vectors are loaded only while used and dropped after 10 idle minutes.
+
 ## Limits worth knowing
 
 - Scanned PDFs need an OCR engine; without one they are indexed with no text and marked *OCR pending*.

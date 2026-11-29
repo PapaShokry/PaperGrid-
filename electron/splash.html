@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>PaperGrid</title>
+<style>
+  html,body{margin:0;height:100%;background:transparent;font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden}
+  .card{box-sizing:border-box;height:100%;margin:0;border-radius:16px;background:#0f172a;color:#e2e8f0;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+    border:1px solid #1e293b;-webkit-app-region:drag}
+  .logo{width:64px;height:64px;border-radius:14px;background:linear-gradient(135deg,#2563eb,#7c3aed);
+    display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:12px;box-sizing:border-box;animation:pop .9s ease-in-out infinite alternate}
+  .logo i{background:#fff;border-radius:2px;opacity:.9}
+  h1{margin:0;font-size:20px;font-weight:600;letter-spacing:.3px}
+  #s{font-size:13px;color:#94a3b8;min-height:18px}
+  .bar{width:240px;height:5px;border-radius:3px;background:#1e293b;overflow:hidden}
+  .bar b{display:block;height:100%;width:35%;border-radius:3px;background:linear-gradient(90deg,#2563eb,#7c3aed);animation:run 1.2s ease-in-out infinite}
+  .v{position:absolute;bottom:10px;font-size:11px;color:#475569}
+  @keyframes run{0%{margin-left:-35%}100%{margin-left:100%}}
+  @keyframes pop{from{transform:scale(.94)}to{transform:scale(1.04)}}
+</style></head>
+<body><div class="card">
+  <div class="logo"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <h1>PaperGrid</h1>
+  <div class="bar"><b></b></div>
+  <div id="s">Starting</div>
+  <div class="v" id="v"></div>
+</div>
+<script>
+  function setStatus(t){document.getElementById('s').textContent=t}
+  function setVersion(t){document.getElementById('v').textContent=t}
+</script></body></html>
