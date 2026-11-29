@@ -12,6 +12,7 @@ const { spawn } = require('child_process');
 const automation = require('./automation');
 const reminders = require('./reminders');
 const routes12 = require('./routes12');
+const library = require('./library');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -593,6 +594,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     }, 150);
   });
 
+  library.register({ route, sendJson, sendError, readBody, store, jobs, indexer, watcher, util, files, broadcast });
   routes12.register({ route, sendJson, sendError, readBody, store, jobs, indexer, watcher, broadcast, runDocsQuery, logAsk, opts, util, applyDocPatch, reminders, automation, routes });
 
   // ---------- static files ----------

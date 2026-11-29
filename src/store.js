@@ -120,6 +120,11 @@ function emptyDoc() {
   };
 }
 
+function pathKey(p) {
+  const r = path.resolve(String(p));
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
 class Store {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -164,7 +169,7 @@ class Store {
     for (const doc of this.db.documents || []) {
       const d = Object.assign(emptyDoc(), doc);
       this.docs.set(d.id, d);
-      if (d.path) this.byPath.set(d.path, d.id);
+      if (d.path) this.byPath.set(pathKey(d.path), d.id);
     }
     this.reindexAll();
     return this;
@@ -247,7 +252,7 @@ class Store {
   }
 
   getByPath(p) {
-    const id = this.byPath.get(path.resolve(p));
+    const id = this.byPath.get(pathKey(p));
     return id ? this.docs.get(id) : null;
   }
 
@@ -259,9 +264,9 @@ class Store {
     doc.updatedAt = util.nowIso();
     doc.ocr = Object.assign({ status: 'pending', engine: null, at: null, error: null }, doc.ocr || {});
     doc.ai = Object.assign({ summaryAt: null, enrichAt: null, model: null, error: null }, doc.ai || {});
-    if (existing && existing.path && existing.path !== doc.path) this.byPath.delete(existing.path);
+    if (existing && existing.path && existing.path !== doc.path) this.byPath.delete(pathKey(existing.path));
     this.docs.set(doc.id, doc);
-    if (doc.path) this.byPath.set(path.resolve(doc.path), doc.id);
+    if (doc.path) this.byPath.set(pathKey(doc.path), doc.id);
     if (doc.trashed) this.index.remove(doc.id);
     else this.index.add(doc.id, this._indexParts(doc));
     this.scheduleSave();
@@ -279,7 +284,7 @@ class Store {
     const doc = this.docs.get(id);
     if (!doc) return false;
     this.index.remove(id);
-    if (doc.path) this.byPath.delete(path.resolve(doc.path));
+    if (doc.path) this.byPath.delete(pathKey(doc.path));
     this.docs.delete(id);
     this.scheduleSave();
     return true;
@@ -405,8 +410,18 @@ class Store {
       err.status = 400;
       throw err;
     }
-    const existing = this.db.roots.find((r) => path.resolve(r.path) === resolved);
+    const existing = this.db.roots.find((r) => pathKey(r.path) === pathKey(resolved));
     if (existing) return existing;
+    const key = pathKey(resolved);
+    const sep = path.sep;
+    for (const r of this.db.roots) {
+      const rk = pathKey(r.path);
+      if (key.startsWith(rk + sep) || rk.startsWith(key + sep)) {
+        const err = new Error('This folder overlaps with "' + r.label + '" (' + r.path + '). Overlapping folders would list the same files twice. Remove that folder first, or add a folder outside it.');
+        err.status = 400;
+        throw err;
+      }
+    }
     const root = {
       id: util.newId('root'),
       path: resolved,
@@ -429,13 +444,51 @@ class Store {
       for (const doc of Array.from(this.docs.values())) {
         if (doc.rootId === id) {
           this.index.remove(doc.id);
-          this.byPath.delete(path.resolve(doc.path));
+          this.byPath.delete(pathKey(doc.path));
           this.docs.delete(doc.id);
           this.deleteText(doc.id);
         }
       }
     }
     this.scheduleSave();
+    return true;
+  }
+
+  // Forget documents whose files are gone from disk. Never touches files on disk.
+  purgeMissing() {
+    let n = 0;
+    for (const doc of Array.from(this.docs.values())) {
+      if (!doc.missing || doc.trashed) continue;
+      this.index.remove(doc.id);
+      this.byPath.delete(pathKey(doc.path));
+      this.docs.delete(doc.id);
+      this.deleteText(doc.id);
+      n++;
+    }
+    this.scheduleSave();
+    return n;
+  }
+
+  // Wipe PaperGrid's own data (index, extracted text, versions, vectors). Never touches the user's files.
+  // mode 'index': keep folders, settings, tags, rules and views. mode 'everything': factory reset.
+  resetLibrary(mode) {
+    const keep = mode === 'everything' ? null : this.db;
+    this.docs.clear();
+    this.byPath.clear();
+    this.index.clear();
+    for (const dir of [this.textDir, path.join(this.dataDir, 'versions'), path.join(this.dataDir, 'vectors')]) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    }
+    fs.mkdirSync(this.textDir, { recursive: true });
+    if (keep) {
+      keep.documents = [];
+      for (const r of keep.roots) { r.fileCount = 0; r.lastScanAt = null; }
+      this.db = keep;
+    } else {
+      this.db = defaultDb();
+    }
+    for (const f of ['db.json.bak']) { try { fs.rmSync(path.join(this.dataDir, f), { force: true }); } catch (e) { /* ignore */ } }
+    this.saveNow();
     return true;
   }
 
@@ -609,7 +662,7 @@ class Store {
     const filtered = candidates.filter((doc) => {
       if (!includeTrashed && doc.trashed) return false;
       if (options.rootId && doc.rootId !== options.rootId) return false;
-      if (options.missing === false && doc.missing) return false;
+      if (options.missing !== true && doc.missing) return false;
       for (const f of filters) {
         if (!this._matchesFilter(doc, f)) return false;
       }
@@ -680,13 +733,18 @@ class Store {
     const s = {
       documents: 0, trashed: 0, missing: 0, totalSize: 0,
       byKind: {}, ocrPending: 0, ocrFailed: 0, aiMissing: 0, duplicates: 0,
-      byRoot: {}, lastScanAt: null
+      byRoot: {}, missingByRoot: {}, lastScanAt: null
     };
     const seenHash = new Set();
     for (const doc of this.docs.values()) {
       if (doc.trashed) { s.trashed++; continue; }
+      if (doc.missing) {
+        s.missing++;
+        const mid = doc.rootId || 'unknown';
+        s.missingByRoot[mid] = (s.missingByRoot[mid] || 0) + 1;
+        continue;
+      }
       s.documents++;
-      if (doc.missing) s.missing++;
       s.totalSize += doc.size || 0;
       s.byKind[doc.kind] = (s.byKind[doc.kind] || 0) + 1;
       if (doc.ocr && doc.ocr.status === 'pending') s.ocrPending++;

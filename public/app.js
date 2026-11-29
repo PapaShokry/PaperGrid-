@@ -774,7 +774,7 @@ function renderStatus() {
     right.innerHTML = (pct !== null ? '<div class="progress"><div style="width:' + pct + '%"></div></div>' : '') + '<span>' + running.done + (running.total ? ' / ' + running.total : '') + '</span>';
   } else {
     left.textContent = state.loading ? 'Loading…' : 'Ready';
-    right.innerHTML = '<span>' + (s.documents || 0) + ' documents</span><span>' + fmtBytes(s.totalSize || 0) + '</span>' +
+    right.innerHTML = '<span>' + (s.documents || 0) + ' documents</span>' + (s.missing ? '<span title="Entries whose file is gone. Settings > Library and reset > Remove missing entries">' + s.missing + ' missing</span>' : '') + '<span>' + fmtBytes(s.totalSize || 0) + '</span>' +
       '<span>' + (s.ocrPending || 0) + ' to OCR</span>' +
       '<span>' + (s.aiMissing || 0) + ' without summary</span>' +
       (s.lastScanAt ? '<span>Last scan ' + esc(fmtDate(s.lastScanAt)) + '</span>' : '');
@@ -1332,10 +1332,59 @@ function openSettingsModal() {
       '<div class="section-title">Indexing</div>' +
       '<label class="check-row"><input type="checkbox" id="setWatch" ' + (s.watch ? 'checked' : '') + '> Watch folders and re-index when files change</label>' +
       '<label class="check-row"><input type="checkbox" id="setScanOnStart" ' + (s.scanOnStart ? 'checked' : '') + '> Scan every folder when PaperGrid starts</label>' +
+      '<div class="section-title">Library and reset</div>' +
+      '<div id="libBox" class="form-hint">Checking the library…</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button class="ghost-btn" id="libCheck">Count files on disk</button><button class="ghost-btn" id="libPurge">Remove missing entries</button><button class="ghost-btn" id="libRebuild">Rebuild index</button><button class="ghost-btn" id="libReset" style="color:#c0392b">Reset everything</button></div>' +
+      '<div id="libConfirm"></div>' +
       '<div class="section-title">About</div>' +
       '<dl class="meta-list"><dt>Version</dt><dd>' + esc(state.boot.version) + '</dd><dt>Data folder</dt><dd>' + esc(state.boot.dataDir) + '</dd><dt>Platform</dt><dd>' + esc(state.boot.platform) + '</dd></dl>',
     footer: '<button class="ghost-btn" id="testVlm">Test vision</button><button class="ghost-btn" id="testEmb">Test embeddings</button><button class="ghost-btn" id="buildIndex">Build semantic index</button><button class="ghost-btn" id="testAi">Test AI</button><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="saveSettings">Save</button>'
   });
+
+  function renderHealth(h, checked) {
+    const rows = (h.roots || []).map((r) => '<tr><td>' + esc(r.label) + '<div class="form-hint" style="margin:0">' + esc(r.path) + (r.exists ? '' : ' (folder not found)') + '</div></td>' +
+      (checked ? '<td style="text-align:right">' + (r.onDisk || 0) + '</td>' : '') +
+      '<td style="text-align:right">' + r.indexed + '</td><td style="text-align:right">' + r.missing + '</td></tr>').join('');
+    let note = '';
+    if (h.orphans) note += '<div>' + h.orphans + ' entries belong to a folder that was removed. Use Rebuild index to clear them.</div>';
+    if (h.overlaps && h.overlaps.length) note += '<div>Folders overlap: "' + esc(h.overlaps[0].inner) + '" is inside "' + esc(h.overlaps[0].outer) + '". Remove one of them.</div>';
+    $('#libBox', wrap).innerHTML = '<div><b>' + h.present + '</b> files indexed' + (h.missing ? ', <b>' + h.missing + '</b> entries whose file no longer exists (hidden)' : '') + (h.trashed ? ', ' + h.trashed + ' in trash' : '') + '.</div>' +
+      (rows ? '<table style="width:100%;font-size:12px;margin-top:6px"><thead><tr><th style="text-align:left">Folder</th>' + (checked ? '<th style="text-align:right">On disk now</th>' : '') + '<th style="text-align:right">Indexed</th><th style="text-align:right">Missing</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<div>No folders added.</div>') + note;
+  }
+  async function loadHealth(check) {
+    try { renderHealth(await api(check ? '/library/check' : '/library/health', check ? { method: 'POST', body: {} } : undefined), !!check); }
+    catch (err) { $('#libBox', wrap).textContent = err.message; }
+  }
+  loadHealth(false);
+  $('#libCheck', wrap).addEventListener('click', () => { $('#libBox', wrap).textContent = 'Counting files…'; loadHealth(true); });
+  $('#libPurge', wrap).addEventListener('click', async () => {
+    try {
+      const r = await api('/library/purge-missing', { method: 'POST', body: {} });
+      toast(r.removed + ' stale entries removed. Your files were not touched.');
+      renderHealth(r.health, false);
+      await refreshBoot(); loadDocs();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  function askReset(mode) {
+    const everything = mode === 'everything';
+    $('#libConfirm', wrap).innerHTML = '<div class="form-row" style="border:1px solid #c0392b;border-radius:10px;padding:10px"><div class="form-hint" style="margin:0 0 6px">' +
+      (everything ? 'This wipes everything PaperGrid stores: folders list, index, tags, doc types, correspondents, rules, views, settings and API keys.' : 'This clears the index, extracted text, versions and search data, then you rescan. Folders, settings, tags and rules stay.') +
+      ' Your own files are never deleted. Files in PaperGrid trash go back to where they were. Type RESET to continue.</div>' +
+      '<div style="display:flex;gap:8px"><input id="libWord" placeholder="RESET" style="flex:1"><button class="primary-btn" id="libGo">' + (everything ? 'Reset everything' : 'Rebuild index') + '</button></div></div>';
+    $('#libGo', wrap).addEventListener('click', async () => {
+      try {
+        const r = await api('/library/reset', { method: 'POST', body: { mode, confirm: $('#libWord', wrap).value.trim() } });
+        if (r.leftInTrash && r.leftInTrash.length) toast(r.leftInTrash.length + ' trashed files could not be put back. They are in ' + r.trashFolder, 'error');
+        closeModal();
+        if (everything) { toast('Everything was reset. Reloading…'); setTimeout(() => location.reload(), 600); return; }
+        await refreshBoot(); loadDocs();
+        const scan = await api('/scan', { method: 'POST', body: {} }).catch(() => null);
+        toast(scan ? 'Index cleared. Rescanning your folders now.' : 'Index cleared.');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  }
+  $('#libRebuild', wrap).addEventListener('click', () => askReset('index'));
+  $('#libReset', wrap).addEventListener('click', () => askReset('everything'));
 
   $('#testAi', wrap).addEventListener('click', async () => {
     const body = {

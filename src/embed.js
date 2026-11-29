@@ -169,6 +169,14 @@ class Embedder {
     util.atomicWrite(this._file(id), JSON.stringify(j));
   }
 
+  reset() {
+    this.mem = new Map();
+    this.loaded = false;
+    this.queue = [];
+    this.queued = new Set();
+    this.lastError = null;
+  }
+
   remove(id) {
     this._load();
     this.mem.delete(id);
