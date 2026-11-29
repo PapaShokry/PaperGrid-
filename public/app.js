@@ -106,7 +106,20 @@ function patchFor(fieldId, value) {
 
 function tagColor(name) {
   const tag = (state.boot.tags || []).find((t) => t.name.toLowerCase() === String(name).toLowerCase());
-  return (tag && tag.color) || '#64748b';
+  return (tag && tag.color && tag.color !== '#64748b') ? tag.color : hashColor(name);
+}
+
+const PALETTE = ['#2f6feb', '#0f8a4d', '#d97706', '#c9331f', '#7c5cd6', '#0891b2', '#db2777', '#65a30d', '#ea580c', '#4f46e5', '#0d9488', '#b45309'];
+function hashColor(name) {
+  const str = String(name || '').toLowerCase();
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+function colorPill(text) {
+  if (text === null || text === undefined || text === '') return '';
+  const c = hashColor(text);
+  return '<span class="tag" style="background:' + c + '22;color:' + c + ';font-weight:550">' + esc(text) + '</span>';
 }
 
 // ---------------- boot ----------------
@@ -190,7 +203,7 @@ function renderSidebar() {
 
   const tags = state.boot.tags || [];
   $('#tagsList').innerHTML = tags.length
-    ? tags.map((t) => '<button class="tag-chip" data-tag="' + esc(t.name) + '"><span class="tag-dot" style="background:' + esc(t.color || '#64748b') + '"></span>' + esc(t.name) + '</button>').join('')
+    ? tags.map((t) => '<button class="tag-chip" data-tag="' + esc(t.name) + '"><span class="tag-dot" style="background:' + esc(tagColor(t.name)) + '"></span>' + esc(t.name) + '</button>').join('')
     : '<div class="side-empty">No tags yet</div>';
 
   const corr = (state.boot.correspondents || []).slice(0, 12);
@@ -302,6 +315,7 @@ function bindChrome() {
   $('#addViewBtn').addEventListener('click', openViewModal);
   $('#addRootBtn').addEventListener('click', openRootModal);
   $('#settingsBtn').addEventListener('click', openSettingsModal);
+  $('#settingsTopBtn').addEventListener('click', openSettingsModal);
   $('#addTagBtn').addEventListener('click', async () => {
     const name = prompt('New tag name');
     if (!name) return;
@@ -489,6 +503,9 @@ function cellHtml(doc, field) {
       return '<div class="doc-name row-open">' + fileIcon(doc) + '<span class="name">' + esc(doc.name) + '</span></div>';
     case 'tags':
       return (Array.isArray(value) ? value : []).map((t) => '<span class="tag" style="background:' + esc(tagColor(t)) + '1a;color:' + esc(tagColor(t)) + '">' + esc(t) + '</span>').join(' ');
+    case 'docType':
+    case 'correspondent':
+      return colorPill(value);
     case 'docDate':
     case 'mtime':
       return '<span class="cell-text">' + esc(fmtDate(value)) + '</span>';
@@ -508,7 +525,7 @@ function cellHtml(doc, field) {
       return '<span class="cell-muted">' + esc(String(value || '').replace('.', '').toUpperCase()) + '</span>';
     default: {
       if (field.type === 'tags') {
-        return (Array.isArray(value) ? value : String(value || '').split(',').filter(Boolean)).map((t) => '<span class="tag">' + esc(t) + '</span>').join(' ');
+        return (Array.isArray(value) ? value : String(value || '').split(',').filter(Boolean)).map((t) => colorPill(t)).join(' ');
       }
       if (field.type === 'date') return esc(fmtDate(value));
       if (field.type === 'checkbox') return value ? '✓' : '';

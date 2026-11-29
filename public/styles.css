@@ -57,7 +57,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 a { color: var(--accent); }
 
-.app { display: grid; grid-template-columns: 246px minmax(0, 1fr); height: 100vh; overflow: hidden; }
+.app { display: grid; grid-template-columns: 246px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100vh; overflow: hidden; }
+.sidebar { min-height: 0; }
 
 /* ---------- sidebar ---------- */
 .sidebar {
@@ -136,7 +137,7 @@ kbd {
 .danger-btn:hover { background: var(--red-soft); border-color: var(--red); }
 
 /* ---------- main ---------- */
-.main { display: flex; flex-direction: column; min-width: 0; background: var(--panel); }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); }
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
   padding: 10px 16px; border-bottom: 1px solid var(--border); min-height: 52px;
@@ -176,7 +177,9 @@ kbd {
 .sort-chip:hover { color: var(--text); }
 
 /* ---------- table ---------- */
-.tablewrap { flex: 1; overflow: auto; position: relative; }
+.tablewrap { flex: 1 1 0; min-height: 0; overflow: auto; position: relative; }
+.topbar, .filterbar, .statusbar { flex: none; }
+.topbar { flex-wrap: wrap; }
 table.grid { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 12.5px; }
 table.grid thead th {
   position: sticky; top: 0; z-index: 3;
@@ -352,8 +355,7 @@ textarea.field-input { min-height: 66px; resize: vertical; line-height: 1.5; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 @media (max-width: 900px) {
-  .app { grid-template-columns: 1fr; }
-  .sidebar { display: none; }
+  .app { grid-template-columns: 200px minmax(0, 1fr); }
   .topbar { flex-wrap: wrap; }
 }
 
