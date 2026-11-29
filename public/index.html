@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PaperGrid</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22"><rect x="2.5" y="2.5" width="19" height="19" rx="5" fill="currentColor" opacity=".14"/><path d="M7 8h10M7 12h10M7 16h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </span>
+      <span class="brand-name">PaperGrid</span>
+    </div>
+
+    <button class="search-trigger" id="searchTrigger">
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <span>Search documents</span>
+      <kbd>/</kbd>
+    </button>
+
+    <nav class="nav" id="navPrimary"></nav>
+
+    <div class="side-section">
+      <div class="side-head"><span>Saved views</span><button class="icon-btn tiny" id="addViewBtn" title="New view">+</button></div>
+      <div class="side-list" id="viewsList"></div>
+    </div>
+
+    <div class="side-section">
+      <div class="side-head"><span>Tags</span><button class="icon-btn tiny" id="addTagBtn" title="New tag">+</button></div>
+      <div class="side-list tags" id="tagsList"></div>
+    </div>
+
+    <div class="side-section">
+      <div class="side-head"><span>Correspondents</span></div>
+      <div class="side-list" id="corrList"></div>
+    </div>
+
+    <div class="side-section">
+      <div class="side-head"><span>Doc types</span></div>
+      <div class="side-list" id="typesList"></div>
+    </div>
+
+    <div class="side-section grow">
+      <div class="side-head"><span>Folders</span><button class="icon-btn tiny" id="addRootBtn" title="Add a folder to index">+</button></div>
+      <div class="side-list" id="rootsList"></div>
+    </div>
+
+    <div class="side-foot">
+      <button class="ghost-btn" id="settingsBtn">
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5v2.2M12 18.3v2.2M4.6 7.8l1.9 1.1M17.5 15.1l1.9 1.1M4.6 16.2l1.9-1.1M17.5 8.9l1.9-1.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        Settings
+      </button>
+      <button class="icon-btn" id="themeBtn" title="Toggle theme">
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="view-head">
+        <span class="view-dot" id="viewDot"></span>
+        <h1 id="viewTitle">All documents</h1>
+        <span class="count-pill" id="countPill">0</span>
+      </div>
+      <div class="topbar-tools">
+        <div class="search-field" id="searchField">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <input id="searchInput" type="search" placeholder="Search names, text, tags…" autocomplete="off">
+          <button class="icon-btn tiny" id="searchClear" hidden>×</button>
+        </div>
+        <div class="segmented" id="viewTypeSwitch">
+          <button data-type="grid" class="seg active" title="Grid view">
+            <svg viewBox="0 0 24 24" width="15" height="15"><path d="M4 4h16v16H4z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+          <button data-type="kanban" class="seg" title="Kanban view">
+            <svg viewBox="0 0 24 24" width="15" height="15"><rect x="3.5" y="4" width="5" height="16" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="10" y="4" width="5" height="11" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="16.5" y="4" width="4" height="7" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          </button>
+          <button data-type="gallery" class="seg" title="Gallery view">
+            <svg viewBox="0 0 24 24" width="15" height="15"><rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="13" y="3.5" width="7.5" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3.5" y="13" width="7.5" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="13" y="13" width="7.5" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          </button>
+        </div>
+        <button class="ghost-btn" id="fieldsBtn" title="Show or hide fields">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M3.5 6.5h17M3.5 12h17M3.5 17.5h17" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="8" cy="6.5" r="2.1" fill="var(--panel)" stroke="currentColor" stroke-width="1.6"/><circle cx="15" cy="12" r="2.1" fill="var(--panel)" stroke="currentColor" stroke-width="1.6"/><circle cx="10" cy="17.5" r="2.1" fill="var(--panel)" stroke="currentColor" stroke-width="1.6"/></svg>
+          Fields
+        </button>
+        <button class="primary-btn" id="scanBtn">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M20 11.5A8 8 0 1 0 12 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Scan folders
+        </button>
+      </div>
+    </header>
+
+    <div class="filterbar" id="filterbar"></div>
+
+    <div class="tablewrap" id="tablewrap"></div>
+
+    <footer class="statusbar" id="statusbar">
+      <span id="statusLeft">Ready</span>
+      <span class="status-right" id="statusRight"></span>
+    </footer>
+  </main>
+
+  <aside class="drawer" id="drawer" hidden></aside>
+</div>
+
+<div class="modal-root" id="modalRoot"></div>
+<div class="toasts" id="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>

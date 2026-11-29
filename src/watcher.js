@@ -1,0 +1,76 @@
+'use strict';
+const fs = require('fs');
+
+// Watches every root folder and asks the indexer for an incremental scan after changes settle.
+class Watcher {
+  constructor(store, indexer, log) {
+    this.store = store;
+    this.indexer = indexer;
+    this.log = log || (() => {});
+    this.watchers = [];
+    this.timers = new Map();
+    this.poll = null;
+    this.active = false;
+  }
+
+  start() {
+    this.stop();
+    this.active = true;
+    for (const root of this.store.db.roots) this._watch(root);
+    if (process.platform === 'linux') {
+      this.poll = setInterval(() => this._pollAll(), 60000);
+      if (this.poll.unref) this.poll.unref();
+    }
+  }
+
+  _watch(root) {
+    if (!this.active) return;
+    if (!fs.existsSync(root.path)) return;
+    try {
+      const w = fs.watch(root.path, { recursive: true, persistent: false }, () => this._schedule(root.id));
+      w.on('error', () => {});
+      this.watchers.push(w);
+    } catch (err) {
+      this.log('Watch unavailable for ' + root.path + ': ' + err.message);
+    }
+  }
+
+  _schedule(rootId) {
+    if (!this.active) return;
+    const existing = this.timers.get(rootId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.timers.delete(rootId);
+      if (!this.active) return;
+      if (!this.store.db.settings.watch) return;
+      this.indexer.scan(rootId, {}).catch((err) => this.log('Rescan failed: ' + err.message));
+    }, 4000);
+    if (timer.unref) timer.unref();
+    this.timers.set(rootId, timer);
+  }
+
+  _pollAll() {
+    if (!this.active) return;
+    for (const root of this.store.db.roots) this._schedule(root.id);
+  }
+
+  refresh() {
+    if (this.active) this.start();
+  }
+
+  stop() {
+    this.active = false;
+    for (const w of this.watchers) {
+      try { w.close(); } catch (e) { /* ignore */ }
+    }
+    this.watchers = [];
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    if (this.poll) {
+      clearInterval(this.poll);
+      this.poll = null;
+    }
+  }
+}
+
+module.exports = { Watcher };

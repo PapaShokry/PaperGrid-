@@ -1,0 +1,37 @@
+name: Build Windows executable
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Run the test suite
+        run: npm test
+      - name: Self test the app
+        run: node src/main.js --selftest
+      - name: Build PaperGrid.exe
+        run: node build/build.js win
+      - name: Self test the packaged executable
+        run: dist\PaperGrid.exe --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PaperGrid-windows-x64
+          path: dist/PaperGrid.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/PaperGrid.exe

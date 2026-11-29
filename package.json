@@ -1,0 +1,33 @@
+{
+  "name": "papergrid",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PaperGrid - an Airtable-style local document manager with Paperless-ngx style indexing, pluggable OCR and AI summaries",
+  "main": "src/main.js",
+  "bin": {
+    "papergrid": "src/main.js"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test",
+    "selftest": "node src/main.js --selftest",
+    "build:linux": "node build/build.js linux",
+    "build:win": "node build/build.js win"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@hyzyla/pdfium": "3.0.0"
+  },
+  "devDependencies": {
+    "pdf-lib": "^1.17.1"
+  },
+  "pkg": {
+    "targets": [
+      "node22-win-x64"
+    ],
+    "outputPath": "dist/PaperGrid.exe"
+  },
+  "license": "MIT"
+}
