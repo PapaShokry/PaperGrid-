@@ -146,9 +146,9 @@ test('agent access: off by default, token, read-only, hidden secrets, audit log,
     const diag = JSON.parse((await rpc(app.url, tok, 'tools/call', { name: 'get_diagnostics', arguments: {} })).json.result.content[0].text);
     assert.ok('duplicateSummary' in diag);
     // writes refused while read-only, even if called directly
-    const w = await rpc(app.url, tok, 'tools/call', { name: 'update_settings', arguments: { patch: { theme: 'dark' } } });
+    const w = await rpc(app.url, tok, 'tools/call', { name: 'update_settings', arguments: { patch: { theme: 'light' } } });
     assert.strictEqual(w.json.result.isError, true);
-    assert.notStrictEqual(app.store.db.settings.theme, 'dark');
+    assert.notStrictEqual(app.store.db.settings.theme, 'light');
     // the agent token cannot change agent access
     assert.strictEqual((await call(app.url, '/agent/config', 'POST', { allowWrite: true }, { Authorization: 'Bearer ' + tok })).status, 403);
     assert.strictEqual((await call(app.url, '/agent/config', 'POST', { allowWrite: true })).json.allowWrite, true);

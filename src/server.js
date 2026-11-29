@@ -527,6 +527,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     for (const key of allowed) {
       if (body[key] !== undefined) s[key] = body[key];
     }
+    if (['ember', 'paper', 'slate'].includes(body.skin)) s.skin = body.skin;
     if (body.ai && typeof body.ai === 'object') {
       for (const key of ['enabled', 'baseUrl', 'apiKey', 'model', 'maxChars', 'autoEnrich', 'autoSummary']) {
         if (body.ai[key] !== undefined) s.ai[key] = body.ai[key];
@@ -607,7 +608,9 @@ function createApp(store, jobs, indexer, watcher, options) {
     '/app.js': 'app.js',
     '/v12.js': 'v12.js',
     '/v15.js': 'v15.js',
+    '/v16.js': 'v16.js',
     '/styles.css': 'styles.css',
+    '/ui16.css': 'ui16.css',
     '/favicon.svg': 'favicon.svg'
   };
 

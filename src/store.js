@@ -71,7 +71,8 @@ const DEFAULT_SETTINGS = {
   ollama: { host: '' },
   backup: { dir: '', auto: false, everyHours: 24, keep: 14, includeText: true, includeSecrets: false, lastBackupAt: null, lastError: null },
   drive: { clientId: '', clientSecret: '', refreshToken: '', folderId: '', folderName: 'PaperGrid Backups', auto: false, lastBackupAt: null, lastError: null },
-  theme: 'light'
+  theme: 'dark',
+  skin: 'ember'
 };
 
 const DEFAULT_VIEWS = [

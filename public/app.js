@@ -81,9 +81,18 @@ function fieldById(id) {
 }
 
 function visibleFields() {
-  return (state.boot.fields || [])
+  const all = (state.boot.fields || [])
     .filter((f) => !state.hidden.has(f.id))
     .sort((a, b) => (a.order || 0) - (b.order || 0));
+  state.emptyHidden = 0;
+  if (state.showEmptyCols || !state.docs || !state.docs.length) return all;
+  const keep = all.filter((f) => {
+    if (f.id === 'name' || f.id === 'ext' || f.id === 'status') return true;
+    if (state.sorts.some((s) => s.field === f.id) || state.filters.some((x) => x.field === f.id) || state.groupBy === f.id) return true;
+    return state.docs.some((d) => { const v = getVal(d, f.id); return Array.isArray(v) ? v.length : (v !== '' && v !== null && v !== undefined && v !== 0 && v !== false); });
+  });
+  state.emptyHidden = all.length - keep.length;
+  return keep;
 }
 
 function getVal(doc, fieldId) {
@@ -196,7 +205,10 @@ function renderSidebar() {
     '<span class="num">' + (item.count || '') + '</span></button>'
   )).join('');
 
-  $('#viewsList').innerHTML = (state.boot.views || []).map((v) => (
+  const navNames = nav.map((n) => n.label.toLowerCase());
+  const extraViews = (state.boot.views || []).filter((v) => !navNames.includes(String(v.name).toLowerCase()) || state.viewId === v.id && false);
+  $('#viewsList').closest('.side-section').classList.toggle('is-empty', !extraViews.length);
+  $('#viewsList').innerHTML = extraViews.map((v) => (
     '<button class="side-item' + (state.viewId === v.id ? ' active' : '') + '" data-view="' + v.id + '">' +
     '<span class="ico">' + ICONS.view + '</span><span class="label">' + esc(v.name) + '</span></button>'
   )).join('');
@@ -211,7 +223,9 @@ function renderSidebar() {
     ? corr.map((c) => '<button class="side-item" data-corr="' + esc(c.name) + '"><span class="ico">' + ICONS.corr + '</span><span class="label">' + esc(c.name) + '</span></button>').join('')
     : '<div class="side-empty">None yet</div>';
 
+  $('#corrList').closest('.side-section').classList.toggle('is-empty', !corr.length);
   const types = (state.boot.docTypes || []).slice(0, 12);
+  $('#typesList').closest('.side-section').classList.toggle('is-empty', !types.length);
   $('#typesList').innerHTML = types.length
     ? types.map((c) => '<button class="side-item" data-type="' + esc(c.name) + '"><span class="ico">' + ICONS.type + '</span><span class="label">' + esc(c.name) + '</span></button>').join('')
     : '<div class="side-empty">None yet</div>';
@@ -429,6 +443,7 @@ function renderFilterbar() {
       parts.push('<span class="filter-chip"><span>' + esc(field ? field.name : f.field) + '</span><b>' + esc(f.op) + '</b><b>' + esc(Array.isArray(f.value) ? f.value.join(' – ') : f.value) + '</b><button data-rmfilter="' + i + '">×</button></span>');
     }
     parts.push('<button class="filter-add" id="addFilterBtn">+ Filter</button>');
+    if (state.emptyHidden) parts.push('<button class="cols-hint" id="showEmptyCols">' + state.emptyHidden + ' empty columns hidden. Show</button>');
     const sort = state.sorts[0];
     if (sort) {
       const field = fieldById(sort.field);
@@ -446,6 +461,8 @@ function renderFilterbar() {
       loadDocs();
     });
   });
+  const showCols = $('#showEmptyCols');
+  if (showCols) showCols.addEventListener('click', () => { state.showEmptyCols = true; renderFilterbar(); render(); });
   const addBtn = $('#addFilterBtn');
   if (addBtn) addBtn.addEventListener('click', openFilterModal);
   const sortChip = $('#sortChip');
