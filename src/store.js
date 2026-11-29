@@ -469,8 +469,49 @@ class Store {
     return n;
   }
 
-  // Wipe PaperGrid's own data (index, extracted text, versions, vectors). Never touches the user's files.
-  // mode 'index': keep folders, settings, tags, rules and views. mode 'everything': factory reset.
+  // Rebuild the search index from the files on disk. Keeps every record that still has a file (or sits in the
+  // PaperGrid trash), with its version history, tags, correspondent, type, notes, alarms and custom fields.
+  // Records whose folder was removed or whose file is gone are dropped, with their versions. Each kept record is
+  // marked stale so the next scan re-extracts its text. Never touches the user's files.
+  rebuildIndex() {
+    const rootIds = new Set(this.db.roots.map((r) => r.id));
+    let kept = 0;
+    let dropped = 0;
+    this.index.clear();
+    for (const doc of Array.from(this.docs.values())) {
+      const alive = doc.trashed
+        ? !!(doc.trashPath && fs.existsSync(doc.trashPath))
+        : rootIds.has(doc.rootId) && !!doc.path && fs.existsSync(doc.path);
+      if (!alive) {
+        this.byPath.delete(pathKey(doc.path || ''));
+        this.docs.delete(doc.id);
+        this.deleteText(doc.id);
+        try { fs.rmSync(path.join(this.dataDir, 'versions', doc.id), { recursive: true, force: true }); } catch (e) { /* ignore */ }
+        dropped++;
+        continue;
+      }
+      doc.mtime = 0; // forces re-extraction on the next scan; the saved versions are left alone
+      doc.missing = false;
+      this.reindexDoc(doc.id);
+      kept++;
+    }
+    try { fs.rmSync(path.join(this.dataDir, 'vectors'), { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    for (const r of this.db.roots) { r.fileCount = 0; r.lastScanAt = null; }
+    this.saveNow();
+    return { kept, dropped };
+  }
+
+  // Copy PaperGrid's own data (database, extracted text, saved versions, trash) to a sibling folder.
+  backupData() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dest = path.join(path.dirname(path.resolve(this.dataDir)), path.basename(path.resolve(this.dataDir)) + '-backup-' + stamp);
+    this.saveNow();
+    fs.cpSync(this.dataDir, dest, { recursive: true });
+    return dest;
+  }
+
+  // FACTORY RESET: wipes PaperGrid's own data (records, extracted text, saved versions, vectors) and, with
+  // mode 'everything', folders and settings too. Never touches the user's files. Use rebuildIndex to keep history.
   resetLibrary(mode) {
     const keep = mode === 'everything' ? null : this.db;
     this.docs.clear();

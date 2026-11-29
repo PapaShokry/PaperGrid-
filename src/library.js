@@ -48,24 +48,49 @@ function register(ctx) {
     sendJson(res, 200, { removed, health: counts() });
   });
 
+  route('POST', /^\/api\/library\/backup-data$/, async (req, res) => {
+    if (jobs.running()) return sendJson(res, 409, { error: 'Wait for the running job to finish first.' });
+    try { sendJson(res, 200, { ok: true, folder: store.backupData() }); } catch (err) { sendJson(res, 500, { error: 'Backup failed: ' + err.message }); }
+  });
+
+  // mode 'index' = rebuild: keeps version history and all labels for files that still exist.
+  // mode 'everything' = factory reset: erases records, version history, labels, and settings.
   route('POST', /^\/api\/library\/reset$/, async (req, res) => {
     const body = await readBody(req);
     const mode = body.mode === 'everything' ? 'everything' : 'index';
     if (body.confirm !== 'RESET') return sendJson(res, 400, { error: 'Type RESET to confirm.' });
     if (jobs.running()) return sendJson(res, 409, { error: 'Wait for the running job to finish first.' });
-    // files in PaperGrid's trash go back where they came from before the index is wiped
+    if (mode === 'index') {
+      if (watcher) watcher.stop();
+      indexer.embedder.reset();
+      const r = store.rebuildIndex();
+      if (watcher && store.db.settings.watch) watcher.start();
+      broadcast('library.changed', { reset: mode });
+      return sendJson(res, 200, { ok: true, mode, kept: r.kept, dropped: r.dropped, versionsKept: true });
+    }
+    let backupFolder = null;
+    if (body.backupFirst) {
+      try { backupFolder = store.backupData(); } catch (err) { return sendJson(res, 500, { error: 'Backup failed, nothing was reset: ' + err.message }); }
+    }
+    // files in PaperGrid's trash go back where they came from before the records are wiped
     let restored = 0;
     const stuck = [];
     for (const d of Array.from(store.docs.values())) {
       if (!d.trashed) continue;
-      try { await files.restore(store, d); restored++; } catch (err) { stuck.push(d.name); }
+      try { await files.restore(store, d); restored++; } catch (err) { stuck.push({ name: d.name, reason: err.message }); }
+    }
+    if (stuck.length && !body.discardStuck) {
+      return sendJson(res, 409, {
+        error: stuck.length + ' trashed files could not be put back. Nothing was reset.',
+        leftInTrash: stuck, restoredFromTrash: restored, backupFolder, trashFolder: path.join(store.dataDir, 'trash')
+      });
     }
     if (watcher) watcher.stop();
     indexer.embedder.reset();
     store.resetLibrary(mode);
     if (watcher && store.db.settings.watch) watcher.start();
     broadcast('library.changed', { reset: mode });
-    sendJson(res, 200, { ok: true, mode, restoredFromTrash: restored, leftInTrash: stuck, trashFolder: path.join(store.dataDir, 'trash') });
+    sendJson(res, 200, { ok: true, mode, restoredFromTrash: restored, leftInTrash: stuck.map((s) => s.name), backupFolder, trashFolder: path.join(store.dataDir, 'trash') });
   });
 }
 

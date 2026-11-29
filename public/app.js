@@ -1370,18 +1370,32 @@ function openSettingsModal() {
   function askReset(mode) {
     const everything = mode === 'everything';
     $('#libConfirm', wrap).innerHTML = '<div class="form-row" style="border:1px solid #c0392b;border-radius:10px;padding:10px"><div class="form-hint" style="margin:0 0 6px">' +
-      (everything ? 'This wipes everything PaperGrid stores: folders list, index, tags, doc types, correspondents, rules, views, settings and API keys.' : 'This clears the index, extracted text, versions and search data, then you rescan. Folders, settings, tags and rules stay.') +
-      ' Your own files are never deleted. Files in PaperGrid trash go back to where they were. Type RESET to continue.</div>' +
+      (everything
+        ? '<b>This erases everything PaperGrid stores, including the version history of every file and all metadata (tags, correspondents, document types, notes, alarms).</b> It also wipes your folders list, rules, views, settings and API keys. Your own files are never deleted. Files in PaperGrid trash go back to where they were. This cannot be undone unless you back up first.'
+        : 'Rebuild re-reads your files and refreshes the search index. Version history, tags, correspondents, types, notes and alarms are kept for every file that still exists. Entries for deleted files or removed folders are dropped.') +
+      ' Type RESET to continue.</div>' +
+      (everything ? '<label style="display:flex;gap:6px;align-items:center;margin:0 0 8px"><input type="checkbox" id="libBackup" checked> Back up PaperGrid data first (database, text and version history)</label>' : '') +
       '<div style="display:flex;gap:8px"><input id="libWord" placeholder="RESET" style="flex:1"><button class="primary-btn" id="libGo">' + (everything ? 'Reset everything' : 'Rebuild index') + '</button></div></div>';
     $('#libGo', wrap).addEventListener('click', async () => {
+      const send = (extra) => api('/library/reset', { method: 'POST', body: Object.assign({ mode, confirm: $('#libWord', wrap).value.trim(), backupFirst: everything && $('#libBackup', wrap).checked }, extra || {}) });
       try {
-        const r = await api('/library/reset', { method: 'POST', body: { mode, confirm: $('#libWord', wrap).value.trim() } });
+        let r;
+        try {
+          r = await send();
+        } catch (err) {
+          const stuck = err.body && err.body.leftInTrash;
+          if (!stuck || !stuck.length) throw err;
+          const list = stuck.map((s) => s.name || s).join(', ');
+          if (!confirm(stuck.length + ' trashed files could not be put back (' + list + '). Nothing was reset. Reset anyway? They stay in ' + err.body.trashFolder + ' but their records are lost.')) return;
+          r = await send({ discardStuck: true, backupFirst: false });
+        }
+        if (r.backupFolder) toast('Backup saved to ' + r.backupFolder);
         if (r.leftInTrash && r.leftInTrash.length) toast(r.leftInTrash.length + ' trashed files could not be put back. They are in ' + r.trashFolder, 'error');
         closeModal();
         if (everything) { toast('Everything was reset. Reloading…'); setTimeout(() => location.reload(), 600); return; }
         await refreshBoot(); loadDocs();
         const scan = await api('/scan', { method: 'POST', body: {} }).catch(() => null);
-        toast(scan ? 'Index cleared. Rescanning your folders now.' : 'Index cleared.');
+        toast(scan ? 'Index rebuilt. Version history and labels kept. Rescanning now.' : 'Index rebuilt. Version history and labels kept.');
       } catch (err) { toast(err.message, 'error'); }
     });
   }
