@@ -21,6 +21,7 @@
     "@hyzyla/pdfium": "3.0.0"
   },
   "devDependencies": {
+    "@yao-pkg/pkg": "^5.16.1",
     "pdf-lib": "^1.17.1"
   },
   "pkg": {

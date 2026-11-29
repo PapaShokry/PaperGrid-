@@ -21,8 +21,11 @@ if (!chosen) {
 const root = path.join(__dirname, '..');
 require('./embed');
 fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
-const args = ['--yes', '@yao-pkg/pkg@5', 'src/main.js', '--target', chosen.target, '--output', chosen.out, '--compress', 'GZip'];
-console.log('pkg ' + args.join(' '));
-execFileSync('npx', args, { cwd: root, stdio: 'inherit' });
+// Run the installed packager directly. Going through npx breaks on Windows, where
+// npx is a .cmd shim that execFileSync cannot start, and it needs the network on CI.
+const pkgBin = require.resolve('@yao-pkg/pkg/lib-es5/bin.js');
+const args = [pkgBin, 'src/main.js', '--target', chosen.target, '--output', chosen.out, '--compress', 'GZip'];
+console.log('pkg ' + args.slice(1).join(' '));
+execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit' });
 const stat = fs.statSync(path.join(root, chosen.out));
 console.log('Built ' + chosen.out + ' (' + (stat.size / 1024 / 1024).toFixed(1) + ' MB)');
