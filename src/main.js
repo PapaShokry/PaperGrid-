@@ -9,7 +9,7 @@ const { Jobs, Indexer } = require('./indexer');
 const { Watcher } = require('./watcher');
 const { createApp } = require('./server');
 
-let VERSION = '1.2.0';
+let VERSION = '1.3.0';
 try { VERSION = require('../package.json').version || VERSION; } catch (e) { /* packaged without package.json */ }
 
 function parseArgs(argv) {

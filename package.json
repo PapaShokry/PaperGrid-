@@ -1,6 +1,6 @@
 {
   "name": "papergrid",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "PaperGrid - an Airtable-style local document manager with Paperless-ngx style indexing, pluggable OCR and AI summaries",
   "main": "src/main.js",
@@ -12,7 +12,9 @@
     "test": "node --test",
     "selftest": "node src/main.js --selftest",
     "build:linux": "node build/build.js linux",
-    "build:win": "node build/build.js win"
+    "build:win": "node build/build.js win",
+    "desktop": "electron electron/main.js",
+    "dist:desktop": "electron-builder --win nsis portable --publish never"
   },
   "engines": {
     "node": ">=22"
@@ -22,7 +24,9 @@
   },
   "devDependencies": {
     "@yao-pkg/pkg": "^5.16.1",
-    "pdf-lib": "^1.17.1"
+    "pdf-lib": "^1.17.1",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
   },
   "pkg": {
     "targets": [
@@ -30,5 +34,49 @@
     ],
     "outputPath": "dist/PaperGrid.exe"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "build": {
+    "appId": "com.papergrid.app",
+    "productName": "PaperGrid",
+    "copyright": "MIT",
+    "asar": false,
+    "directories": {
+      "output": "dist-desktop"
+    },
+    "files": [
+      "electron/**",
+      "src/**",
+      "public/**",
+      "build/icon.png",
+      "package.json",
+      "node_modules/**/*",
+      "!src/embedded-assets.js",
+      "!**/*.map"
+    ],
+    "extraMetadata": {
+      "main": "electron/main.js"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "PaperGrid-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PaperGrid",
+      "installerIcon": "build/icon.ico",
+      "uninstallDisplayName": "PaperGrid"
+    },
+    "portable": {
+      "artifactName": "PaperGrid-Portable-${version}.exe"
+    }
+  },
+  "author": "PapaShokry"
 }

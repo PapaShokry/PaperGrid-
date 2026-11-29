@@ -18,13 +18,17 @@ Indexing, search, storage and the local API all run on your own computer. Two op
 
 ## Run it
 
-1. Double-click `PaperGrid.exe`. A console window opens and your browser loads `http://127.0.0.1:8737/`.
-2. Click **Scan folders** (or **Add a folder**) and pick the folder you want indexed.
-3. Leave the console window open while you work; closing it stops the app.
+**Desktop app (recommended).** Download `PaperGrid-Setup-1.3.0.exe` from the release page and run it. It installs PaperGrid like any Windows program: Start menu and desktop shortcuts, its own window and taskbar icon, no browser tab and no console window. Closing the window keeps PaperGrid running in the system tray so watched folders stay indexed. Right-click the tray icon to start it with Windows or to quit. `PaperGrid-Portable-1.3.0.exe` is the same app with no install.
 
-The database lives in `%LOCALAPPDATA%\PaperGrid`. Extracted text is stored as one file per document, so the table stays fast. Delete that folder to start over.
+The installer is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
 
-Command line switches: `--port 9000`, `--data-dir D:\PaperGrid`, `--no-open`, `--selftest`, `--version`, `--help`.
+**Server build.** `PaperGrid.exe` (the small single file) runs the same app as a console program and opens it in your browser. Leave its console window open while you work.
+
+1. Open PaperGrid, click **Scan folders** (or **Add a folder**) and pick the folder you want indexed.
+
+The database lives in `%LOCALAPPDATA%\PaperGrid` (the desktop app and the server build share it). Extracted text is stored as one file per document, so the table stays fast. Delete that folder to start over.
+
+Command line switches (server build): `--port 9000`, `--data-dir D:\PaperGrid`, `--no-open`, `--selftest`, `--version`, `--help`.
 
 ## OCR setup
 
@@ -145,6 +149,10 @@ public/           the single-page UI
 ### Models: local up to about 3 GB, or cloud
 
 See the Model guide in the app. Local: Qwen2.5-VL 3B for reading scans (3.2 GB, partly runs on CPU with a 3 GB GPU), BGE-M3, EmbeddingGemma or Qwen3-Embedding 0.6B for search, Qwen2.5 3B for summaries. Cloud: Gemini 3.8 Flash or 3.5 Flash-Lite and Gemini Embedding 2 through the OpenAI-compatible endpoint. Real-model Arabic accuracy depends on the model; try a few of your own files first. The Google Drive upload was tested against a mock server only.
+
+## New in 1.3
+
+PaperGrid is now a real desktop program: an installer, its own window, a tray icon and optional start with Windows. It is built with Electron and wraps the same local server, which still listens on 127.0.0.1 only. Build it yourself with `npm run dist:desktop` (on Windows).
 
 ## Limits worth knowing
 

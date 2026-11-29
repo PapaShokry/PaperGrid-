@@ -36,7 +36,7 @@ async function setup(files) {
 }
 
 async function serve(ctx) {
-  const app = createApp(ctx.store, ctx.jobs, ctx.indexer, ctx.watcher, { version: '1.2.0' });
+  const app = createApp(ctx.store, ctx.jobs, ctx.indexer, ctx.watcher, { version: '1.3.0' });
   const port = await new Promise((r) => app.listen(0, '127.0.0.1', () => r(app.address().port)));
   const base = 'http://127.0.0.1:' + port;
   const j = async (p, opts) => {
