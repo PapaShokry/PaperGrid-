@@ -1,4 +1,5 @@
 'use strict';
+/** Built-in self test (node src/main.js --selftest) that runs the app end to end. */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

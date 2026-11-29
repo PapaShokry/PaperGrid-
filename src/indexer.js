@@ -1,4 +1,5 @@
 'use strict';
+/** Background indexing: job queue and the indexer that reads, OCRs and summarizes files. */
 const { EventEmitter } = require('events');
 const fs = require('fs');
 const path = require('path');

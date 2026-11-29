@@ -1,4 +1,5 @@
 'use strict';
+/** Chart data and the insights overview computed from the library. */
 const path = require('path');
 const util = require('./util');
 const { tokens } = require('./text');

@@ -5,17 +5,15 @@ const path = require('path');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
-const STATIC_ROUTES = {
-  '/': 'index.html',
-  '/index.html': 'index.html',
-  '/app.js': 'app.js',
-  '/v12.js': 'v12.js',
-  '/v15.js': 'v15.js',
-  '/v16.js': 'v16.js',
-  '/styles.css': 'styles.css',
-  '/ui16.css': 'ui16.css',
-  '/favicon.svg': 'favicon.svg'
-};
+/** Pretty URLs that map to a differently named file. Everything else is served by path. */
+const ALIASES = { '/': 'index.html' };
+
+/** Maps a URL path to a file name inside public/, or null when it is not an allowed UI file. */
+function staticNameFor(pathname) {
+  if (ALIASES[pathname]) return ALIASES[pathname];
+  if (!/^\/[\w./-]+\.(html|js|css|svg)$/.test(pathname) || pathname.includes('..')) return null;
+  return pathname.slice(1);
+}
 
 // In the single-file executable the UI files are carried inside the bundle
 // (build/embed.js), so fall back to them when the public folder is not on disk.
@@ -45,4 +43,4 @@ function serveStatic(res, name) {
   res.end(data);
 }
 
-module.exports = { STATIC_ROUTES, serveStatic };
+module.exports = { staticNameFor, serveStatic };

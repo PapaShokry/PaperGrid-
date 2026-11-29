@@ -1,4 +1,5 @@
 'use strict';
+/** File naming templates: variables, rendering and preview. */
 const path = require('path');
 const util = require('./util');
 const ai = require('./ai');

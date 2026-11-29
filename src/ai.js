@@ -1,4 +1,5 @@
 'use strict';
+/** OpenAI-compatible chat client: summaries, metadata enrichment and connection tests. */
 const util = require('./util');
 
 function isConfigured(settings) {

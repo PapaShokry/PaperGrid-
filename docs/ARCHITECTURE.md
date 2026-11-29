@@ -12,6 +12,27 @@ PaperGrid is a local document manager: a Node.js server (`src/`) with a plain-JS
 | Route modules | `routes-*.js`, one per feature area; `routes12.js` and `routes-shared.js` wire the v1.2 feature routes |
 | Domain logic | `store.js` (data), `indexer.js`, `extract.js`, `ocr.js`, `embed.js`, `ai.js`, `rules.js`, `naming.js`, `backup.js`, `reminders.js`, `automation.js` |
 
+## UI layout (`public/`)
+
+Plain scripts that share one global scope, loaded in order by `index.html`:
+
+| File | Purpose |
+|---|---|
+| `js/core.js` | state, DOM helpers, `api()`, formatting, toasts |
+| `js/boot.js`, `js/start.js` | loading bootstrap data, app start |
+| `js/sidebar.js`, `js/chrome.js` | sidebar and top bar bindings |
+| `js/data.js` | document table, filters, sorting, cell editing |
+| `js/drawer.js` | document detail drawer |
+| `js/modals.js`, `js/settings.js` | dialogs; the settings dialog has one function per section |
+| `js/bulk.js` | bulk selection and actions |
+| `v12.js`, `v15.js`, `v16.js` | feature panels added in 1.2, 1.5 and the 1.6 theme picker |
+
+New UI files go in `public/js/` and need a `<script>` tag in `index.html`; the build bundles everything under `public/` automatically.
+
+## Tests
+
+`npm test` runs API tests plus a UI smoke test that drives headless Chrome (skipped when Chrome is not installed). `npm run selftest` runs the end-to-end self test.
+
 ## Rules for new code
 
 1. One route module per feature area. It exports `register(ctx)` and only calls `route(method, pattern, handler)`.

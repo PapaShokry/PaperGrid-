@@ -1,4 +1,5 @@
 'use strict';
+/** Extracts text from PDFs, Office files, HTML and plain text. */
 const fs = require('fs');
 const path = require('path');
 const util = require('./util');

@@ -1,4 +1,5 @@
 'use strict';
+/** Finds duplicate files by content hash. */
 const path = require('path');
 
 function under(child, parent) {

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+/** Entry point: command line flags, data folder and server start-up. */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

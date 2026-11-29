@@ -1,4 +1,5 @@
 'use strict';
+/** Filing rules: match documents, plan changes and apply them. */
 const util = require('./util');
 const { normAr, tokens } = require('./text');
 

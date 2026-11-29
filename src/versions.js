@@ -1,4 +1,5 @@
 'use strict';
+/** Version history for documents. */
 const fs = require('fs');
 const path = require('path');
 const util = require('./util');

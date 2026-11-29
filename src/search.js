@@ -1,4 +1,5 @@
 'use strict';
+/** Keyword search index: tokenizing, ranking and snippets. */
 
 const AR_DIACRITICS = /[\u0617-\u061A\u064B-\u0652\u0670\u06D6-\u06ED]/g;
 const TOKEN_RE = /[\p{L}\p{N}]+/gu;

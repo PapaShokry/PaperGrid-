@@ -1,4 +1,5 @@
 'use strict';
+/** Backup and restore of PaperGrid data: local files and Google Drive. */
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');

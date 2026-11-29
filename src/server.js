@@ -8,7 +8,7 @@ const automation = require('./automation');
 const { sendJson, sendError, readBody } = require('./http-utils');
 const { createEventHub } = require('./events');
 const { createAppState } = require('./app-state');
-const { STATIC_ROUTES, serveStatic } = require('./static-files');
+const { staticNameFor, serveStatic } = require('./static-files');
 const files = require('./files');
 const util = require('./util');
 const reminders = require('./reminders');
@@ -97,7 +97,7 @@ async function handleRequest(req, res, routes, opts) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendError(res, Object.assign(new Error('Method not allowed'), { status: 405 }));
     }
-    const name = STATIC_ROUTES[pathname];
+    const name = staticNameFor(pathname);
     if (name) return serveStatic(res, name);
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');

@@ -1,4 +1,5 @@
 'use strict';
+/** Routes added in 1.5: local models, providers, duplicates and agent access. */
 const providers = require('./providers');
 const ollama = require('./ollama');
 const duplicates = require('./duplicates');

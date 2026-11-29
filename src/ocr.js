@@ -1,4 +1,5 @@
 'use strict';
+/** OCR engines (Tesseract, custom command, API, vision model) and PDF rasterizing. */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

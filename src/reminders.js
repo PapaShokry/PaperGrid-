@@ -1,4 +1,5 @@
 'use strict';
+/** Reminders and expiry alarms for documents. */
 const util = require('./util');
 const { spawn } = require('child_process');
 

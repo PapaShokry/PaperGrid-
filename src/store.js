@@ -1,4 +1,5 @@
 'use strict';
+/** The data store: documents, registries, fields, views and settings, saved to disk. */
 const fs = require('fs');
 const path = require('path');
 const util = require('./util');

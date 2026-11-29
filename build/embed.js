@@ -7,17 +7,14 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.join(__dirname, '..');
-const files = [
-  'public/index.html',
-  'public/styles.css',
-  'public/app.js',
-  'public/v12.js',
-  'public/v15.js',
-  'public/v16.js',
-  'public/ui16.css',
-  'public/favicon.svg',
-  'assets/pdfium.wasm'
-];
+/** Every file under public/ (recursively), so new UI modules are bundled automatically. */
+function listPublicFiles(dir) {
+  return fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+    const rel = dir + '/' + entry.name;
+    return entry.isDirectory() ? listPublicFiles(rel) : [rel];
+  });
+}
+const files = listPublicFiles('public').concat(['assets/pdfium.wasm']);
 
 // The wasm binary is not committed; take it from the installed package.
 const wasmSrc = path.join(root, 'assets', 'pdfium.wasm');

@@ -1,4 +1,5 @@
 'use strict';
+/** Automation helpers: CSV export, API tokens, webhooks and local-request checks. */
 const crypto = require('crypto');
 const util = require('./util');
 

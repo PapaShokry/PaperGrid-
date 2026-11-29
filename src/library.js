@@ -1,4 +1,5 @@
 'use strict';
+/** Library health routes: count, purge missing entries, back up data and reset. */
 const fs = require('fs');
 const path = require('path');
 

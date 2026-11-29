@@ -1,4 +1,5 @@
 'use strict';
+/** File operations on disk: rename, move, trash, restore and reveal, always inside a watched folder. */
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');

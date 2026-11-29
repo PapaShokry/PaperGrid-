@@ -1,4 +1,5 @@
 'use strict';
+/** Small shared helpers: ids, dates, hashing, paths, file types and safe writes. */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -8,14 +9,17 @@ const SKIP_DIRS = new Set([
   '.papergrid-trash', 'AppData', '.cache', '__pycache__', 'venv', '.venv'
 ]);
 
+/** Returns a new unique id with the given prefix. */
 function newId(prefix) {
   return (prefix || 'id') + '_' + crypto.randomBytes(9).toString('base64url');
 }
 
+/** Current time as an ISO string. */
 function nowIso() {
   return new Date().toISOString();
 }
 
+/** Hashes a file with SHA-256 (streamed). */
 function sha256File(file) {
   return new Promise((resolve, reject) => {
     const h = crypto.createHash('sha256');
@@ -26,6 +30,7 @@ function sha256File(file) {
   });
 }
 
+/** Writes a file safely: temp file first, then rename. */
 function atomicWrite(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
@@ -63,24 +68,29 @@ const KIND_BY_EXT = {
   '.eml': 'email'
 };
 
+/** Lower-case file extension without the dot. */
 function extOf(p) {
   return path.extname(p || '').toLowerCase();
 }
 
+/** MIME type for a path, or empty when unknown. */
 function mimeFor(p) {
   return MIME[extOf(p)] || 'application/octet-stream';
 }
 
+/** Broad kind of a file (pdf, image, doc, ...). */
 function kindFor(p) {
   return KIND_BY_EXT[extOf(p)] || 'other';
 }
 
+/** True when the extension is plain text we can read directly. */
 function isTextExt(p) {
   const e = extOf(p);
   return ['.txt', '.md', '.csv', '.json', '.log', '.html', '.htm', '.xml', '.rtf', '.eml'].includes(e);
 }
 
 // True when target is root itself or lives under it.
+/** True when target is inside root. */
 function withinPath(root, target) {
   const r = path.resolve(root);
   const t = path.resolve(target);
@@ -89,11 +99,13 @@ function withinPath(root, target) {
   return t.startsWith(withSep);
 }
 
+/** Removes characters that are not allowed in file names. */
 function safeFileName(name) {
   const base = path.basename(String(name || '')).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim();
   return base || 'untitled';
 }
 
+/** Formats a byte count such as "1.2 MB". */
 function humanBytes(n) {
   if (!Number.isFinite(n)) return '';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -104,6 +116,7 @@ function humanBytes(n) {
 }
 
 // Async recursive file walk. Yields {path, name, ext, size, mtime} for files only.
+/** Async generator that yields every file under a folder. */
 async function* walkFiles(root, opts) {
   const options = opts || {};
   const maxFiles = options.maxFiles || 500000;
@@ -141,6 +154,7 @@ async function* walkFiles(root, opts) {
   }
 }
 
+/** Parses many date formats into YYYY-MM-DD, or null. */
 function parseDateLoose(value) {
   if (value === null || value === undefined || value === '') return null;
   if (value instanceof Date) return isNaN(value.getTime()) ? null : value.toISOString();
@@ -159,6 +173,7 @@ function parseDateLoose(value) {
   return isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/** Parses an amount such as "1,234.50 EGP" into a number, or null. */
 function parseAmount(value) {
   if (value === null || value === undefined || value === '') return null;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -167,11 +182,13 @@ function parseAmount(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+/** Shortens text to n characters with an ellipsis. */
 function truncate(s, n) {
   const str = String(s || '');
   return str.length > n ? str.slice(0, n - 1) + '\u2026' : str;
 }
 
+/** Promise that resolves after ms milliseconds. */
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }

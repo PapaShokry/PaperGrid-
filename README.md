@@ -16,6 +16,10 @@ Indexing, search, storage and the local API all run on your own computer. Two op
 - **AI summaries.** Summarise a document, or let the model fill correspondent, type, date, amount and tags. Works with OpenAI, OpenRouter, Gemini's OpenAI endpoint, LM Studio, or a local Ollama server.
 - **Local HTTP API.** Everything the UI does is a documented JSON endpoint, so you can script it.
 
+## For developers
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the code layout and rules, and [docs/API.md](docs/API.md) for every endpoint.
+
 ## Run it
 
 **Desktop app (recommended).** Download `PaperGrid-Setup-1.3.0.exe` from the release page and run it. It installs PaperGrid like any Windows program: Start menu and desktop shortcuts, its own window and taskbar icon, no browser tab and no console window. Closing the window keeps PaperGrid running in the system tray so watched folders stay indexed. Right-click the tray icon to start it with Windows or to quit. `PaperGrid-Portable-1.3.0.exe` is the same app with no install.

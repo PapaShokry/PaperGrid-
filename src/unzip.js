@@ -1,4 +1,5 @@
 'use strict';
+/** Minimal ZIP reader used for Office documents. */
 const zlib = require('zlib');
 
 function findEocd(buf) {

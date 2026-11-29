@@ -1,4 +1,5 @@
 'use strict';
+/** Watches folders and reports file changes. */
 const fs = require('fs');
 
 // Watches every root folder and asks the indexer for an incremental scan after changes settle.
