@@ -356,3 +356,12 @@ textarea.field-input { min-height: 66px; resize: vertical; line-height: 1.5; }
   .sidebar { display: none; }
   .topbar { flex-wrap: wrap; }
 }
+
+.mode-select { width: auto; flex: none; max-width: 110px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 6px 8px; font-size: 12px; color: inherit; }
+.cell-text[dir], .ai-box[dir] { unicode-bidi: plaintext; }
+.answer-box { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--panel-2); line-height: 1.65; white-space: pre-wrap; unicode-bidi: plaintext; min-height: 60px; }
+.source-row { display: block; width: 100%; text-align: start; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 8px 10px; margin-top: 6px; cursor: pointer; font-size: 12px; }
+.source-row:hover { border-color: var(--accent); }
+.source-row b { display: block; margin-bottom: 2px; }
+.source-row span { color: var(--muted, #777); unicode-bidi: plaintext; display: block; }
+.note-bar { padding: 6px 14px; font-size: 12px; background: var(--accent-soft); color: var(--accent-text); }

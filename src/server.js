@@ -6,6 +6,8 @@ const util = require('./util');
 const files = require('./files');
 const ai = require('./ai');
 const ocr = require('./ocr');
+const vlm = require('./vlm');
+const embedLib = require('./embed');
 const { spawn } = require('child_process');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -71,7 +73,9 @@ function createApp(store, jobs, indexer, watcher, options) {
   function settingsView() {
     const s = store.db.settings;
     return Object.assign({}, s, {
-      ai: Object.assign({}, s.ai, { apiKey: s.ai.apiKey || '' })
+      ai: Object.assign({}, s.ai, { apiKey: s.ai.apiKey || '' }),
+      vlm: Object.assign({}, s.vlm),
+      embed: Object.assign({}, s.embed)
     });
   }
 
@@ -91,6 +95,7 @@ function createApp(store, jobs, indexer, watcher, options) {
       stats: store.stats(),
       engines: ocr.engineStatus(settings),
       aiConfigured: ai.isConfigured(settings),
+      embedStats: indexer.embedder.stats(),
       jobs: jobs.list().slice(0, 8)
     };
   }
@@ -177,7 +182,32 @@ function createApp(store, jobs, indexer, watcher, options) {
       if (!filters.length) filters = view.filters || [];
       if (!sorts.length) sorts = view.sorts || [];
     }
+    const mode = q.get('mode') || 'keyword';
+    let rankedIds = null;
+    let snippets = null;
+    let note = null;
+    if (q.get('q') && mode !== 'keyword') {
+      if (!indexer.embedder.enabled()) {
+        note = 'Semantic search is off. Turn on embeddings in Settings. Showing keyword results.';
+      } else {
+        try {
+          if (mode === 'semantic') {
+            const hits = await indexer.embedder.searchDocs(q.get('q'), 100);
+            rankedIds = hits.map((h) => [h.id, h.score]);
+            snippets = new Map(hits.map((h) => [h.id, h.text]));
+          } else {
+            const h = await indexer.embedder.hybrid(q.get('q'), 100);
+            rankedIds = h.ranked;
+            snippets = h.snippets;
+          }
+        } catch (err) {
+          note = err.message + ' Showing keyword results.';
+        }
+      }
+    }
     const result = store.query({
+      rankedIds,
+      snippets,
       q: q.get('q') || '',
       filters,
       sorts,
@@ -187,8 +217,20 @@ function createApp(store, jobs, indexer, watcher, options) {
       offset: q.get('offset') || 0,
       includeTrashed: q.get('trashed') === '1'
     });
+    if (note) result.note = note;
     sendJson(res, 200, result);
   });
+
+  route('POST', /^\/api\/ask$/, async (req, res) => {
+    const body = await readBody(req);
+    try {
+      sendJson(res, 200, await indexer.embedder.ask(body.question, { maxChunks: body.maxChunks }));
+    } catch (err) {
+      sendJson(res, 422, { error: err.message });
+    }
+  });
+
+  route('GET', /^\/api\/embed\/stats$/, async (req, res) => sendJson(res, 200, indexer.embedder.stats()));
 
   route('GET', /^\/api\/docs\/([\w-]+)$/, async (req, res, m) => {
     const doc = store.getDoc(m[1]);
@@ -340,7 +382,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     sendJson(res, 202, { jobId: started ? started.id : null, started: true });
   });
 
-  route('POST', /^\/api\/batch\/(ocr|summary|enrich)$/, async (req, res, m) => {
+  route('POST', /^\/api\/batch\/(ocr|summary|enrich|embed)$/, async (req, res, m) => {
     const body = await readBody(req);
     const kind = m[1] === 'summary' ? 'summary' : m[1];
     const running = jobs.running(kind);
@@ -445,8 +487,18 @@ function createApp(store, jobs, indexer, watcher, options) {
       if (body[key] !== undefined) s[key] = body[key];
     }
     if (body.ai && typeof body.ai === 'object') {
-      for (const key of ['enabled', 'baseUrl', 'apiKey', 'model', 'maxChars', 'autoEnrich']) {
+      for (const key of ['enabled', 'baseUrl', 'apiKey', 'model', 'maxChars', 'autoEnrich', 'autoSummary']) {
         if (body.ai[key] !== undefined) s.ai[key] = body.ai[key];
+      }
+    }
+    if (body.vlm && typeof body.vlm === 'object') {
+      for (const key of ['enabled', 'baseUrl', 'apiKey', 'model', 'prompt', 'maxTokens']) {
+        if (body.vlm[key] !== undefined) s.vlm[key] = body.vlm[key];
+      }
+    }
+    if (body.embed && typeof body.embed === 'object') {
+      for (const key of ['enabled', 'baseUrl', 'apiKey', 'model', 'dimensions']) {
+        if (body.embed[key] !== undefined) s.embed[key] = body.embed[key];
       }
     }
     store.scheduleSave();
@@ -457,6 +509,22 @@ function createApp(store, jobs, indexer, watcher, options) {
     try {
       const result = await ai.testConnection(store.db.settings);
       sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 422, { ok: false, error: err.message });
+    }
+  });
+
+  route('POST', /^\/api\/settings\/test-vlm$/, async (req, res) => {
+    try {
+      sendJson(res, 200, await vlm.testConnection(store.db.settings));
+    } catch (err) {
+      sendJson(res, 422, { ok: false, error: err.message });
+    }
+  });
+  route('POST', /^\/api\/settings\/test-embed$/, async (req, res) => {
+    try {
+      const [v] = await embedLib.embedTexts(store.db.settings, ['test \u0627\u062e\u062a\u0628\u0627\u0631']);
+      sendJson(res, 200, { ok: true, dimensions: v.length, model: store.db.settings.embed.model });
     } catch (err) {
       sendJson(res, 422, { ok: false, error: err.message });
     }

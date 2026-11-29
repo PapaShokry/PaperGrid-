@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const util = require('./util');
+const vlm = require('./vlm');
 
 function commandExists(cmd) {
   if (!cmd) return false;
@@ -124,7 +125,18 @@ async function ocrApi(filePath, opts) {
   return { text: String(text || '').trim() };
 }
 
+async function ocrVlm(filePath, opts) {
+  const text = await vlm.transcribeFile((opts && opts.settings) || {}, filePath);
+  return { text };
+}
+
 const ENGINES = {
+  vlm: {
+    label: 'Vision AI model (best for Arabic + English)',
+    available: (s) => vlm.isConfigured(s),
+    reason: 'Turn on the vision model in Settings and set its model name.',
+    run: ocrVlm
+  },
   windows: {
     label: 'Windows OCR (built in)',
     available: (s) => process.platform === 'win32',
@@ -171,12 +183,12 @@ function resolveEngine(settings) {
     }
     return { error: 'Unknown OCR engine: ' + wanted };
   }
-  const order = process.platform === 'win32' ? ['tesseract', 'windows', 'cli', 'api'] : ['tesseract', 'cli', 'api'];
+  const order = process.platform === 'win32' ? ['vlm', 'tesseract', 'windows', 'cli', 'api'] : ['vlm', 'tesseract', 'cli', 'api'];
   for (const name of order) {
     const ok = (() => { try { return !!ENGINES[name].available(settings); } catch (e) { return false; } })();
     if (ok) return name;
   }
-  return { error: 'No OCR engine is available. Install Tesseract or configure an OCR API in Settings.' };
+  return { error: 'No OCR engine is available. Turn on the vision model, install Tesseract or configure an OCR API in Settings.' };
 }
 
 // ---- PDF rasterisation (pure WebAssembly PDFium, no native modules) ----
@@ -246,6 +258,24 @@ async function rasterizePdf(filePath, opts) {
   return pages;
 }
 
+// In automatic mode a failing vision model falls back to the next local engine instead of failing the page.
+async function runEngine(engine, file, settings) {
+  try {
+    return await ENGINES[engine].run(file, { settings });
+  } catch (err) {
+    if (engine === 'vlm' && (!settings.ocrEngine || settings.ocrEngine === 'auto')) {
+      const rest = Object.assign({}, settings, { vlm: Object.assign({}, settings.vlm, { enabled: false }) });
+      const next = resolveEngine(rest);
+      if (typeof next === 'string') {
+        const res = await ENGINES[next].run(file, { settings });
+        res.fallback = next + ' (vision model failed: ' + err.message + ')';
+        return res;
+      }
+    }
+    throw err;
+  }
+}
+
 async function ocrFile(filePath, opts) {
   const options = opts || {};
   const settings = options.settings || {};
@@ -256,13 +286,13 @@ async function ocrFile(filePath, opts) {
   const tmpFiles = [];
   try {
     if (kind === 'image') {
-      const res = await ENGINES[engine].run(filePath, { settings });
+      const res = await runEngine(engine, filePath, settings);
       return { text: (res.text || '').trim(), engine, pages: 1 };
     }
     if (kind === 'pdf') {
       let rendered;
       try {
-        rendered = await rasterizePdf(filePath, { maxPages: options.maxPages || settings.ocrMaxPages || 3 });
+        rendered = await rasterizePdf(filePath, { maxPages: options.maxPages || settings.ocrMaxPages || 3, scale: engine === 'vlm' ? 1.6 : 2 });
       } catch (err) {
         return { text: '', engine, pages: 0, error: 'Could not render PDF pages for OCR: ' + err.message };
       }
@@ -271,7 +301,7 @@ async function ocrFile(filePath, opts) {
         const tmp = path.join(os.tmpdir(), 'papergrid-page-' + process.pid + '-' + page.page + '-' + Date.now() + '.png');
         fs.writeFileSync(tmp, page.png);
         tmpFiles.push(tmp);
-        const res = await ENGINES[engine].run(tmp, { settings });
+        const res = await runEngine(engine, tmp, settings);
         const text = (res.text || '').trim();
         if (text) parts.push(rendered.length > 1 ? '--- page ' + page.page + ' ---\n' + text : text);
       }

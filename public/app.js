@@ -7,6 +7,7 @@ const state = {
   viewId: 'view_all',
   viewType: 'grid',
   q: '',
+  mode: 'keyword',
   filters: [],
   sorts: [{ field: 'mtime', dir: 'desc' }],
   groupBy: null,
@@ -96,7 +97,7 @@ function getVal(doc, fieldId) {
   return (doc.custom || {})[fieldId];
 }
 
-const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'summary', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus']);
+const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'transcript', 'summary', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus']);
 
 function patchFor(fieldId, value) {
   if (BUILTIN_IDS.has(fieldId)) return { [fieldId]: value };
@@ -265,6 +266,14 @@ function bindChrome() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.q = value; loadDocs(); }, 180);
   });
+  try { state.mode = localStorage.getItem('pg-mode') || 'keyword'; } catch (e) { /* ignore */ }
+  $('#searchMode').value = state.mode;
+  $('#searchMode').addEventListener('change', (e) => {
+    state.mode = e.target.value;
+    try { localStorage.setItem('pg-mode', state.mode); } catch (err) { /* ignore */ }
+    if (state.q) loadDocs();
+  });
+  $('#askBtn').addEventListener('click', openAskModal);
   $('#searchClear').addEventListener('click', () => {
     $('#searchInput').value = '';
     $('#searchClear').hidden = true;
@@ -356,6 +365,7 @@ async function loadDocs() {
   renderStatus();
   const params = new URLSearchParams();
   if (state.q) params.set('q', state.q);
+  if (state.q && state.mode !== 'keyword') params.set('mode', state.mode);
   if (state.filters.length) params.set('filters', JSON.stringify(state.filters));
   if (state.sorts.length) params.set('sorts', JSON.stringify(state.sorts));
   if (state.groupBy) params.set('groupBy', state.groupBy);
@@ -365,6 +375,9 @@ async function loadDocs() {
     const result = await api('/docs?' + params.toString());
     state.docs = result.docs || [];
     state.total = result.total || 0;
+    state.searchNote = result.note || null;
+    if (state.searchNote && state.searchNote !== state.lastNote) toast(state.searchNote, 'error');
+    state.lastNote = state.searchNote;
     state.groupKeys = result.groupKeys || null;
     if (state.openDoc) {
       const fresh = state.docs.find((d) => d.id === state.openDoc.id);
@@ -487,7 +500,8 @@ function cellHtml(doc, field) {
     case 'aiStatus':
       return statusPill(value);
     case 'summary':
-      return '<span class="cell-text">' + esc(value || '') + '</span>';
+    case 'transcript':
+      return '<span class="cell-text" dir="auto">' + esc(String(value || '').replace(/\s+/g, ' ')) + '</span>';
     case 'ext':
       return '<span class="cell-muted">' + esc(String(value || '').replace('.', '').toUpperCase()) + '</span>';
     default: {
@@ -953,7 +967,7 @@ function renderAiPane(body, doc) {
     '</div>' +
     (configured ? '' : '<div class="error-note">AI is not configured yet. Add an API key and model in Settings. Any OpenAI-compatible endpoint works, including a local Ollama server.</div>') +
     '<div class="section-title">Summary' + (doc.ai && doc.ai.summaryAt ? ' · ' + esc(fmtDate(doc.ai.summaryAt)) : '') + '</div>' +
-    '<div class="ai-box" id="summaryBox">' + esc(doc.summary || 'No summary yet.') + '</div>' +
+    '<div class="ai-box" id="summaryBox" dir="auto">' + esc(doc.summary || 'No summary yet.') + '</div>' +
     '<div class="section-title">Metadata</div>' +
     '<dl class="meta-list">' +
     '<dt>Last enrich</dt><dd>' + esc(doc.ai && doc.ai.enrichAt ? fmtDate(doc.ai.enrichAt) : 'never') + '</dd>' +
@@ -1191,6 +1205,40 @@ function openGroupModal() {
   });
 }
 
+function embedStatusText(st) {
+  if (!st || !st.enabled) return 'Off. When on, every transcript and summary is indexed as it arrives; use Build semantic index for files already in the table.';
+  return st.documents + ' documents indexed (' + st.chunks + ' passages), ' + st.pending + ' waiting. Model: ' + st.model + (st.lastError ? '. Last error: ' + st.lastError : '.');
+}
+
+function openAskModal() {
+  const wrap = openModal({
+    title: 'Ask your documents',
+    wide: true,
+    body: '<div class="form-row"><label>Question (Arabic or English)</label><input id="askInput" dir="auto" placeholder="مثال: كم قيمة فاتورة شركة النور؟ / What is the notice period in the lease?"></div>' +
+      '<div class="section-title">Answer</div><div class="answer-box" id="askAnswer" dir="auto">Answers use only the passages found in your indexed documents and cite them as [1], [2].</div>' +
+      '<div id="askSources"></div>',
+    footer: '<button class="ghost-btn" data-close>Close</button><button class="primary-btn" id="askGo">Ask</button>'
+  });
+  const go = async () => {
+    const question = $('#askInput', wrap).value.trim();
+    if (!question) return;
+    $('#askAnswer', wrap).textContent = 'Searching your documents…';
+    $('#askSources', wrap).innerHTML = '';
+    try {
+      const res = await api('/ask', { method: 'POST', body: { question } });
+      $('#askAnswer', wrap).textContent = res.answer;
+      $('#askSources', wrap).innerHTML = (res.sources.length ? '<div class="section-title">Sources</div>' : '') +
+        res.sources.map((s) => '<button class="source-row" data-doc="' + esc(s.id) + '"><b>[' + s.n + '] ' + esc(s.name) + '</b><span>' + esc(s.quote) + '</span></button>').join('');
+      wrap.querySelectorAll('[data-doc]').forEach((b) => b.addEventListener('click', async () => {
+        try { state.openDoc = await api('/docs/' + b.dataset.doc); closeModal(); renderDrawer(); } catch (err) { toast(err.message, 'error'); }
+      }));
+    } catch (err) { $('#askAnswer', wrap).textContent = err.message; }
+  };
+  $('#askGo', wrap).addEventListener('click', go);
+  $('#askInput', wrap).addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  $('#askInput', wrap).focus();
+}
+
 function openSettingsModal() {
   const s = state.boot.settings;
   const engines = state.boot.engines || {};
@@ -1217,7 +1265,37 @@ function openSettingsModal() {
       '<div class="form-row"><label>OCR API URL (optional)</label><input id="setOcrApi" value="' + esc(s.ocrApiUrl) + '" placeholder="https://api.example.com/ocr"></div>' +
       '<div class="form-row"><label>OCR API key</label><input id="setOcrKey" type="password" value="' + esc(s.ocrApiKey) + '"></div>' +
       '</div>' +
+      '<div class="section-title">Vision model OCR (Arabic + English)</div>' +
+      '<label class="check-row"><input type="checkbox" id="setVlmOn" ' + (s.vlm.enabled ? 'checked' : '') + '> Read scans and photos with a vision-language model</label>' +
+      '<div class="form-grid">' +
+      '<div class="form-row"><label>Preset</label><select id="vlmPreset"><option value="">Choose a preset…</option>' +
+      '<option value="gemini">Gemini 2.5 Flash (cloud, strong Arabic)</option>' +
+      '<option value="gemini-pro">Gemini 2.5 Pro (cloud, best accuracy)</option>' +
+      '<option value="ollama-qwen">Qwen2.5-VL 7B via Ollama (local, nothing leaves your PC)</option>' +
+      '<option value="openrouter-qwen">Qwen2.5-VL 72B via OpenRouter (cloud)</option></select></div>' +
+      '<div class="form-row"><label>Model</label><input id="setVlmModel" value="' + esc(s.vlm.model) + '" placeholder="gemini-2.5-flash"></div>' +
+      '</div>' +
+      '<div class="form-grid">' +
+      '<div class="form-row"><label>Base URL (empty = same as AI summaries)</label><input id="setVlmUrl" value="' + esc(s.vlm.baseUrl) + '" placeholder="https://generativelanguage.googleapis.com/v1beta/openai"></div>' +
+      '<div class="form-row"><label>API key (empty = same as AI summaries)</label><input id="setVlmKey" type="password" value="' + esc(s.vlm.apiKey) + '"></div>' +
+      '</div>' +
+      '<div class="form-hint">Page images are sent to this endpoint, so the cloud presets share your scans with that provider. The Ollama preset keeps everything on your computer. If the vision model fails, PaperGrid falls back to Tesseract on Automatic.</div>' +
+      '<div class="section-title">Semantic search and Ask (embeddings)</div>' +
+      '<label class="check-row"><input type="checkbox" id="setEmbOn" ' + (s.embed.enabled ? 'checked' : '') + '> Index every transcript and summary for search by meaning</label>' +
+      '<div class="form-grid">' +
+      '<div class="form-row"><label>Preset</label><select id="embPreset"><option value="">Choose a preset…</option>' +
+      '<option value="ollama-gemma">EmbeddingGemma via Ollama (local, multilingual)</option>' +
+      '<option value="gemini">Gemini text-embedding-004 (cloud)</option>' +
+      '<option value="openai">OpenAI text-embedding-3-small (cloud)</option></select></div>' +
+      '<div class="form-row"><label>Model</label><input id="setEmbModel" value="' + esc(s.embed.model) + '" placeholder="embeddinggemma"></div>' +
+      '</div>' +
+      '<div class="form-grid">' +
+      '<div class="form-row"><label>Base URL (empty = same as AI summaries)</label><input id="setEmbUrl" value="' + esc(s.embed.baseUrl) + '" placeholder="http://127.0.0.1:11434/v1"></div>' +
+      '<div class="form-row"><label>API key (empty = same as AI summaries)</label><input id="setEmbKey" type="password" value="' + esc(s.embed.apiKey) + '"></div>' +
+      '</div>' +
+      '<div class="form-hint" id="embStatus">' + esc(embedStatusText(state.boot.embedStats)) + '</div>' +
       '<div class="section-title">AI summaries</div>' +
+      '<label class="check-row"><input type="checkbox" id="setAutoSum" ' + (s.ai.autoSummary ? 'checked' : '') + '> Write the summary automatically after each file is read</label>' +
       '<label class="check-row"><input type="checkbox" id="setAiOn" ' + (s.ai.enabled ? 'checked' : '') + '> Use an AI model for summaries and metadata</label>' +
       '<div class="form-grid">' +
       '<div class="form-row"><label>Base URL</label><input id="setAiUrl" value="' + esc(s.ai.baseUrl) + '" placeholder="https://api.openai.com/v1"></div>' +
@@ -1231,7 +1309,7 @@ function openSettingsModal() {
       '<label class="check-row"><input type="checkbox" id="setScanOnStart" ' + (s.scanOnStart ? 'checked' : '') + '> Scan every folder when PaperGrid starts</label>' +
       '<div class="section-title">About</div>' +
       '<dl class="meta-list"><dt>Version</dt><dd>' + esc(state.boot.version) + '</dd><dt>Data folder</dt><dd>' + esc(state.boot.dataDir) + '</dd><dt>Platform</dt><dd>' + esc(state.boot.platform) + '</dd></dl>',
-    footer: '<button class="ghost-btn" id="testAi">Test AI</button><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="saveSettings">Save</button>'
+    footer: '<button class="ghost-btn" id="testVlm">Test vision</button><button class="ghost-btn" id="testEmb">Test embeddings</button><button class="ghost-btn" id="buildIndex">Build semantic index</button><button class="ghost-btn" id="testAi">Test AI</button><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="saveSettings">Save</button>'
   });
 
   $('#testAi', wrap).addEventListener('click', async () => {
@@ -1250,8 +1328,63 @@ function openSettingsModal() {
     } catch (err) { toast(err.message, 'error'); }
   });
 
+  const presets = {
+    vlm: {
+      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
+      'gemini-pro': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-pro' },
+      'ollama-qwen': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' },
+      'openrouter-qwen': { baseUrl: 'https://openrouter.ai/api/v1', model: 'qwen/qwen2.5-vl-72b-instruct' }
+    },
+    emb: {
+      'ollama-gemma': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'embeddinggemma' },
+      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'text-embedding-004' },
+      'openai': { baseUrl: 'https://api.openai.com/v1', model: 'text-embedding-3-small' }
+    }
+  };
+  $('#vlmPreset', wrap).addEventListener('change', (e) => {
+    const p = presets.vlm[e.target.value];
+    if (!p) return;
+    $('#setVlmUrl', wrap).value = p.baseUrl; $('#setVlmModel', wrap).value = p.model; $('#setVlmOn', wrap).checked = true;
+    toast('Preset filled in. Add an API key if it is a cloud model, then press Test vision.');
+  });
+  $('#embPreset', wrap).addEventListener('change', (e) => {
+    const p = presets.emb[e.target.value];
+    if (!p) return;
+    $('#setEmbUrl', wrap).value = p.baseUrl; $('#setEmbModel', wrap).value = p.model; $('#setEmbOn', wrap).checked = true;
+    toast('Preset filled in. For Ollama run "ollama pull embeddinggemma" first.');
+  });
+  function modelBody() {
+    return {
+      vlm: { enabled: $('#setVlmOn', wrap).checked, baseUrl: $('#setVlmUrl', wrap).value.trim(), apiKey: $('#setVlmKey', wrap).value, model: $('#setVlmModel', wrap).value.trim() },
+      embed: { enabled: $('#setEmbOn', wrap).checked, baseUrl: $('#setEmbUrl', wrap).value.trim(), apiKey: $('#setEmbKey', wrap).value, model: $('#setEmbModel', wrap).value.trim() }
+    };
+  }
+  $('#testVlm', wrap).addEventListener('click', async () => {
+    try {
+      await api('/settings', { method: 'PATCH', body: Object.assign(modelBody(), { ai: { baseUrl: $('#setAiUrl', wrap).value.trim(), apiKey: $('#setAiKey', wrap).value } }) });
+      const res = await api('/settings/test-vlm', { method: 'POST' });
+      toast('Vision model works (' + res.model + ')');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#testEmb', wrap).addEventListener('click', async () => {
+    try {
+      await api('/settings', { method: 'PATCH', body: Object.assign(modelBody(), { ai: { baseUrl: $('#setAiUrl', wrap).value.trim(), apiKey: $('#setAiKey', wrap).value } }) });
+      const res = await api('/settings/test-embed', { method: 'POST' });
+      toast('Embeddings work (' + res.model + ', ' + res.dimensions + ' dimensions)');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#buildIndex', wrap).addEventListener('click', async () => {
+    try {
+      await api('/settings', { method: 'PATCH', body: Object.assign(modelBody(), { ai: { baseUrl: $('#setAiUrl', wrap).value.trim(), apiKey: $('#setAiKey', wrap).value } }) });
+      await api('/batch/embed', { method: 'POST', body: {} });
+      toast('Building the semantic index. Progress shows in the status bar.');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
   $('#saveSettings', wrap).addEventListener('click', async () => {
     const body = {
+      vlm: modelBody().vlm,
+      embed: modelBody().embed,
       ocrEngine: $('#setEngine', wrap).value,
       ocrMaxPages: Number($('#setOcrPages', wrap).value) || 3,
       tesseractPath: $('#setTess', wrap).value.trim(),
@@ -1266,7 +1399,8 @@ function openSettingsModal() {
         baseUrl: $('#setAiUrl', wrap).value.trim(),
         apiKey: $('#setAiKey', wrap).value,
         model: $('#setAiModel', wrap).value.trim(),
-        maxChars: Number($('#setAiChars', wrap).value) || 12000
+        maxChars: Number($('#setAiChars', wrap).value) || 12000,
+        autoSummary: $('#setAutoSum', wrap).checked
       }
     };
     try {

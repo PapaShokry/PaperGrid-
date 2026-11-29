@@ -6,6 +6,7 @@ const util = require('./util');
 const extract = require('./extract');
 const ocr = require('./ocr');
 const ai = require('./ai');
+const { Embedder } = require('./embed');
 
 class Jobs extends EventEmitter {
   constructor() {
@@ -74,6 +75,12 @@ class Indexer {
     this.jobs = jobs;
     this.getSettings = getSettings || (() => store.db.settings);
     this.scanning = new Set();
+    this.embedder = new Embedder(store, this.getSettings);
+  }
+
+  _afterContent(docId) {
+    // keep the vector index current without blocking the caller
+    if (this.embedder.enabled()) this.embedder.enqueue(docId);
   }
 
   async _ocrTextFor(doc, settings) {
@@ -165,9 +172,11 @@ class Indexer {
       const res = await this.runOcr(doc.id);
       return { doc: store.getDoc(doc.id), skipped: false, ocr: res };
     }
-    if (options.ai && ai.isConfigured(settings) && !doc.summary && (text || store.readText(doc.id))) {
+    const wantSummary = (options.ai || (settings.ai && settings.ai.autoSummary)) && ai.isConfigured(settings);
+    if (wantSummary && !store.getDoc(doc.id).summary && (text || store.readText(doc.id))) {
       await this.runSummary(doc.id).catch(() => null);
     }
+    this._afterContent(doc.id);
     return { doc: store.getDoc(doc.id), skipped: false, note };
   }
 
@@ -258,7 +267,12 @@ class Indexer {
       ocr: { status: 'done', engine: res.engine, at: util.nowIso(), error: null }
     });
     store.reindexDoc(docId);
-    return { ok: true, doc: updated, engine: res.engine, chars: text.length };
+    // transcript is in; fill the summary column and the vector index right away when those are on
+    if (settings.ai && settings.ai.autoSummary && ai.isConfigured(settings)) {
+      await this.runSummary(docId).catch(() => null);
+    }
+    this._afterContent(docId);
+    return { ok: true, doc: store.getDoc(docId), engine: res.engine, chars: text.length, note: res.fallback || null };
   }
 
   async runSummary(docId) {
@@ -278,6 +292,7 @@ class Indexer {
         ai: Object.assign({}, doc.ai, { summaryAt: util.nowIso(), model: settings.ai.model, error: null })
       });
       store.reindexDoc(docId);
+      this._afterContent(docId);
       return { ok: true, doc: updated };
     } catch (err) {
       store.updateDoc(docId, { ai: Object.assign({}, doc.ai, { error: err.message }) });
@@ -333,14 +348,16 @@ class Indexer {
   async batch(kind, opts) {
     const options = opts || {};
     const store = this.store;
-    const limit = Math.max(1, Math.min(Number(options.limit) || 25, 500));
-    const label = kind === 'ocr' ? 'Running OCR' : kind === 'summary' ? 'Writing AI summaries' : 'Filling metadata with AI';
+    const limit = Math.max(1, Math.min(Number(options.limit) || (kind === 'embed' ? 5000 : 25), 5000));
+    const label = kind === 'ocr' ? 'Running OCR' : kind === 'summary' ? 'Writing AI summaries' : kind === 'embed' ? 'Building the semantic index' : 'Filling metadata with AI';
     const job = this.jobs.create(kind, label);
     let done = 0;
     let failed = 0;
     try {
+      const embedPending = kind === 'embed' ? new Set(this.embedder.pendingIds()) : null;
       const pending = Array.from(store.docs.values()).filter((doc) => {
         if (doc.trashed || doc.missing) return false;
+        if (kind === 'embed') return embedPending.has(doc.id);
         if (kind === 'ocr') return doc.ocr && doc.ocr.status === 'pending';
         if (kind === 'summary') return !doc.summary;
         return !doc.ai || !doc.ai.enrichAt;
@@ -351,6 +368,7 @@ class Indexer {
         let res;
         if (kind === 'ocr') res = await this.runOcr(doc.id);
         else if (kind === 'summary') res = await this.runSummary(doc.id);
+        else if (kind === 'embed') res = await this.embedder.indexDoc(doc.id);
         else res = await this.runEnrich(doc.id);
         if (res && res.ok) done++;
         else failed++;

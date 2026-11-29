@@ -11,6 +11,7 @@ const BUILTIN_FIELDS = [
   { id: 'tags', name: 'Tags', type: 'tags', width: 220, builtin: true },
   { id: 'docDate', name: 'Doc date', type: 'date', width: 120, builtin: true },
   { id: 'amount', name: 'Amount', type: 'number', width: 110, builtin: true },
+  { id: 'transcript', name: 'Transcript', type: 'longtext', width: 420, builtin: true, readonly: true },
   { id: 'summary', name: 'AI summary', type: 'longtext', width: 380, builtin: true },
   { id: 'folder', name: 'Folder', type: 'text', width: 200, builtin: true },
   { id: 'ext', name: 'Format', type: 'text', width: 90, builtin: true },
@@ -28,7 +29,7 @@ const DEFAULT_SETTINGS = {
   scanOnStart: false,
   ocrEngine: 'auto',
   ocrMaxPages: 5,
-  ocrLang: 'eng',
+  ocrLang: 'ara+eng',
   tesseractPath: '',
   ocrCliTemplate: '',
   ocrApiUrl: '',
@@ -40,7 +41,23 @@ const DEFAULT_SETTINGS = {
     apiKey: '',
     model: 'gpt-4o-mini',
     maxChars: 12000,
-    autoEnrich: false
+    autoEnrich: false,
+    autoSummary: true
+  },
+  vlm: {
+    enabled: false,
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    prompt: '',
+    maxTokens: 8000
+  },
+  embed: {
+    enabled: false,
+    baseUrl: '',
+    apiKey: '',
+    model: 'embeddinggemma',
+    dimensions: 0
   },
   theme: 'light'
 };
@@ -119,6 +136,8 @@ class Store {
       this.db = Object.assign(defaultDb(), loaded);
       this.db.settings = Object.assign({}, DEFAULT_SETTINGS, loaded.settings || {});
       this.db.settings.ai = Object.assign({}, DEFAULT_SETTINGS.ai, (loaded.settings || {}).ai || {});
+      this.db.settings.vlm = Object.assign({}, DEFAULT_SETTINGS.vlm, (loaded.settings || {}).vlm || {});
+      this.db.settings.embed = Object.assign({}, DEFAULT_SETTINGS.embed, (loaded.settings || {}).embed || {});
       this.db.fields = this._reconcileFields(loaded.fields || []);
       if (!Array.isArray(this.db.views) || !this.db.views.length) this.db.views = JSON.parse(JSON.stringify(DEFAULT_VIEWS));
       if (!Array.isArray(this.db.roots)) this.db.roots = [];
@@ -472,6 +491,7 @@ class Store {
 
   // ---------- query ----------
   fieldValue(doc, fieldId) {
+    if (fieldId === 'transcript') return this.readText(doc.id) || '';
     if (Object.prototype.hasOwnProperty.call(doc, fieldId)) {
       if (fieldId === 'folder') return doc.relPath ? path.dirname(doc.relPath).replace(/\\/g, '/') : '';
       return doc[fieldId];
@@ -537,7 +557,10 @@ class Store {
 
     let candidates;
     let searchScores = null;
-    if (options.q && String(options.q).trim()) {
+    if (options.rankedIds) {
+      searchScores = new Map(options.rankedIds);
+      candidates = options.rankedIds.map(([id]) => this.docs.get(id)).filter(Boolean);
+    } else if (options.q && String(options.q).trim()) {
       const hits = this.index.search(String(options.q), { prefix: options.prefix !== false });
       searchScores = new Map((hits || []).map((h) => [h.id, h.score]));
       candidates = (hits || []).map((h) => this.docs.get(h.id)).filter(Boolean);
@@ -598,7 +621,12 @@ class Store {
     const page = filtered.slice(offset, offset + limit).map((doc) => {
       const out = Object.assign({}, doc);
       out.text = undefined;
-      if (searchScores && options.q) out.snippet = this._snippetFor(doc, options.q);
+      const full = this.readText(doc.id) || '';
+      out.transcript = full.length > 1500 ? full.slice(0, 1500) + '\u2026' : full;
+      if (searchScores && options.q) {
+        const sem = options.snippets && options.snippets.get(doc.id);
+        out.snippet = sem ? sem.replace(/\s+/g, ' ').slice(0, 240) : this._snippetFor(doc, options.q);
+      }
       return out;
     });
 

@@ -74,6 +74,12 @@
           <input id="searchInput" type="search" placeholder="Search names, text, tags…" autocomplete="off">
           <button class="icon-btn tiny" id="searchClear" hidden>×</button>
         </div>
+        <select id="searchMode" class="mode-select" title="Search mode">
+          <option value="keyword">Keyword</option>
+          <option value="hybrid">Smart</option>
+          <option value="semantic">Meaning</option>
+        </select>
+        <button class="ghost-btn" id="askBtn" title="Ask a question about your documents">Ask</button>
         <div class="segmented" id="viewTypeSwitch">
           <button data-type="grid" class="seg active" title="Grid view">
             <svg viewBox="0 0 24 24" width="15" height="15"><path d="M4 4h16v16H4z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16" stroke="currentColor" stroke-width="1.2"/></svg>

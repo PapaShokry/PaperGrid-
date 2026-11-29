@@ -37,6 +37,26 @@ Command line switches: `--port 9000`, `--data-dir D:\PaperGrid`, `--no-open`, `-
 
 OCR runs on demand (the **Run OCR again** button, or bulk "Run OCR" on selected rows) and automatically when a scan finds an image or a PDF with no text layer.
 
+## Arabic + English OCR with a vision model
+
+Tesseract struggles with mixed Arabic and English, handwriting and stamps. PaperGrid can read each page with a vision-language model instead. Settings, **Vision model OCR**, pick a preset and press **Test vision**:
+
+| Preset | Where it runs | Notes |
+| --- | --- | --- |
+| Gemini 2.5 Flash / Pro | Cloud | Needs a Google AI Studio key. Pro is more accurate, Flash is cheaper and faster. |
+| Qwen2.5-VL 7B via Ollama | Your computer | `ollama pull qwen2.5vl:7b`. Nothing leaves the PC. Needs a decent GPU or patience. |
+| Qwen2.5-VL 72B via OpenRouter | Cloud | Strong open model, pay per page. |
+
+Any OpenAI-compatible vision endpoint works. On **Automatic**, the vision model is used first and Tesseract (`ara+eng`) is the fallback if it fails. Cloud presets send the page images to that provider. Use **Run OCR again** on a PDF whose built-in text layer has garbled Arabic.
+
+## Transcript, summary and semantic search
+
+- The **Transcript** column holds the full text of every file (extracted, or read by OCR). The **AI summary** column is filled automatically after each file is read when AI is on (Settings, "Write the summary automatically").
+- **Embeddings** index every transcript and summary in small passages for search by meaning. Settings, **Semantic search**, pick **EmbeddingGemma via Ollama** (`ollama pull embeddinggemma`, local, multilingual) or a cloud embedding model, press **Test embeddings**, then **Build semantic index** for files already in the table. New files are indexed as they arrive. Vectors are stored in `%LOCALAPPDATA%\PaperGrid\vectors`.
+- The search box has three modes: **Keyword**, **Smart** (keyword plus meaning, the best default) and **Meaning**. Searching in Arabic finds English documents and the other way round, as far as the embedding model supports it.
+- **Ask** answers a question from your own documents, in the language of the question, and cites the passages it used. Click a source to open the file.
+- API: `GET /api/docs?q=...&mode=hybrid|semantic|keyword`, `POST /api/ask {question}`, `POST /api/batch/embed`.
+
 ## AI setup
 
 Settings → AI summaries: tick the box, set the base URL, model and API key.
