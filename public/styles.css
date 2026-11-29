@@ -365,3 +365,10 @@ textarea.field-input { min-height: 66px; resize: vertical; line-height: 1.5; }
 .source-row b { display: block; margin-bottom: 2px; }
 .source-row span { color: var(--muted, #777); unicode-bidi: plaintext; display: block; }
 .note-bar { padding: 6px 14px; font-size: 12px; background: var(--accent-soft); color: var(--accent-text); }
+
+/* v1.2 */
+#v12Nav .side-item .num { margin-left: auto; font-size: 11px; background: var(--accent, #2f6feb); color: #fff; border-radius: 9px; padding: 0 6px; }
+.chart-card svg { color: var(--text, inherit); }
+.chart-card .icon-btn.tiny { opacity: .6; }
+.chart-card:hover .icon-btn.tiny { opacity: 1; }
+.modal details > summary { padding: 4px 0; }

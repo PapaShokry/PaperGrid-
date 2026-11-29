@@ -11,6 +11,7 @@ const BUILTIN_FIELDS = [
   { id: 'tags', name: 'Tags', type: 'tags', width: 220, builtin: true },
   { id: 'docDate', name: 'Doc date', type: 'date', width: 120, builtin: true },
   { id: 'amount', name: 'Amount', type: 'number', width: 110, builtin: true },
+  { id: 'expiryDate', name: 'Expires', type: 'date', width: 120, builtin: true },
   { id: 'transcript', name: 'Transcript', type: 'longtext', width: 420, builtin: true, readonly: true },
   { id: 'summary', name: 'AI summary', type: 'longtext', width: 380, builtin: true },
   { id: 'folder', name: 'Folder', type: 'text', width: 200, builtin: true },
@@ -19,7 +20,8 @@ const BUILTIN_FIELDS = [
   { id: 'mtime', name: 'Modified', type: 'date', width: 130, builtin: true },
   { id: 'pages', name: 'Pages', type: 'number', width: 80, builtin: true },
   { id: 'ocrStatus', name: 'OCR', type: 'status', width: 100, builtin: true },
-  { id: 'aiStatus', name: 'AI', type: 'status', width: 100, builtin: true }
+  { id: 'aiStatus', name: 'AI', type: 'status', width: 100, builtin: true },
+  { id: 'versionCount', name: 'Versions', type: 'number', width: 90, builtin: true, readonly: true, hidden: true }
 ];
 
 const DEFAULT_SETTINGS = {
@@ -59,6 +61,14 @@ const DEFAULT_SETTINGS = {
     model: 'embeddinggemma',
     dimensions: 0
   },
+  autoOcr: true,
+  autoArrange: { enabled: false, applyRules: true, suggest: true, rename: false, move: false },
+  naming: { template: '', folderTemplate: '', useAI: true },
+  versioning: { enabled: true, maxVersions: 30, maxFileMB: 100 },
+  reminders: { enabled: true, leadDays: [30, 7, 1], desktop: true },
+  api: { tokens: [] },
+  backup: { dir: '', auto: false, everyHours: 24, keep: 14, includeText: true, includeSecrets: false, lastBackupAt: null, lastError: null },
+  drive: { clientId: '', clientSecret: '', refreshToken: '', folderId: '', folderName: 'PaperGrid Backups', auto: false, lastBackupAt: null, lastError: null },
   theme: 'light'
 };
 
@@ -87,6 +97,10 @@ function defaultDb() {
     fields: JSON.parse(JSON.stringify(BUILTIN_FIELDS)),
     views: JSON.parse(JSON.stringify(DEFAULT_VIEWS)),
     documents: [],
+    rules: [],
+    charts: [],
+    webhooks: [],
+    askHistory: [],
     savedAt: null
   };
 }
@@ -97,7 +111,8 @@ function emptyDoc() {
     mime: 'application/octet-stream', size: 0, mtime: 0, ctime: 0, sha256: null, pages: null,
     textSource: 'none', textLen: 0, excerpt: '',
     correspondent: null, docType: null, tags: [], docDate: null, amount: null,
-    summary: '', notes: '', custom: {},
+    summary: '', notes: '', custom: {}, expiryDate: null,
+    versions: [], history: [], reminders: [], remindersAck: {}, suggest: null,
     ocr: { status: 'pending', engine: null, at: null, error: null },
     ai: { summaryAt: null, enrichAt: null, model: null, error: null },
     dupOf: null, missing: false, trashed: false, trashPath: null,
@@ -138,6 +153,10 @@ class Store {
       this.db.settings.ai = Object.assign({}, DEFAULT_SETTINGS.ai, (loaded.settings || {}).ai || {});
       this.db.settings.vlm = Object.assign({}, DEFAULT_SETTINGS.vlm, (loaded.settings || {}).vlm || {});
       this.db.settings.embed = Object.assign({}, DEFAULT_SETTINGS.embed, (loaded.settings || {}).embed || {});
+      for (const k of ['autoArrange', 'naming', 'versioning', 'reminders', 'api', 'backup', 'drive']) {
+        this.db.settings[k] = Object.assign({}, DEFAULT_SETTINGS[k], (loaded.settings || {})[k] || {});
+      }
+      for (const k of ['rules', 'charts', 'webhooks', 'askHistory']) if (!Array.isArray(this.db[k])) this.db[k] = [];
       this.db.fields = this._reconcileFields(loaded.fields || []);
       if (!Array.isArray(this.db.views) || !this.db.views.length) this.db.views = JSON.parse(JSON.stringify(DEFAULT_VIEWS));
       if (!Array.isArray(this.db.roots)) this.db.roots = [];
@@ -160,7 +179,7 @@ class Store {
         width: existing.width || b.width,
         hidden: !!existing.hidden,
         order: existing.order
-      } : { hidden: false }));
+      } : { hidden: !!b.hidden }));
       byId.delete(b.id);
     }
     for (const extra of byId.values()) out.push(extra);
@@ -210,6 +229,16 @@ class Store {
     } catch (err) {
       console.error('Failed to save database:', err.message);
     }
+  }
+
+  // Append to a document's change history (newest last, capped).
+  log(id, type, detail, by) {
+    const doc = this.docs.get(id);
+    if (!doc) return;
+    if (!Array.isArray(doc.history)) doc.history = [];
+    doc.history.push({ at: util.nowIso(), type, detail: String(detail || '').slice(0, 400), by: by || 'user' });
+    if (doc.history.length > 300) doc.history.splice(0, doc.history.length - 300);
+    this.scheduleSave();
   }
 
   // ---------- documents ----------
@@ -492,6 +521,7 @@ class Store {
   // ---------- query ----------
   fieldValue(doc, fieldId) {
     if (fieldId === 'transcript') return this.readText(doc.id) || '';
+    if (fieldId === 'versionCount') return (doc.versions || []).length;
     if (Object.prototype.hasOwnProperty.call(doc, fieldId)) {
       if (fieldId === 'folder') return doc.relPath ? path.dirname(doc.relPath).replace(/\\/g, '/') : '';
       return doc[fieldId];
@@ -598,6 +628,8 @@ class Store {
       });
     }
 
+    if (options.raw) return filtered;
+
     const groupBy = options.groupBy || null;
     let groupKeys = null;
     if (groupBy) {
@@ -621,6 +653,9 @@ class Store {
     const page = filtered.slice(offset, offset + limit).map((doc) => {
       const out = Object.assign({}, doc);
       out.text = undefined;
+      out.versionCount = (doc.versions || []).length;
+      out.versions = undefined;
+      out.history = undefined;
       const full = this.readText(doc.id) || '';
       out.transcript = full.length > 1500 ? full.slice(0, 1500) + '\u2026' : full;
       if (searchScores && options.q) {

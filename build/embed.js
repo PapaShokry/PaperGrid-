@@ -11,6 +11,7 @@ const files = [
   'public/index.html',
   'public/styles.css',
   'public/app.js',
+  'public/v12.js',
   'public/favicon.svg',
   'assets/pdfium.wasm'
 ];

@@ -97,7 +97,7 @@ function getVal(doc, fieldId) {
   return (doc.custom || {})[fieldId];
 }
 
-const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'transcript', 'summary', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus']);
+const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'transcript', 'summary', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus', 'expiryDate', 'versionCount']);
 
 function patchFor(fieldId, value) {
   if (BUILTIN_IDS.has(fieldId)) return { [fieldId]: value };
@@ -405,6 +405,8 @@ function renderFilterbar() {
     parts.push('<button class="filter-add" data-bulk="type">Doc type</button>');
     parts.push('<button class="filter-add" data-bulk="ocr">Run OCR</button>');
     parts.push('<button class="filter-add" data-bulk="summarize">Summarise</button>');
+    parts.push('<button class="filter-add" data-bulk="rename">Rename by schema</button>');
+    parts.push('<button class="filter-add" data-bulk="rules">Apply rules</button>');
     parts.push('<button class="filter-add" data-bulk="trash" style="color:var(--red)">Trash</button>');
     parts.push('<button class="filter-add" data-bulk="clear">Clear</button>');
   } else {
@@ -783,7 +785,7 @@ function renderDrawer() {
   const drawer = $('#drawer');
   if (!doc) { drawer.hidden = true; return; }
   drawer.hidden = false;
-  const tabs = [['fields', 'Fields'], ['preview', 'Preview'], ['text', 'Text'], ['ai', 'AI']];
+  const tabs = [['fields', 'Fields'], ['preview', 'Preview'], ['text', 'Text'], ['ai', 'AI'], ['versions', 'Versions'], ['history', 'History'], ['remind', 'Alarms']];
   drawer.innerHTML =
     '<div class="drawer-head">' +
     '<div class="titles"><h2>' + esc(doc.name) + '</h2><div class="sub">' + esc(doc.relPath || '') + '</div></div>' +
@@ -830,6 +832,7 @@ function renderDrawer() {
   if (state.drawerTab === 'preview') renderPreviewPane(body, doc);
   else if (state.drawerTab === 'text') renderTextPane(body, doc);
   else if (state.drawerTab === 'ai') renderAiPane(body, doc);
+  else if (['versions', 'history', 'remind'].includes(state.drawerTab)) window.renderV12Pane(state.drawerTab, body, doc);
   else renderFieldsPane(body, doc);
 }
 
@@ -852,6 +855,7 @@ function renderFieldsPane(body, doc) {
     fieldRow(doc, 'docType', 'Doc type', 'text', doc.docType, 'list="dl-type" placeholder="Invoice, Contract…"') +
     fieldRow(doc, 'docDate', 'Doc date', 'date', doc.docDate) +
     fieldRow(doc, 'amount', 'Amount', 'number', doc.amount) +
+    fieldRow(doc, 'expiryDate', 'Expires', 'date', doc.expiryDate) +
     fieldRow(doc, 'tags', 'Tags', 'text', (doc.tags || []).join(', '), 'placeholder="comma, separated"') +
     fieldRow(doc, 'summary', 'AI summary', 'longtext', doc.summary) +
     fieldRow(doc, 'notes', 'Notes', 'longtext', doc.notes) +
@@ -1269,11 +1273,13 @@ function openSettingsModal() {
       '<label class="check-row"><input type="checkbox" id="setVlmOn" ' + (s.vlm.enabled ? 'checked' : '') + '> Read scans and photos with a vision-language model</label>' +
       '<div class="form-grid">' +
       '<div class="form-row"><label>Preset</label><select id="vlmPreset"><option value="">Choose a preset…</option>' +
-      '<option value="gemini">Gemini 2.5 Flash (cloud, strong Arabic)</option>' +
-      '<option value="gemini-pro">Gemini 2.5 Pro (cloud, best accuracy)</option>' +
-      '<option value="ollama-qwen">Qwen2.5-VL 7B via Ollama (local, nothing leaves your PC)</option>' +
+      '<option value="gemini">Gemini 3.8 Flash (cloud, best accuracy, free tier)</option>' +
+      '<option value="gemini-pro">Gemini 3.5 Flash-Lite (cloud, cheapest, free tier)</option>' +
+      '<option value="ollama-qwen3b">Qwen2.5-VL 3B via Ollama (local, 3.2 GB, about 3 GB GPU or CPU)</option>' +
+      '<option value="ollama-qwen">Qwen2.5-VL 7B via Ollama (local, needs a bigger GPU)</option>' +
+      '<option value="local-custom">Other local server: LM Studio or llama.cpp (for Arabic OCR models like Qari)</option>' +
       '<option value="openrouter-qwen">Qwen2.5-VL 72B via OpenRouter (cloud)</option></select></div>' +
-      '<div class="form-row"><label>Model</label><input id="setVlmModel" value="' + esc(s.vlm.model) + '" placeholder="gemini-2.5-flash"></div>' +
+      '<div class="form-row"><label>Model</label><input id="setVlmModel" value="' + esc(s.vlm.model) + '" placeholder="gemini-3.8-flash"></div>' +
       '</div>' +
       '<div class="form-grid">' +
       '<div class="form-row"><label>Base URL (empty = same as AI summaries)</label><input id="setVlmUrl" value="' + esc(s.vlm.baseUrl) + '" placeholder="https://generativelanguage.googleapis.com/v1beta/openai"></div>' +
@@ -1285,7 +1291,9 @@ function openSettingsModal() {
       '<div class="form-grid">' +
       '<div class="form-row"><label>Preset</label><select id="embPreset"><option value="">Choose a preset…</option>' +
       '<option value="ollama-gemma">EmbeddingGemma via Ollama (local, multilingual)</option>' +
-      '<option value="gemini">Gemini text-embedding-004 (cloud)</option>' +
+      '<option value="ollama-bge">BGE-M3 via Ollama (local, 1.2 GB, strong Arabic)</option>' +
+      '<option value="ollama-qwen3">Qwen3-Embedding 0.6B via Ollama (local, 639 MB, multilingual)</option>' +
+      '<option value="gemini">Gemini embedding 2 (cloud, free tier)</option>' +
       '<option value="openai">OpenAI text-embedding-3-small (cloud)</option></select></div>' +
       '<div class="form-row"><label>Model</label><input id="setEmbModel" value="' + esc(s.embed.model) + '" placeholder="embeddinggemma"></div>' +
       '</div>' +
@@ -1330,14 +1338,18 @@ function openSettingsModal() {
 
   const presets = {
     vlm: {
-      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
-      'gemini-pro': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-pro' },
+      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash' },
+      'gemini-pro': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash-lite' },
+      'ollama-qwen3b': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:3b' },
+      'local-custom': { baseUrl: 'http://127.0.0.1:1234/v1', model: '' },
       'ollama-qwen': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5vl:7b' },
       'openrouter-qwen': { baseUrl: 'https://openrouter.ai/api/v1', model: 'qwen/qwen2.5-vl-72b-instruct' }
     },
     emb: {
       'ollama-gemma': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'embeddinggemma' },
-      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'text-embedding-004' },
+      'ollama-bge': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'bge-m3' },
+      'ollama-qwen3': { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen3-embedding:0.6b' },
+      'gemini': { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-embedding-2' },
       'openai': { baseUrl: 'https://api.openai.com/v1', model: 'text-embedding-3-small' }
     }
   };
@@ -1423,6 +1435,8 @@ async function bulkAction(kind) {
       renderTable();
       return;
     }
+    if (kind === 'rename') return window.v12Rename(ids);
+    if (kind === 'rules') return window.v12ApplyRules(ids);
     if (kind === 'tag') {
       const value = prompt('Add a tag to ' + ids.length + ' document(s)');
       if (!value) return;

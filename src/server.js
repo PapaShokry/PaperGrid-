@@ -9,6 +9,9 @@ const ocr = require('./ocr');
 const vlm = require('./vlm');
 const embedLib = require('./embed');
 const { spawn } = require('child_process');
+const automation = require('./automation');
+const reminders = require('./reminders');
+const routes12 = require('./routes12');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -75,7 +78,9 @@ function createApp(store, jobs, indexer, watcher, options) {
     return Object.assign({}, s, {
       ai: Object.assign({}, s.ai, { apiKey: s.ai.apiKey || '' }),
       vlm: Object.assign({}, s.vlm),
-      embed: Object.assign({}, s.embed)
+      embed: Object.assign({}, s.embed),
+      drive: { clientId: s.drive.clientId, clientSecret: '', secretSet: !!s.drive.clientSecret, connected: !!s.drive.refreshToken, folderName: s.drive.folderName, auto: !!s.drive.auto, lastBackupAt: s.drive.lastBackupAt, lastError: s.drive.lastError },
+      api: { tokens: (s.api.tokens || []).map(automation.publicToken) }
     });
   }
 
@@ -93,11 +98,22 @@ function createApp(store, jobs, indexer, watcher, options) {
       correspondents: store.db.correspondents,
       docTypes: store.db.docTypes,
       stats: store.stats(),
+      rules: store.db.rules,
+      charts: store.db.charts,
+      webhooks: store.db.webhooks.map((h) => Object.assign({}, h, { secret: h.secret ? '********' : '' })),
+      reminderCount: reminders.collect(store, { horizonDays: 0 }).length,
       engines: ocr.engineStatus(settings),
       aiConfigured: ai.isConfigured(settings),
       embedStats: indexer.embedder.stats(),
       jobs: jobs.list().slice(0, 8)
     };
+  }
+
+  function logAsk(question, out, via) {
+    const h = store.db.askHistory;
+    h.push({ at: util.nowIso(), via, question: String(question || '').slice(0, 500), answer: String(out.answer || '').slice(0, 4000), grounded: out.grounded !== false, sources: (out.sources || []).map((x) => ({ id: x.id, name: x.name })) });
+    if (h.length > 300) h.splice(0, h.length - 300);
+    store.scheduleSave();
   }
 
   function applyDocPatch(doc, patch) {
@@ -126,6 +142,7 @@ function createApp(store, jobs, indexer, watcher, options) {
       out.tags = Array.from(new Set(names));
     }
     if (patch.docDate !== undefined) out.docDate = patch.docDate ? util.parseDateLoose(patch.docDate) : null;
+    if (patch.expiryDate !== undefined) out.expiryDate = patch.expiryDate ? util.parseDateLoose(patch.expiryDate) : null;
     if (patch.amount !== undefined) out.amount = patch.amount === null || patch.amount === '' ? null : util.parseAmount(patch.amount);
     if (patch.summary !== undefined) out.summary = String(patch.summary || '');
     if (patch.notes !== undefined) out.notes = String(patch.notes || '');
@@ -133,6 +150,12 @@ function createApp(store, jobs, indexer, watcher, options) {
       out.custom = Object.assign({}, doc.custom || {}, patch.custom);
     }
     return out;
+  }
+
+  function shortVal(v) {
+    if (v === null || v === undefined || v === '') return '(empty)';
+    const t = Array.isArray(v) ? v.join(', ') : String(v);
+    return t.length > 60 ? t.slice(0, 57) + '...' : t;
   }
 
   const routes = [];
@@ -166,8 +189,8 @@ function createApp(store, jobs, indexer, watcher, options) {
   });
 
   // ---------- documents ----------
-  route('GET', /^\/api\/docs$/, async (req, res) => {
-    const q = req.query;
+  async function runDocsQuery(q, extra) {
+    const ex = extra || {};
     let filters = [];
     let sorts = [];
     try {
@@ -205,7 +228,7 @@ function createApp(store, jobs, indexer, watcher, options) {
         }
       }
     }
-    const result = store.query({
+    const result = store.query(Object.assign({
       rankedIds,
       snippets,
       q: q.get('q') || '',
@@ -216,15 +239,21 @@ function createApp(store, jobs, indexer, watcher, options) {
       limit: q.get('limit') || 200,
       offset: q.get('offset') || 0,
       includeTrashed: q.get('trashed') === '1'
-    });
-    if (note) result.note = note;
-    sendJson(res, 200, result);
+    }, ex));
+    if (note && !Array.isArray(result)) result.note = note;
+    return result;
+  }
+
+  route('GET', /^\/api\/docs$/, async (req, res) => {
+    sendJson(res, 200, await runDocsQuery(req.query));
   });
 
   route('POST', /^\/api\/ask$/, async (req, res) => {
     const body = await readBody(req);
     try {
-      sendJson(res, 200, await indexer.embedder.ask(body.question, { maxChunks: body.maxChunks }));
+      const out = await indexer.embedder.ask(body.question, { maxChunks: body.maxChunks });
+      logAsk(body.question, out, 'app');
+      sendJson(res, 200, out);
     } catch (err) {
       sendJson(res, 422, { error: err.message });
     }
@@ -244,8 +273,14 @@ function createApp(store, jobs, indexer, watcher, options) {
     if (!doc) return sendError(res, Object.assign(new Error('Document not found'), { status: 404 }));
     const body = await readBody(req);
     const patch = applyDocPatch(doc, body);
+    const changedKeys = Object.keys(patch).filter((k) => JSON.stringify(patch[k]) !== JSON.stringify(doc[k]));
+    const diff = changedKeys.map((k) => k === 'custom' ? 'custom fields' : k + ': ' + shortVal(doc[k]) + ' \u2192 ' + shortVal(patch[k])).join('; ');
     const updated = store.updateDoc(doc.id, patch);
     store.reindexDoc(doc.id);
+    if (diff) {
+      store.log(doc.id, 'edit', diff);
+      indexer.bus.emit('doc.updated', store.getDoc(doc.id));
+    }
     sendJson(res, 200, updated);
   });
 
@@ -295,8 +330,10 @@ function createApp(store, jobs, indexer, watcher, options) {
     const doc = store.getDoc(m[1]);
     if (!doc) return sendError(res, Object.assign(new Error('Document not found'), { status: 404 }));
     const body = await readBody(req);
+    const before = doc.name;
     const updated = await files.rename(store, doc, body.name);
     store.reindexDoc(updated.id);
+    store.log(updated.id, 'rename', before + ' \u2192 ' + updated.name);
     sendJson(res, 200, updated);
   });
 
@@ -306,6 +343,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     const body = await readBody(req);
     const updated = await files.moveToRoot(store, doc, body.rootId);
     store.reindexDoc(updated.id);
+    store.log(updated.id, 'move', 'Moved to ' + updated.relPath);
     sendJson(res, 200, updated);
   });
 
@@ -313,6 +351,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     const doc = store.getDoc(m[1]);
     if (!doc) return sendError(res, Object.assign(new Error('Document not found'), { status: 404 }));
     const updated = await files.trash(store, doc);
+    store.log(updated.id, 'trash', 'Moved to the PaperGrid trash');
     sendJson(res, 200, updated);
   });
 
@@ -321,6 +360,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     if (!doc) return sendError(res, Object.assign(new Error('Document not found'), { status: 404 }));
     const updated = await files.restore(store, doc);
     store.reindexDoc(updated.id);
+    store.log(updated.id, 'restore', 'Restored from the trash');
     sendJson(res, 200, updated);
   });
 
@@ -482,7 +522,7 @@ function createApp(store, jobs, indexer, watcher, options) {
     const body = await readBody(req);
     const s = store.db.settings;
     const allowed = ['port', 'host', 'watch', 'scanOnStart', 'ocrEngine', 'ocrMaxPages', 'ocrLang',
-      'tesseractPath', 'ocrCliTemplate', 'ocrApiUrl', 'ocrApiKey', 'maxTextBytes', 'theme'];
+      'tesseractPath', 'ocrCliTemplate', 'ocrApiUrl', 'ocrApiKey', 'maxTextBytes', 'theme', 'autoOcr'];
     for (const key of allowed) {
       if (body[key] !== undefined) s[key] = body[key];
     }
@@ -501,6 +541,21 @@ function createApp(store, jobs, indexer, watcher, options) {
         if (body.embed[key] !== undefined) s.embed[key] = body.embed[key];
       }
     }
+    const nested = {
+      autoArrange: ['enabled', 'applyRules', 'suggest', 'rename', 'move'],
+      naming: ['template', 'folderTemplate', 'useAI'],
+      versioning: ['enabled', 'maxVersions', 'maxFileMB'],
+      reminders: ['enabled', 'leadDays', 'desktop'],
+      backup: ['dir', 'auto', 'everyHours', 'keep', 'includeText', 'includeSecrets'],
+      drive: ['clientId', 'folderName', 'auto']
+    };
+    for (const [group, keys] of Object.entries(nested)) {
+      if (body[group] && typeof body[group] === 'object') {
+        for (const key of keys) if (body[group][key] !== undefined) s[group][key] = body[group][key];
+      }
+    }
+    if (body.drive && body.drive.clientSecret) s.drive.clientSecret = body.drive.clientSecret;
+    if (body.drive && body.drive.disconnect) { s.drive.refreshToken = ''; s.drive.folderId = ''; }
     store.scheduleSave();
     if (watcher) watcher.refresh();
     sendJson(res, 200, settingsView());
@@ -538,11 +593,14 @@ function createApp(store, jobs, indexer, watcher, options) {
     }, 150);
   });
 
+  routes12.register({ route, sendJson, sendError, readBody, store, jobs, indexer, watcher, broadcast, runDocsQuery, logAsk, opts, util, applyDocPatch, reminders, automation, routes });
+
   // ---------- static files ----------
   const STATIC = {
     '/': 'index.html',
     '/index.html': 'index.html',
     '/app.js': 'app.js',
+    '/v12.js': 'v12.js',
     '/styles.css': 'styles.css',
     '/favicon.svg': 'favicon.svg'
   };
@@ -589,6 +647,16 @@ function createApp(store, jobs, indexer, watcher, options) {
       if (opts.log) opts.log(req.method + ' ' + pathname + ' ' + res.statusCode + ' ' + (Date.now() - started) + 'ms');
     });
     try {
+      const local = automation.isLocalRequest(req);
+      if (!local && !(pathname.startsWith('/api/v1/') || pathname === '/api/health')) {
+        return sendError(res, Object.assign(new Error('Only the token-protected /api/v1 API is available from other machines'), { status: 403 }));
+      }
+      if (pathname.startsWith('/api/v1/')) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-API-Key');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+        if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+      }
       if (pathname.startsWith('/api/')) {
         for (const r of routes) {
           if (r.method !== req.method) continue;

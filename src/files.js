@@ -149,4 +149,30 @@ function reveal(doc) {
   return true;
 }
 
-module.exports = { rename, moveToRoot, trash, restore, reveal, assertInsideRoot };
+// Rename and/or move inside the same watched folder. relFolder is relative to the root ('' = root itself).
+async function renameAndMove(store, doc, newName, relFolder) {
+  const root = assertInsideRoot(store, doc);
+  const clean = util.safeFileName(newName || doc.name);
+  const folder = String(relFolder === undefined || relFolder === null ? path.dirname(doc.relPath || '') : relFolder).replace(/\\/g, '/');
+  const dir = path.resolve(root.path, folder === '.' ? '' : folder);
+  if (!util.withinPath(root.path, dir)) {
+    const err = new Error('The target folder is outside the watched folder');
+    err.status = 400;
+    throw err;
+  }
+  const target = path.join(dir, clean);
+  if (path.resolve(target) === path.resolve(doc.path)) return doc;
+  if (fs.existsSync(target)) {
+    const err = new Error('A file already exists at ' + target);
+    err.status = 409;
+    throw err;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.renameSync(doc.path, target);
+  return store.updateDoc(doc.id, {
+    path: target, name: clean, relPath: relFrom(root.path, target),
+    ext: util.extOf(clean), kind: util.kindFor(clean), mime: util.mimeFor(clean)
+  });
+}
+
+module.exports = { renameAndMove, rename, moveToRoot, trash, restore, reveal, assertInsideRoot };

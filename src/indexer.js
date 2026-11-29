@@ -7,6 +7,10 @@ const extract = require('./extract');
 const ocr = require('./ocr');
 const ai = require('./ai');
 const { Embedder } = require('./embed');
+const versions = require('./versions');
+const rules = require('./rules');
+const naming = require('./naming');
+const filesLib = require('./files');
 
 class Jobs extends EventEmitter {
   constructor() {
@@ -75,6 +79,7 @@ class Indexer {
     this.jobs = jobs;
     this.getSettings = getSettings || (() => store.db.settings);
     this.scanning = new Set();
+    this.bus = new EventEmitter();
     this.embedder = new Embedder(store, this.getSettings);
   }
 
@@ -117,6 +122,7 @@ class Indexer {
       source = extracted.source || 'none';
       note = extracted.error || extracted.note || null;
     }
+    const changed = !!(existing && existing.sha256 && sha && existing.sha256 !== sha);
     let ocrStatus = 'skipped';
     if (!text && (kind === 'image' || kind === 'pdf')) ocrStatus = 'pending';
     let dupOf = null;
@@ -147,7 +153,12 @@ class Indexer {
       dupOf,
       missing: false
     };
-    if (existing) {
+    if (existing && changed) {
+      // the content changed: old OCR text and summary no longer describe the file
+      patch.ocr = { status: ocrStatus === 'pending' ? 'pending' : 'skipped', engine: null, at: null, error: null };
+      patch.summary = '';
+      patch.ai = Object.assign({}, existing.ai, { summaryAt: null, error: null });
+    } else if (existing) {
       patch.ocr = Object.assign({}, existing.ocr, {
         status: ocrStatus === 'pending' ? (existing.ocr && existing.ocr.status === 'done' ? 'done' : 'pending') : 'skipped'
       });
@@ -167,9 +178,16 @@ class Indexer {
     if (text) store.writeText(doc.id, text);
     else if (!existing) store.deleteText(doc.id);
     store.reindexDoc(doc.id);
+    const isNew = !existing;
+    versions.record(store, store.getDoc(doc.id), options.reason || (isNew ? 'added' : 'modified'));
+    if (isNew) store.log(doc.id, 'added', 'Found in ' + root.label, 'scan');
+    else if (changed) store.log(doc.id, 'modified', 'File content changed on disk', 'scan');
+    this.bus.emit(isNew ? 'doc.added' : 'doc.updated', store.getDoc(doc.id));
 
-    if (options.ocr && doc.ocr.status === 'pending') {
+    const wantOcr = options.ocr || (settings.autoOcr !== false && this._ocrAvailable(settings));
+    if (wantOcr && store.getDoc(doc.id).ocr.status === 'pending') {
       const res = await this.runOcr(doc.id);
+      await this._arrange(doc.id, isNew || changed);
       return { doc: store.getDoc(doc.id), skipped: false, ocr: res };
     }
     const wantSummary = (options.ai || (settings.ai && settings.ai.autoSummary)) && ai.isConfigured(settings);
@@ -177,7 +195,64 @@ class Indexer {
       await this.runSummary(doc.id).catch(() => null);
     }
     this._afterContent(doc.id);
+    await this._arrange(doc.id, isNew || changed);
     return { doc: store.getDoc(doc.id), skipped: false, note };
+  }
+
+  _ocrAvailable(settings) {
+    try { return Object.values(ocr.engineStatus(settings)).some((e) => e.available); } catch (e) { return false; }
+  }
+
+  // Optional auto-arrange: rules, suggestions from similar files, and naming schema. Off unless the user turns it on.
+  async _arrange(docId, fresh) {
+    const settings = this.getSettings();
+    const cfg = settings.autoArrange || {};
+    if (!cfg.enabled || !fresh) return null;
+    const store = this.store;
+    let doc = store.getDoc(docId);
+    if (!doc || doc.trashed) return null;
+    try {
+      if (cfg.applyRules !== false) {
+        const res = rules.applyToDoc(store, doc);
+        doc = res.doc;
+        if (settings.ai && settings.ai.autoEnrich && ai.isConfigured(settings)) await this.runEnrich(docId).catch(() => null);
+        doc = store.getDoc(docId);
+        if (cfg.suggest !== false && (!doc.docType || !doc.correspondent || !(doc.tags || []).length)) {
+          const sug = rules.suggestForDoc(store, doc);
+          store.updateDoc(docId, { suggest: sug ? Object.assign(sug, { at: util.nowIso() }) : null });
+        }
+        const wantsRename = cfg.rename && settings.naming && (settings.naming.template || settings.naming.folderTemplate);
+        if (wantsRename || cfg.move) await this.applyNaming(docId, { move: !!cfg.move });
+      }
+    } catch (err) {
+      store.log(docId, 'error', 'Auto-arrange failed: ' + err.message, 'rule');
+    }
+    this.bus.emit('doc.arranged', store.getDoc(docId));
+    return store.getDoc(docId);
+  }
+
+  async applyNaming(docId, opts) {
+    const store = this.store;
+    const doc = store.getDoc(docId);
+    const o = opts || {};
+    const [p] = await naming.preview(store, [doc], { folderTemplate: o.move ? undefined : '' });
+    if (!p || !p.changed) return doc;
+    return this.applyRename(docId, p);
+  }
+
+  async applyRename(docId, p) {
+    const store = this.store;
+    const doc = store.getDoc(docId);
+    const before = doc.relPath;
+    const patch = {};
+    for (const k of ['correspondent', 'docType', 'docDate', 'amount']) if (p.filled && p.filled[k] && !doc[k]) patch[k] = p.filled[k];
+    if (patch.correspondent) store.ensureCorrespondent(patch.correspondent);
+    if (patch.docType) store.ensureDocType(patch.docType);
+    if (Object.keys(patch).length) store.updateDoc(docId, patch);
+    const updated = await filesLib.renameAndMove(store, store.getDoc(docId), p.to, p.toFolder);
+    store.reindexDoc(docId);
+    store.log(docId, 'rename', before + ' \u2192 ' + updated.relPath, p.by || 'schema');
+    return updated;
   }
 
   async scan(rootId, opts) {
@@ -200,6 +275,7 @@ class Indexer {
         }
         this.scanning.add(root.id);
         const seen = new Set();
+        const addedDocs = [];
         for await (const fileInfo of util.walkFiles(root.path)) {
           if (options.signal && options.signal.aborted) break;
           seen.add(path.resolve(fileInfo.path));
@@ -207,9 +283,10 @@ class Indexer {
           try {
             const before = store.getByPath(fileInfo.path);
             const res = await this.processFile(root, fileInfo, options);
+            if (res.doc && res.doc.path) seen.add(path.resolve(res.doc.path));
             if (res.skipped) summary.skipped++;
             else if (before) summary.updated++;
-            else summary.added++;
+            else { summary.added++; if (res.doc) addedDocs.push(res.doc.id); }
           } catch (err) {
             summary.errors++;
           }
@@ -223,7 +300,12 @@ class Indexer {
         for (const doc of Array.from(store.docs.values())) {
           if (doc.rootId !== root.id || doc.trashed) continue;
           if (!seen.has(path.resolve(doc.path)) && !doc.missing) {
+            // same content appeared at a new path in this scan: it was moved or renamed, keep its history
+            const twin = doc.sha256 ? addedDocs.map((id) => store.getDoc(id)).find((d) => d && d.id !== doc.id && d.sha256 === doc.sha256) : null;
+            if (twin) { this._relink(doc, twin); summary.moved = (summary.moved || 0) + 1; continue; }
             store.updateDoc(doc.id, { missing: true });
+            store.log(doc.id, 'missing', 'File is no longer on disk', 'scan');
+            this.bus.emit('doc.deleted', store.getDoc(doc.id));
             summary.missing++;
           }
         }
@@ -233,11 +315,30 @@ class Indexer {
       }
       store.saveNow();
       this.jobs.finish(job.id);
+      this.bus.emit('scan.finished', summary);
       return Object.assign({ jobId: job.id }, summary);
     } catch (err) {
       this.jobs.finish(job.id, err);
       throw err;
     }
+  }
+
+  _relink(oldDoc, twin) {
+    const store = this.store;
+    const text = store.readText(twin.id);
+    const keep = Object.assign({}, twin);
+    store.removeDoc(twin.id);
+    this.embedder.remove(twin.id);
+    store.deleteText(twin.id);
+    versions.removeAll(store, twin.id);
+    const upd = store.updateDoc(oldDoc.id, {
+      rootId: keep.rootId, path: keep.path, relPath: keep.relPath, name: keep.name, ext: keep.ext, kind: keep.kind, mime: keep.mime,
+      size: keep.size, mtime: keep.mtime, missing: false, dupOf: null
+    });
+    if (text && !store.readText(oldDoc.id)) store.writeText(oldDoc.id, text);
+    store.reindexDoc(oldDoc.id);
+    store.log(oldDoc.id, 'moved', 'Moved or renamed outside PaperGrid to ' + upd.relPath, 'scan');
+    return upd;
   }
 
   async runOcr(docId) {

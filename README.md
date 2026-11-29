@@ -43,7 +43,7 @@ Tesseract struggles with mixed Arabic and English, handwriting and stamps. Paper
 
 | Preset | Where it runs | Notes |
 | --- | --- | --- |
-| Gemini 2.5 Flash / Pro | Cloud | Needs a Google AI Studio key. Pro is more accurate, Flash is cheaper and faster. |
+| Gemini 3.8 Flash / 3.5 Flash-Lite | Cloud | Needs a Google AI Studio key (free tier available). 3.8 Flash is more accurate, 3.5 Flash-Lite is cheaper and faster. |
 | Qwen2.5-VL 7B via Ollama | Your computer | `ollama pull qwen2.5vl:7b`. Nothing leaves the PC. Needs a decent GPU or patience. |
 | Qwen2.5-VL 72B via OpenRouter | Cloud | Strong open model, pay per page. |
 
@@ -121,6 +121,30 @@ src/files.js      rename, move, trash, restore, reveal in Explorer
 src/watcher.js    folder watching with debounce
 public/           the single-page UI
 ```
+
+## New in 1.2
+
+- **Watched folders.** Pick folders; PaperGrid watches them for new, changed, moved and renamed files. Moved or renamed files keep their history.
+- **Version history.** Every change on disk saves a copy with a timestamp. Restore or download any version from the file's Versions tab. The History tab logs edits, renames, moves and rule runs.
+- **Auto-arrange (opt-in).** Off by default. Turn it on in Rules, naming, auto-arrange. It can apply your rules, suggest type, correspondent and tags from similar files (you confirm), and rename or move files by a naming schema. Rules can be written by hand or learned from files you already labelled.
+- **Naming schema.** Example: `{date:YYYY-MM-DD}_{correspondent}_{docType}_{title}`. Variables: `{date}` `{year}` `{month}` `{day}` `{correspondent}` `{docType}` `{tags}` `{tag1}` `{amount}` `{title}` `{name}` `{ext}` `{folder}` `{seq:3}`. The AI can fill `{title}` and missing fields. Always preview before renaming.
+- **Arabic search.** Diacritics, alef and ya/ta-marbuta variants are normalised in search and rules, so dialect spellings and Modern Standard Arabic match each other. English works alongside.
+- **Insights.** Editable bar, column, line and donut charts over any field, dates, or the words inside your files. Click a bar to filter the table. Describe a chart in words to have the AI build it.
+- **Alarms.** Custom alarms per file plus an Expires date that alerts 30, 7 and 1 days ahead (configurable). In-app toast, browser notification and a Windows notification while PaperGrid runs.
+- **Ask stays grounded.** Answers come only from your files and cite them. If no source supports an answer you get a warning instead of a guess.
+- **Automation API.** Bearer tokens (read or edit) for `/api/v1`: `GET /docs` (search, filters, `format=csv`), `GET /docs/:id`, `GET /docs/:id/file`, `POST /ask`, `PATCH /docs/:id`, `POST /scan`, `GET /stats`. Webhooks push CSV or JSON on events or on a schedule (HMAC-signed). Ready-made Apps Script, curl and Python snippets are in the app. The server only listens on this computer. To reach it from Google, use a tunnel; tunnelled requests can only reach `/api/v1` and need a token.
+- **Backup.** Settings, schema, rules, charts, labels, notes, history, transcripts and Ask history, to a folder (including a Google Drive for desktop folder) or directly to Google Drive. Restore merges and never deletes files.
+
+### Google Drive setup
+
+1. In Google Cloud Console create a project, enable the Drive API, and create an OAuth client of type Desktop app.
+2. Paste the client ID and secret into Backup and restore, press Connect Google Drive and sign in.
+3. PaperGrid only has access to files it creates (the `drive.file` scope).
+4. If the consent screen stays in Testing mode, Google expires the sign-in after 7 days. Publish the app or reconnect. The simpler alternative is to point the backup folder at a Google Drive for desktop folder.
+
+### Models: local up to about 3 GB, or cloud
+
+See the Model guide in the app. Local: Qwen2.5-VL 3B for reading scans (3.2 GB, partly runs on CPU with a 3 GB GPU), BGE-M3, EmbeddingGemma or Qwen3-Embedding 0.6B for search, Qwen2.5 3B for summaries. Cloud: Gemini 3.8 Flash or 3.5 Flash-Lite and Gemini Embedding 2 through the OpenAI-compatible endpoint. Real-model Arabic accuracy depends on the model; try a few of your own files first. The Google Drive upload was tested against a mock server only.
 
 ## Limits worth knowing
 

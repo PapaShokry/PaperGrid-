@@ -359,12 +359,20 @@ class Embedder {
     const messages = [
       {
         role: 'system',
-        content: 'You answer questions using only the document excerpts provided. Excerpts may be Arabic, English or mixed. Answer in the language of the question. Cite the excerpts you used as [1], [2]. If the excerpts do not contain the answer, say so plainly. Never invent facts, names, dates or amounts.'
+        content: 'You answer questions using only the document excerpts provided. Excerpts may be Arabic, English or mixed. Answer in the language of the question. Every statement must come from the excerpts and end with its citation such as [1] or [2]. If the excerpts do not contain the answer, reply that you could not find it in the user\'s documents and do not guess. Never use outside knowledge. Never invent facts, names, dates or amounts.'
       },
       { role: 'user', content: 'Excerpts:\n"""\n' + context + '"""\n\nQuestion: ' + q }
     ];
     const res = await ai.chat(settings, messages, { temperature: 0.1, maxTokens: 900 });
-    return { answer: res.text, sources };
+    const answer = String(res.text || '');
+    const cited = /\[\d+\]/.test(answer);
+    const refused = /(could not find|couldn't find|not found in|no information|\u0644\u0645 \u0623\u062c\u062f|\u0644\u0627 \u062a\u062d\u062a\u0648\u064a|\u0644\u0645 \u0623\u0639\u062b\u0631)/i.test(answer);
+    const grounded = cited || refused;
+    return {
+      answer: grounded ? answer : answer + '\n\n(Warning: this answer has no citations, so it may not come from your files.)',
+      sources: cited ? sources : (refused ? [] : sources),
+      grounded
+    };
   }
 }
 
