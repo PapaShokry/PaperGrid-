@@ -28,6 +28,7 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
         Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
     }
+    pub fn log(&self,event:&str,code:u16)->R<()> {crate::native_log::write(&self.dir,event,code)?;Ok(())}
     pub fn import(&mut self, source: &Path) -> R<Value> {
         // This is an offline importer. Refuse even a stale engine marker rather than guessing.
         if source.join("server.json").exists() || source.join("lite.lock").exists() { return Err(error("legacy engine marker exists; close it and verify it has stopped before importing")); }

@@ -13,6 +13,8 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     let mut scan_status=Value::Null;
     for root in &roots{watcher.watch(root,RecursiveMode::Recursive)?;}
     if !roots.is_empty(){scan_status=lib.scan(&roots)?;}
+    lib.log("service-start",200)?;
+    let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
     let mut pending:Option<std::time::Instant>=None;
     let mut last_reconcile=std::time::Instant::now();
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
@@ -24,6 +26,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         }
         if !roots.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
             scan_status=match lib.scan(&roots){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
+            lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200})?;
             pending=None;last_reconcile=std::time::Instant::now();
         }
         let Some(mut req)=server.recv_timeout(std::time::Duration::from_millis(100))? else{continue;};
@@ -32,8 +35,12 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         let (path,query)=req.url().split_once('?').unwrap_or((req.url(),""));let path=path.to_string();
         let params:Vec<_>=form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let param=|key:&str|params.iter().find(|(k,_)|k==key).map(|(_,v)|v.as_str());
-        let (code,body)=if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {(401,json!({"error":"unauthorized"}))}
-        else if origin {(403,json!({"error":"browser origins disabled"}))}
+        if reject_window.elapsed()>=std::time::Duration::from_secs(60){rejected=0;reject_window=std::time::Instant::now();}
+        let mut event=match path.as_str(){"/api/health"=>"health","/api/status"=>"status","/api/docs"=>"documents","/api/doc"=>"document","/api/history"=>"history","/api/inventory"=>"inventory","/api/watch"=>"watch","/api/text-search"=>"text-search","/mcp"=>"mcp",_=>"unknown-route"};
+        let authorized=crate::library::constant_eq(auth.as_bytes(),expected.as_bytes());
+        let (code,body)=if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
+        else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}
+        else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
         else if req.method()==&Method::Get {
             let result=match path.as_str(){
                 "/api/health"=>Ok(json!({"ok":true,"engine":"rust","storage":"sqlite","readOnly":!allow_write})),
@@ -60,6 +67,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }else if req.method()==&Method::Patch && path=="/api/doc" {
+            event="metadata-edit";
             if !allow_write {(403,json!({"error":"write access disabled"}))}
             else if req.body_length().map(|n|n>1024*1024).unwrap_or(true){(413,json!({"error":"known body size up to 1 MiB required"}))}
             else {
@@ -78,7 +86,8 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     }
                 }
             }
-        }else{(405,json!({"error":"method unavailable"}))};
+        }else{event="method-rejected";(405,json!({"error":"method unavailable"}))};
+        lib.log(event,code)?;
         let response=Response::from_string(body.to_string()).with_status_code(StatusCode(code))
             .with_header(Header::from_bytes("Content-Type","application/json; charset=utf-8").unwrap())
             .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())

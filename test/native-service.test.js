@@ -33,6 +33,12 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   while(Date.now()<deadline){inventory=await(await fetch(url+'/api/inventory',{headers})).json();if(inventory.total===1)break;await new Promise(r=>setTimeout(r,100));}
   assert.equal(inventory.total,1,'watcher and HTTP share one native store');
   const watching=await(await fetch(url+'/api/watch',{headers})).json();assert.equal(watching.enabled,true);
+  for(let i=0;i<10;i++)await fetch(url+'/api/status');
+  assert.equal((await fetch(url+'/api/status')).status,429);
+  assert.equal((await fetch(url+'/api/status',{headers})).status,200,'valid token still works during invalid-request rate limit');
   await stop();
+  const log=fs.readFileSync(path.join(data,'native-logs','operations.jsonl'),'utf8');
+  assert.ok(log.includes('metadata-edit'));assert.ok(log.includes('rate-limited'));
+  assert.equal(log.includes(token),false);assert.equal(log.includes('native edit'),false);assert.equal(log.includes(root),false);
  }finally{if(child && child.exitCode===null){const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;}fs.rmSync(base,{recursive:true,force:true});}
 });

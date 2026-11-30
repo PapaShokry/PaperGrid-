@@ -9,6 +9,7 @@ mod native_scan;
 mod native_extract;
 mod native_service;
 mod native_mcp;
+mod native_log;
 mod mcp;
 mod norm;
 mod scan;
