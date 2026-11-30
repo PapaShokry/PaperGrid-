@@ -2,6 +2,7 @@
 //! searches it with Arabic-aware normalisation by streaming the file (no big in-memory copy),
 //! and serves the same data to AI agents over stdio MCP.
 mod index;
+mod library;
 mod mcp;
 mod norm;
 mod scan;
@@ -13,13 +14,31 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn usage() -> ! {
-    eprintln!("pgcore scan --root DIR [--root DIR...] --index FILE\npgcore search --index FILE [--limit N] QUERY...\npgcore dups --index FILE\npgcore status --index FILE\npgcore mcp --index FILE");
+    eprintln!("pgcore scan --root DIR [--root DIR...] --index FILE\npgcore search --index FILE [--limit N] QUERY...\npgcore dups --index FILE\npgcore status --index FILE\npgcore mcp --index FILE\npgcore library-status --data-dir DIR\npgcore library-search --data-dir DIR --query TEXT\npgcore library-serve --data-dir DIR --token-file FILE [--port N]");
     std::process::exit(2);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match args.first() { Some(c) => c.as_str(), None => usage() };
+    if cmd == "library-status" || cmd == "library-search" || cmd == "library-serve" {
+        let dir = match arg(&args, "--data-dir") { Some(d) => PathBuf::from(d), None => usage() };
+        let result = (|| -> Result<(), String> {
+            let lib = library::Library::open(&dir)?;
+            match cmd {
+                "library-status" => println!("{}", lib.status()),
+                "library-search" => println!("{}", lib.search(&arg(&args, "--query").unwrap_or_default(), 0, 200)),
+                _ => {
+                    let token = arg(&args, "--token-file").ok_or("--token-file required")?;
+                    let port = arg(&args, "--port").unwrap_or_else(|| "0".into()).parse::<u16>().map_err(|_| "invalid port")?;
+                    library::serve(lib, port, &PathBuf::from(token))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result { eprintln!("Rust library: {}", e); std::process::exit(1); }
+        return;
+    }
     let index = match arg(&args, "--index") { Some(p) => PathBuf::from(p), None => usage() };
     match cmd {
         "scan" => {
