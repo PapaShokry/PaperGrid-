@@ -4,6 +4,7 @@
 mod index;
 mod library;
 mod storage;
+mod snapshot;
 mod mcp;
 mod norm;
 mod scan;
@@ -22,6 +23,13 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match args.first() { Some(c) => c.as_str(), None => usage() };
+    if cmd.starts_with("snapshot-") {
+        match snapshot::run(&args) {
+            Ok(v) => println!("{}", v),
+            Err(e) => { eprintln!("Library snapshot: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
     if cmd.starts_with("native-") {
         match storage::run(&args) {
             Ok(v) => println!("{}", v),
