@@ -48,9 +48,13 @@ class Watcher {
       this.timers.delete(rootId);
       if (!this.active) return;
       if (!this.store.db.settings.watch) return;
-      // a scan reading cloud files (OneDrive) can itself raise change events: never chain scans from our own activity
-      if (this.indexer.scanning.size || this.store.bulk || Date.now() - (this.indexer.lastScanEnd || 0) < 60000) return;
-      this.indexer.scan(rootId, {}).catch((err) => this.log('Rescan failed: ' + err.message));
+      // Never drop a change. While a scan runs, try again shortly. Right after a scan, our own reads can raise
+      // events, so scan only when a cheap look at names, sizes and dates shows something really changed.
+      if (this.indexer.scanning.size || this.store.bulk) { this._schedule(rootId); return; }
+      const recent = Date.now() - (this.indexer.lastScanEnd || 0) < 60000;
+      const run = () => this.indexer.scan(rootId, {}).catch((err) => this.log('Rescan failed: ' + err.message));
+      if (!recent) { run(); return; }
+      this.indexer.hasChanges(rootId).then((changed) => { if (changed) run(); }).catch(() => {});
     }, 10000);
     if (timer.unref) timer.unref();
     this.timers.set(rootId, timer);

@@ -398,7 +398,7 @@ function bindOllamaPanel(wrap) {
       const box = $('#reqLive', wrap);
       if (all.requests.length && box) {
         box.innerHTML = '<table class="req-table"><thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Result</th><th>ms</th></tr></thead><tbody>' +
-          all.requests.slice().reverse().slice(0, 30).map((q) => '<tr><td>' + esc(new Date(q.startedAt).toLocaleTimeString()) + '</td><td>' + esc({ ai: 'summary/ask', vlm: 'vision', embed: 'embedding' }[q.kind] || q.kind) + '</td><td>' + esc(q.model) + '</td><td>' +
+          all.requests.slice().reverse().slice(0, 30).map((q) => '<tr><td>' + esc(new Date(q.startedAt).toLocaleTimeString()) + '</td><td>' + esc({ ai: 'summary/ask', vlm: 'vision', embed: 'embedding', unload: 'released' }[q.kind] || q.kind) + '</td><td>' + esc(q.model) + '</td><td>' +
             (q.status === 'running' ? '<span class="pill warn">running</span>' : q.status === 'ok' ? '<span class="pill ok">ok</span>' : '<span class="pill bad">' + esc(q.error || 'error') + '</span>') + '</td><td>' + (q.ms === null ? '' : q.ms) + '</td></tr>').join('') + '</tbody></table>';
       }
     } catch (err) { /* keep polling */ }

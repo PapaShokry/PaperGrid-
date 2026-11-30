@@ -82,6 +82,69 @@ class Indexer {
     this.scanning = new Set();
     this.bus = new EventEmitter();
     this.embedder = new Embedder(store, this.getSettings);
+    this.mq = { ocr: [], ai: [] };
+    this.mqBusy = false;
+  }
+
+  /** Puts one model job (ocr or ai summary) in the queue. Only one runs at a time: all OCR first, then summaries. */
+  queueModel(kind, docId) {
+    const list = this.mq[kind];
+    if (!list || list.includes(docId)) return;
+    list.push(docId);
+    this._pumpModels();
+  }
+
+  modelQueueState() { return { ocr: this.mq.ocr.length, ai: this.mq.ai.length, running: this.mqBusy }; }
+
+  async _pumpModels() {
+    if (this.mqBusy) return;
+    this.mqBusy = true;
+    const job = this.jobs.create('model', 'Reading and summarising files');
+    let done = 0;
+    const used = { ai: false, vlm: false, embed: false };
+    try {
+      for (;;) {
+        const kind = this.mq.ocr.length ? 'ocr' : (this.mq.ai.length ? 'ai' : null);
+        if (!kind) break;
+        const id = this.mq[kind].shift();
+        const doc = this.store.getDoc(id);
+        if (!doc || doc.trashed || doc.missing) continue;
+        this.jobs.update(job.id, { done, message: (kind === 'ocr' ? 'OCR: ' : 'Summary: ') + doc.name + ' \u00b7 ' + (this.mq.ocr.length + this.mq.ai.length) + ' waiting' });
+        try {
+          if (kind === 'ocr') {
+            used.vlm = true;
+            const r = await this.runOcr(id, { deferSummary: true });
+            await this._arrange(id, true).catch(() => null);
+            const st = this.getSettings();
+            if (r && r.ok && st.ai && st.ai.autoSummary && ai.isConfigured(st)) this.mq.ai.push(id);
+          } else {
+            used.ai = true;
+            await this.runSummary(id);
+          }
+        } catch (err) { /* one failed file never stops the queue */ }
+        done++;
+      }
+    } finally {
+      this.mqBusy = false;
+      this.jobs.finish(job.id);
+      this._releaseModels(used).catch(() => null);
+    }
+  }
+
+  /** After a run, ask a local Ollama to unload the models it was using so they stop holding memory. */
+  async _releaseModels(used) {
+    const st = this.getSettings();
+    const host = require('./ollama').hostOf(st);
+    const seen = new Set();
+    for (const key of ['ai', 'vlm']) {
+      const c = st[key] || {};
+      if (!c.enabled || !c.model || !String(c.baseUrl || '').startsWith(host)) continue;
+      if (seen.has(c.model)) continue;
+      seen.add(c.model);
+      try {
+        await require('./reqlog').tracked('unload', c.model, host + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: c.model, keep_alive: 0 }), signal: AbortSignal.timeout(10000) });
+      } catch (err) { /* Ollama may be gone */ }
+    }
   }
 
   _afterContent(docId) {
@@ -201,6 +264,12 @@ class Indexer {
     this.bus.emit(isNew ? 'doc.added' : 'doc.updated', store.getDoc(doc.id));
 
     const wantOcr = options.ocr || (settings.autoOcr !== false && this._ocrAvailable(settings));
+    if (wantOcr && store.getDoc(doc.id).ocr.status === 'pending' && !options.ocr) {
+      // automatic OCR is queued: scanning stays fast and only one model job runs at a time
+      this.queueModel('ocr', doc.id);
+      await this._arrange(doc.id, isNew || changed);
+      return { doc: store.getDoc(doc.id), skipped: false, ocr: { queued: true } };
+    }
     if (wantOcr && store.getDoc(doc.id).ocr.status === 'pending') {
       const res = await this.runOcr(doc.id);
       await this._arrange(doc.id, isNew || changed);
@@ -208,7 +277,8 @@ class Indexer {
     }
     const wantSummary = (options.ai || (settings.ai && settings.ai.autoSummary)) && ai.isConfigured(settings);
     if (wantSummary && !store.getDoc(doc.id).summary && (text || store.readText(doc.id))) {
-      await this.runSummary(doc.id).catch(() => null);
+      if (options.ai) await this.runSummary(doc.id).catch(() => null);
+      else this.queueModel('ai', doc.id);
     }
     this._afterContent(doc.id);
     await this._arrange(doc.id, isNew || changed);
@@ -282,6 +352,23 @@ class Indexer {
     store.reindexDoc(docId);
     store.log(docId, 'rename', before + ' \u2192 ' + updated.relPath, p.by || 'schema');
     return updated;
+  }
+
+  /** True when a folder has a new, changed or removed file. Reads only names, sizes and dates, never file content. */
+  async hasChanges(rootId) {
+    const store = this.store;
+    const root = store.getRoot(rootId);
+    if (!root || !fs.existsSync(root.path)) return false;
+    const seen = new Set();
+    for await (const f of util.walkFiles(root.path)) {
+      seen.add(path.resolve(f.path));
+      const d = store.getByPath(f.path);
+      if (!d || d.missing || d.mtime !== f.mtime || d.size !== f.size) return true;
+    }
+    for (const d of store.docs.values()) {
+      if (d.rootId === rootId && !d.trashed && !d.missing && !seen.has(path.resolve(d.path))) return true;
+    }
+    return false;
   }
 
   /** Runs scans one at a time so overlapping file-change events never index the same file twice. */
@@ -359,6 +446,12 @@ class Indexer {
       this.lastScanEnd = Date.now();
       store.saveNow();
       this.jobs.finish(job.id);
+      try {
+        const st = this.getSettings();
+        if (st.autoOcr !== false && this._ocrAvailable(st)) {
+          for (const d of store.docs.values()) if (!d.trashed && !d.missing && d.ocr && d.ocr.status === 'pending') this.queueModel('ocr', d.id);
+        }
+      } catch (e) { /* queueing is best effort */ }
       this.bus.emit('scan.finished', summary);
       return Object.assign({ jobId: job.id }, summary);
     } catch (err) {
@@ -388,7 +481,7 @@ class Indexer {
     return upd;
   }
 
-  async runOcr(docId) {
+  async runOcr(docId, runOpts) {
     const store = this.store;
     const settings = this.getSettings();
     const doc = store.getDoc(docId);
@@ -416,7 +509,7 @@ class Indexer {
     });
     store.reindexDoc(docId);
     // transcript is in; fill the summary column and the vector index right away when those are on
-    if (settings.ai && settings.ai.autoSummary && ai.isConfigured(settings)) {
+    if (!(runOpts && runOpts.deferSummary) && settings.ai && settings.ai.autoSummary && ai.isConfigured(settings)) {
       await this.runSummary(docId).catch(() => null);
     }
     this._afterContent(docId);
