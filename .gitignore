@@ -9,3 +9,5 @@ assets/pdfium.wasm
 dist-desktop/
 core/target/
 shell/target/
+native/target/
+shell/target/
