@@ -1,0 +1,42 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
+const run = (...args) => spawnSync(bin, args, { encoding: 'utf8' });
+const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+test('Rust metadata edits are transactional, revision checked, audited and survive backup/restore', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-edit-'));
+  try {
+    const source = path.join(base, 'source'); fs.mkdirSync(source);
+    const doc = { id: 'a', name: 'تقرير.pdf', path: 'synthetic/report.pdf', custom: { preserved: true }, versions: [{ n: 1 }], notes: '' };
+    const raw = JSON.stringify({ version: 1, documents: [doc], settings: { theme: 'light' } });
+    fs.writeFileSync(path.join(source, 'db.json'), raw);
+    const data = path.join(base, 'native'); ok('native-import', '--source', source, '--output', data);
+    const get = dir => ok('native-get', '--data-dir', dir, '--id', 'a');
+    assert.deepEqual(get(data), { document: doc, revision: 0 });
+    const patch = path.join(base, 'patch.json');
+    fs.writeFileSync(patch, JSON.stringify({ notes: 'ملاحظة', custom: { added: 123 }, tags: ['t1'], amount: 12.5 }));
+    const editArgs = ['native-edit', '--data-dir', data, '--id', 'a', '--revision', '0', '--patch-file', patch];
+    const result = ok(...editArgs); assert.equal(result.revision, 1); assert.equal(result.document.notes, 'ملاحظة');
+    assert.deepEqual(result.document.custom, { preserved: true, added: 123 }); assert.deepEqual(result.document.versions, doc.versions);
+    assert.notEqual(run(...editArgs).status, 0, 'stale edit must fail');
+    assert.deepEqual(get(data), result);
+    fs.writeFileSync(patch, JSON.stringify({ path: 'must-not-change' }));
+    assert.notEqual(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', '1', '--patch-file', patch).status, 0);
+    fs.writeFileSync(patch, JSON.stringify({ tags: 'wrong type' }));
+    assert.notEqual(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', '1', '--patch-file', patch).status, 0);
+    const history = ok('native-history', '--data-dir', data, '--id', 'a').history;
+    assert.equal(history.length, 1); assert.deepEqual(history[0].before, doc); assert.deepEqual(history[0].after, result.document);
+    const backup = path.join(base, 'backup'); ok('native-backup', '--data-dir', data, '--backup', backup);
+    const restored = path.join(base, 'restored'); ok('native-restore', '--backup', backup, '--output', restored);
+    assert.deepEqual(get(restored), result);
+    assert.deepEqual(ok('native-history', '--data-dir', restored, '--id', 'a').history, history);
+    assert.equal(fs.readFileSync(path.join(source, 'db.json'), 'utf8'), raw);
+    const exported = path.join(base, 'original.json'); ok('native-export-snapshot', '--data-dir', restored, '--output', exported);
+    assert.equal(fs.readFileSync(exported, 'utf8'), raw, 'original snapshot remains immutable after edits');
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});

@@ -20,7 +20,9 @@ impl Storage {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
         Ok(Self { conn, _lock: lock })
     }
     pub fn import(&mut self, source: &Path) -> R<Value> {
@@ -87,6 +89,52 @@ impl Storage {
         verify_backup(backup)?;
         Ok(json!({"verified":true,"backup":backup.to_string_lossy(),"bytes":bytes.len()}))
     }
+    pub fn document(&self, id: &str) -> R<Value> {
+        self.verify()?;
+        let original: String = self.conn.query_row("SELECT json FROM documents WHERE id=?1", [id], |r| r.get(0))?;
+        let mut doc: Value = serde_json::from_str(&original)?;
+        let mut revision = 0u64;
+        if let Ok((text, rev)) = self.conn.query_row("SELECT json,revision FROM edits WHERE id=?1", [id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,u64>(1)?))) {
+            doc = serde_json::from_str(&text)?; revision = rev;
+        }
+        Ok(json!({"document":doc,"revision":revision}))
+    }
+    pub fn edit(&mut self, id: &str, patch: &Value, expected: u64) -> R<Value> {
+        let fields = patch.as_object().ok_or("patch must be an object")?;
+        if fields.is_empty() { return Err(error("empty patch")); }
+        for (key, value) in fields {
+            match key.as_str() {
+                "notes" | "summary" => { if !value.is_string() { return Err(error("notes and summary must be strings")); } },
+                "correspondent" | "docType" | "docDate" | "expiryDate" => { if !value.is_string() && !value.is_null() { return Err(error("expected string or null")); } },
+                "amount" => { if !value.is_number() && !value.is_null() { return Err(error("amount must be a number or null")); } },
+                "tags" => { if !value.as_array().map(|v| v.iter().all(Value::is_string)).unwrap_or(false) { return Err(error("tags must be an array of string IDs")); } },
+                "custom" => { if !value.is_object() { return Err(error("custom must be an object")); } },
+                _ => return Err(error("field is not editable; file identity, content versions and paths are protected"))
+            }
+        }
+        let current = self.document(id)?;
+        if current["revision"].as_u64() != Some(expected) { return Err(error("revision conflict; reload the document before editing")); }
+        let before = current["document"].clone(); let mut after = before.clone();
+        for (key, value) in fields {
+            if key == "custom" {
+                if !after["custom"].is_object() { after["custom"] = json!({}); }
+                for (k,v) in value.as_object().unwrap() { after["custom"][k] = v.clone(); }
+            } else { after[key] = value.clone(); }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO edits (id,json,revision) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET json=excluded.json,revision=excluded.revision", params![id,after.to_string(),expected+1])?;
+        tx.execute("INSERT INTO edit_history (id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,before.to_string(),after.to_string()])?;
+        tx.commit()?;
+        self.document(id)
+    }
+    pub fn history(&self, id: &str) -> R<Value> {
+        self.document(id)?;
+        let mut stmt = self.conn.prepare("SELECT seq,before_json,after_json,at FROM edit_history WHERE id=?1 ORDER BY seq DESC LIMIT 100")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let mut result = Vec::new();
+        for (seq,before,after,at) in rows { result.push(json!({"seq":seq,"before":serde_json::from_str::<Value>(&before)?,"after":serde_json::from_str::<Value>(&after)?,"at":at})); }
+        Ok(json!({"history":result}))
+    }
     pub fn export_snapshot(&self, file: &Path) -> R<()> {
         self.verify()?;
         let raw: String = self.conn.query_row("SELECT value FROM meta WHERE key='legacy_json'", [], |r| r.get(0))?;
@@ -118,6 +166,21 @@ pub fn run(args: &[String]) -> R<Value> {
             // Separate new destination required. Never open a legacy directory as the native store.
             fs::create_dir(&output)?;
             Storage::open(&output, true)?.import(&source)
+        },
+        "native-get" | "native-history" | "native-edit" => {
+            let id = args.iter().position(|a| a == "--id").and_then(|i| args.get(i+1)).ok_or("--id required")?;
+            let mut lib = Storage::open(&arg("--data-dir")?, false)?;
+            match args[0].as_str() {
+                "native-get" => lib.document(id),
+                "native-history" => lib.history(id),
+                _ => {
+                    let rev = args.iter().position(|a| a == "--revision").and_then(|i| args.get(i+1)).ok_or("--revision required")?.parse::<u64>()?;
+                    let file = arg("--patch-file")?;
+                    if fs::metadata(&file)?.len() > 1024*1024 { return Err(error("patch exceeds 1 MiB")); }
+                    let patch: Value = serde_json::from_slice(&fs::read(file)?)?;
+                    lib.edit(id, &patch, rev)
+                }
+            }
         },
         "native-status" => Storage::open(&arg("--data-dir")?, false)?.status(),
         "native-backup" => Storage::open(&arg("--data-dir")?, false)?.backup(&arg("--backup")?),
