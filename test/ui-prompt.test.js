@@ -43,5 +43,8 @@ test('add tag, bulk tag and bulk correspondent work without window.prompt, and e
     assert.ok(r.docs.every((d) => (d.tags || []).includes('alpha')), 'bulk tag applied');
     assert.ok(r.docs.every((d) => d.correspondent === 'Bob'), 'bulk correspondent applied');
     assert.deepStrictEqual(page.errors.filter((e) => /prompt/.test(e)), []);
-  } finally { await page.close(); }
+  } finally {
+    await page.close();
+    app.watcher.stop(); app.server.close(); if (app.server.closeAllConnections) app.server.closeAllConnections();
+  }
 });
