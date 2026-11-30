@@ -40,7 +40,7 @@ const PS_OCR_SCRIPT = [
   '$ErrorActionPreference = "Stop"',
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   'Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null',
-  '$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1" })[0]',
+  '$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq \'IAsyncOperation`1\' })[0]',
   'function Await($WinRtTask, $ResultType) {',
   '  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)',
   '  $netTask = $asTask.Invoke($null, @($WinRtTask))',
@@ -62,7 +62,7 @@ const PS_OCR_SCRIPT = [
 ].join('\n');
 
 async function ocrWindows(filePath) {
-  const scriptPath = path.join(os.tmpdir(), 'papergrid-ocr-' + process.pid + '.ps1');
+  const scriptPath = path.join(os.tmpdir(), 'papergrid-ocr-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.ps1');
   fs.writeFileSync(scriptPath, PS_OCR_SCRIPT, 'utf8');
   try {
     const res = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, filePath], { timeout: 180000 });
@@ -239,10 +239,14 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+
 async function rasterizePdf(filePath, opts) {
   const options = opts || {};
   const maxPages = Math.max(1, Math.min(Number(options.maxPages) || 3, 20));
   const scale = Number(options.scale) || 2;
+  const bytes = fs.statSync(filePath).size;
+  if (bytes > MAX_PDF_BYTES) throw new Error('PDF is larger than ' + Math.round(MAX_PDF_BYTES / 1048576) + ' MB, skipped for OCR');
   const lib = await loadPdfium();
   const doc = await lib.loadDocument(new Uint8Array(fs.readFileSync(filePath)));
   const pages = [];
@@ -277,7 +281,21 @@ async function runEngine(engine, file, settings) {
   }
 }
 
+// At most two OCR jobs at once, so a big library cannot start dozens of heavy processes.
+let ocrActive = 0;
+const ocrWaiting = [];
+async function ocrSlot() {
+  if (ocrActive >= 2) await new Promise((resolve) => ocrWaiting.push(resolve));
+  ocrActive++;
+  return () => { ocrActive--; const next = ocrWaiting.shift(); if (next) next(); };
+}
+
 async function ocrFile(filePath, opts) {
+  const release = await ocrSlot();
+  try { return await ocrFileNow(filePath, opts); } finally { release(); }
+}
+
+async function ocrFileNow(filePath, opts) {
   const options = opts || {};
   const settings = options.settings || {};
   const engine = resolveEngine(settings);

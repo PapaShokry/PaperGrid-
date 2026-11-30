@@ -233,6 +233,12 @@ function bindPresets(wrap) {
       'openai': { baseUrl: 'https://api.openai.com/v1', model: 'text-embedding-3-small' }
     }
   };
+  $('#embPreset', wrap).addEventListener('change', (e) => {
+    const p = presets.emb[e.target.value];
+    if (!p) return;
+    $('#setEmbUrl', wrap).value = p.baseUrl; $('#setEmbModel', wrap).value = p.model; $('#setEmbOn', wrap).checked = true;
+    toast('Preset filled in. Add an API key if it is a cloud model, then press Test embeddings.');
+  });
   $('#vlmPreset', wrap).addEventListener('change', (e) => {
     const p = presets.vlm[e.target.value];
     if (!p) return;

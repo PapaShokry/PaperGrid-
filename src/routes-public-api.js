@@ -48,7 +48,7 @@ function register(ctx) {
   v1('GET', /^\/api\/v1\/docs\/([\w-]+)\/file$/, 'read', async (req, res, m) => {
     const d = need(m[1]);
     if (!fs.existsSync(d.path)) throw nf('The file is not on disk');
-    res.writeHead(200, { 'Content-Type': util.mimeFor(d.path), 'Content-Disposition': 'attachment; filename="' + encodeURIComponent(d.name) + '"', 'Content-Length': fs.statSync(d.path).size });
+    res.writeHead(200, { 'Content-Type': util.mimeFor(d.path), 'Content-Disposition': require('./http-utils').attachment(d.name), 'Content-Length': fs.statSync(d.path).size });
     fs.createReadStream(d.path).pipe(res);
   });
   v1('POST', /^\/api\/v1\/ask$/, 'read', async (req, res) => {

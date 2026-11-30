@@ -4,7 +4,7 @@
  * register() returns { runDocsQuery } because other route modules reuse the query.
  */
 const fs = require('fs');
-const { contentTypeFor } = require('./http-utils');
+const { contentTypeFor, attachment } = require('./http-utils');
 const files = require('./files');
 
 function register(ctx) {
@@ -210,7 +210,7 @@ function register(ctx) {
       'Cache-Control': 'no-store',
       'Accept-Ranges': 'bytes'
     };
-    if (download) headers['Content-Disposition'] = 'attachment; filename="' + encodeURIComponent(doc.name) + '"';
+    if (download) headers['Content-Disposition'] = attachment(doc.name);
     const range = req.headers.range;
     if (range && /^bytes=\d*-\d*$/.test(range)) {
       const [startRaw, endRaw] = range.replace('bytes=', '').split('-');

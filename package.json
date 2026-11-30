@@ -1,6 +1,6 @@
 {
   "name": "papergrid",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "private": true,
   "description": "PaperGrid - an Airtable-style local document manager with Paperless-ngx style indexing, pluggable OCR and AI summaries",
   "main": "src/main.js",

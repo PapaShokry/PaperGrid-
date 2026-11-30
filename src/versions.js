@@ -17,6 +17,7 @@ function cfg(store) {
 function record(store, doc, reason) {
   const c = cfg(store);
   if (!c.enabled || !doc || !doc.path || !fs.existsSync(doc.path)) return null;
+  if (!doc.sha256) return null; // content unknown (cloud-only or unreadable): nothing to compare, so no version
   const list = Array.isArray(doc.versions) ? doc.versions : [];
   const last = list[list.length - 1];
   if (last && last.sha256 && last.sha256 === doc.sha256) return null;

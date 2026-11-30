@@ -19,7 +19,7 @@ function register(ctx) {
     const d = need(m[1]);
     const v = versions.filePath(store, d, m[2]);
     if (!v) throw nf('That version file is not available');
-    res.writeHead(200, { 'Content-Type': util.mimeFor(v.entry.name || d.name), 'Content-Disposition': 'attachment; filename="' + encodeURIComponent('v' + v.entry.n + '_' + (v.entry.name || d.name)) + '"', 'Content-Length': fs.statSync(v.path).size });
+    res.writeHead(200, { 'Content-Type': util.mimeFor(v.entry.name || d.name), 'Content-Disposition': require('./http-utils').attachment('v' + v.entry.n + '_' + (v.entry.name || d.name)), 'Content-Length': fs.statSync(v.path).size });
     fs.createReadStream(v.path).pipe(res);
   });
   route('POST', /^\/api\/docs\/([\w-]+)\/versions\/(\d+)\/restore$/, async (req, res, m) => {

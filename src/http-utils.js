@@ -13,6 +13,13 @@ function sendJson(res, code, body) {
   res.end(payload);
 }
 
+/** Content-Disposition value that keeps Arabic and other non-ASCII names intact (RFC 5987) with a plain fallback. */
+function attachment(name) {
+  const clean = String(name || 'file').replace(/[\r\n"]/g, '_');
+  const ascii = clean.replace(/[^\x20-\x7e]/g, '_').replace(/[\\/]/g, '_');
+  return 'attachment; filename="' + ascii + '"; filename*=UTF-8\'\'' + encodeURIComponent(clean).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
 function sendError(res, err) {
   const code = err && err.status ? err.status : 500;
   sendJson(res, code, { error: (err && err.message) || 'Something went wrong' });
@@ -46,4 +53,4 @@ function readBody(req) {
 function contentTypeFor(file) {
   return util.mimeFor(file) || 'application/octet-stream';
 }
-module.exports = { sendJson, sendError, readBody, contentTypeFor };
+module.exports = { attachment, sendJson, sendError, readBody, contentTypeFor };

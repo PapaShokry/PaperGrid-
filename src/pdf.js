@@ -42,6 +42,7 @@ async function loadPdfium() {
 
 async function openPdf(filePath) {
   const lib = await loadPdfium();
+  if (fs.statSync(filePath).size > 25 * 1024 * 1024) throw new Error('PDF is larger than 25 MB, skipped');
   const bytes = new Uint8Array(fs.readFileSync(filePath));
   return lib.loadDocument(bytes);
 }

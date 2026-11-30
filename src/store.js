@@ -179,6 +179,13 @@ class Store {
     }
     this._loadDocuments(this.db.documents || []);
     this.reindexAll();
+    if (this._droppedIds && this._droppedIds.length) {
+      for (const id of this._droppedIds) {
+        try { fs.rmSync(path.join(this.dataDir, 'versions', id), { recursive: true, force: true }); } catch (e) { /* ignore */ }
+        try { fs.rmSync(this.textPath(id), { force: true }); } catch (e) { /* ignore */ }
+      }
+      this._droppedIds = [];
+    }
     if (this.mergedDuplicates) this.scheduleSave();
     return this;
   }
@@ -189,7 +196,18 @@ class Store {
     for (const doc of sorted) {
       const d = Object.assign(emptyDoc(), doc);
       const key = d.path ? pathKey(d.path) : null;
-      if (key && this.byPath.has(key)) { this.mergedDuplicates = (this.mergedDuplicates || 0) + 1; continue; }
+      if (key && this.byPath.has(key)) {
+        // clone from an old scan bug: drop it with its saved versions and text, the oldest entry keeps the history
+        this.mergedDuplicates = (this.mergedDuplicates || 0) + 1;
+        (this._droppedIds = this._droppedIds || []).push(d.id);
+        continue;
+      }
+      // old bug also copied one version per scan: keep one per distinct content
+      if (Array.isArray(d.versions) && d.versions.length > 1) {
+        const seenSha = new Set();
+        d.versions = d.versions.filter((v) => { const k = v.sha256 || ('n' + v.n); if (seenSha.has(k)) return false; seenSha.add(k); return true; });
+      }
+      if (Array.isArray(d.history) && d.history.length > 100) d.history = d.history.slice(-100);
       this.docs.set(d.id, d);
       if (key) this.byPath.set(key, d.id);
     }
@@ -235,9 +253,22 @@ class Store {
     if (this._saveTimer) return;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      this.saveNow();
-    }, this.bulk ? 15000 : 400);
+      this.saveAsync();
+    }, this.bulk ? 15000 : 3000);
     if (this._saveTimer.unref) this._saveTimer.unref();
+  }
+
+  /** Writes the database without blocking the app: serialise, then write in the background. One write at a time. */
+  saveAsync() {
+    if (this._saving) { this._dirtyAgain = true; return; }
+    this._saving = true;
+    this.db.documents = Array.from(this.docs.values());
+    this.db.savedAt = util.nowIso();
+    const payload = JSON.stringify(this.db);
+    const tmp = this.dbPath + '.tmp';
+    fs.promises.writeFile(tmp, payload).then(() => fs.promises.rename(tmp, this.dbPath)).then(() => { this._dirty = false; })
+      .catch((err) => console.error('Failed to save database:', err.message))
+      .finally(() => { this._saving = false; if (this._dirtyAgain) { this._dirtyAgain = false; this.scheduleSave(); } });
   }
 
   saveNow() {
@@ -246,7 +277,8 @@ class Store {
     this.db.savedAt = util.nowIso();
     const payload = JSON.stringify(this.db);
     try {
-      if (fs.existsSync(this.dbPath)) {
+      if (fs.existsSync(this.dbPath) && Date.now() - (this._lastBak || 0) > 3600000) {
+        this._lastBak = Date.now();
         try { fs.copyFileSync(this.dbPath, this.dbPath + '.bak'); } catch (e) { /* ignore */ }
       }
       util.atomicWrite(this.dbPath, payload);
@@ -326,6 +358,18 @@ class Store {
     const body = String(text || '');
     util.atomicWrite(this.textPath(id), body);
     return body.length;
+  }
+
+  /** First n characters of the saved text, reading only the start of the file (a grid page no longer loads whole documents). */
+  readTextHead(id, n) {
+    let fd = null;
+    try {
+      fd = fs.openSync(this.textPath(id), 'r');
+      const buf = Buffer.alloc(n * 4);
+      const got = fs.readSync(fd, buf, 0, buf.length, 0);
+      const text = buf.slice(0, got).toString('utf8').replace(/\uFFFD+$/, '');
+      return text.length > n ? text.slice(0, n) + '\u2026' : text;
+    } catch (e) { return ''; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) { /* ignore */ } } }
   }
 
   readText(id) {
@@ -523,10 +567,13 @@ class Store {
 
   // Copy PaperGrid's own data (database, extracted text, saved versions, trash) to a sibling folder.
   backupData() {
+    // one backup per minute: repeated clicks or calls return the one just made
+    if (this._lastBackup && Date.now() - this._lastBackup.at < 60000 && fs.existsSync(this._lastBackup.dest)) return this._lastBackup.dest;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const dest = path.join(path.dirname(path.resolve(this.dataDir)), path.basename(path.resolve(this.dataDir)) + '-backup-' + stamp);
     this.saveNow();
     fs.cpSync(this.dataDir, dest, { recursive: true });
+    this._lastBackup = { at: Date.now(), dest };
     return dest;
   }
 
@@ -770,8 +817,7 @@ class Store {
       out.versionCount = (doc.versions || []).length;
       out.versions = undefined;
       out.history = undefined;
-      const full = this.readText(doc.id) || '';
-      out.transcript = full.length > 1500 ? full.slice(0, 1500) + '\u2026' : full;
+      out.transcript = this.readTextHead(doc.id, 1500);
       if (searchScores && options.q) {
         const sem = options.snippets && options.snippets.get(doc.id);
         out.snippet = sem ? sem.replace(/\s+/g, ' ').slice(0, 240) : this._snippetFor(doc, options.q);

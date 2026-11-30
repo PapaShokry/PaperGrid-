@@ -155,7 +155,9 @@ async function* walkFiles(root, opts) {
       }
       count++;
       if (count > maxFiles) return;
-      yield { path: full, name: ent.name, ext: extOf(ent.name), size: st.size, mtime: st.mtimeMs };
+      // OneDrive "online only" files report a size but have no space allocated on disk. Reading them would download them.
+      const cloud = process.platform === 'win32' && st.size > 4096 && st.blocks === 0;
+      yield { path: full, name: ent.name, ext: extOf(ent.name), size: st.size, mtime: st.mtimeMs, cloud };
     }
   }
 }

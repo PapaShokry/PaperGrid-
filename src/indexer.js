@@ -94,7 +94,19 @@ class Indexer {
     return ocr.ocrFile(doc.path, { settings, maxPages: settings.ocrMaxPages || 3 });
   }
 
+  /** Indexes one file. Calls for the same path run one after another, so two callers can never create two records. */
   async processFile(root, fileInfo, opts) {
+    const key = path.resolve(fileInfo.path).toLowerCase();
+    this._locks = this._locks || new Map();
+    const prev = this._locks.get(key) || Promise.resolve();
+    const run = prev.then(() => this._processFile(root, fileInfo, opts));
+    const tail = run.catch(() => null);
+    this._locks.set(key, tail);
+    tail.then(() => { if (this._locks.get(key) === tail) this._locks.delete(key); });
+    return run;
+  }
+
+  async _processFile(root, fileInfo, opts) {
     const options = opts || {};
     const store = this.store;
     const settings = this.getSettings();
@@ -104,6 +116,7 @@ class Indexer {
       return { doc: existing, skipped: true };
     }
     const kind = util.kindFor(full);
+    if (fileInfo.cloud) return this._indexCloudOnly(root, fileInfo, existing, kind);
     let sha = null;
     try {
       sha = await util.sha256File(full);
@@ -200,6 +213,19 @@ class Indexer {
     this._afterContent(doc.id);
     await this._arrange(doc.id, isNew || changed);
     return { doc: store.getDoc(doc.id), skipped: false, note };
+  }
+
+  /** Records a OneDrive online-only file by name, size and date without reading it, so scanning never downloads it. */
+  _indexCloudOnly(root, fileInfo, existing, kind) {
+    const store = this.store;
+    const doc = store.upsertDoc({
+      id: existing ? existing.id : undefined, rootId: root.id, path: fileInfo.path, relPath: path.relative(root.path, fileInfo.path),
+      name: fileInfo.name, ext: fileInfo.ext, kind, mime: util.mimeFor(fileInfo.path), size: fileInfo.size, mtime: fileInfo.mtime,
+      missing: false, cloudOnly: true,
+      ocr: { status: 'skipped', engine: null, at: null, error: 'Online-only OneDrive file, not downloaded' }
+    });
+    if (!existing) store.log(doc.id, 'added', 'Found in ' + root.label + ' (online-only, not downloaded)', 'scan');
+    return { doc, skipped: false, note: 'cloud-only' };
   }
 
   _ocrAvailable(settings) {

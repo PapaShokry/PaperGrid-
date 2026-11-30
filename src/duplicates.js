@@ -50,10 +50,18 @@ function find(store, opts) {
       if (r !== r2 && under(r2.path, r.path)) causes.push('Folder "' + r2.label + '" is inside folder "' + r.label + '", so its files are listed twice.');
     }
   }
+  const paths = new Map();
+  let clones = 0;
+  for (const d of store.docs.values()) {
+    if (d.trashed || !d.path) continue;
+    const k = path.resolve(d.path).toLowerCase();
+    if (paths.has(k)) clones++; else paths.set(k, 1);
+  }
+  if (clones) causes.push(clones + ' entries point at a file path that already has an entry (clones from an old scan bug). Restart PaperGrid to merge them.');
   const inData = [];
   for (const g of groups) for (const f of g.files) if (under(f.path, dataDir)) inData.push(f.path);
   if (inData.length) causes.push(inData.length + ' duplicate entries are files inside the PaperGrid data folder.');
-  return { groups, summary: { groups: groups.length, extraCopies: extra, wastedBytes: wasted, scanned: Array.from(by.values()).reduce((n, a) => n + a.length, 0) }, causes };
+  return { groups, summary: { samePathClones: clones, groups: groups.length, extraCopies: extra, wastedBytes: wasted, scanned: Array.from(by.values()).reduce((n, a) => n + a.length, 0) }, causes };
 }
 
 // Which of the requested ids may be trashed: each group must keep at least one live copy.
