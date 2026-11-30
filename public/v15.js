@@ -148,6 +148,7 @@
     const wrap = openModal({
       title: 'Agent access (MCP)', wide: true,
       body: '<div class="form-hint">Lets an AI agent running on this PC (Claude, Cursor, a script) look at PaperGrid settings and diagnostics. It is <b>off by default</b>, needs its own token, only works from this PC, and starts <b>read-only</b>. API keys are never shown to the agent. It can never reset, delete or trash anything. Every call is logged below.</div>' +
+        (st.stdio ? '<div class="section-title">Easiest: local program (no token, read-only)</div><div class="form-hint">Paste this into the MCP settings of Claude Desktop, Cursor or any agent that can start a local program. It connects instantly and only reads.</div><pre class="answer-box" style="user-select:all;overflow:auto">' + esc(JSON.stringify({ mcpServers: { papergrid: st.stdio } }, null, 2)) + '</pre>' : '') +
         '<div class="section-title">Switch</div>' +
         '<label class="check-row"><input type="checkbox" id="agOn"' + (st.enabled ? ' checked' : '') + (st.hasToken ? '' : ' disabled') + '> Allow agents to connect (read-only)</label>' +
         '<label class="check-row"><input type="checkbox" id="agWrite"' + (st.allowWrite ? ' checked' : '') + (st.enabled ? '' : ' disabled') + '> Also allow changing safe settings and starting scans</label>' +

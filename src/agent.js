@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const util = require('./util');
 
-const SERVER_INFO = { name: 'papergrid', version: '1.6.3' };
+const SERVER_INFO = { name: 'papergrid', version: '1.7.0' };
 const SECRET_KEYS = /(apikey|secret|token|password|refresh)/i;
 
 function hash(t) { return crypto.createHash('sha256').update(String(t)).digest('hex'); }
@@ -20,7 +20,7 @@ function cfg(store) {
 
 function publicStatus(store, port) {
   const a = cfg(store);
-  return { enabled: !!a.enabled, allowWrite: !!a.allowWrite, hasToken: !!a.tokenHash, tokenPrefix: a.tokenPrefix || '', createdAt: a.createdAt, lastUsedAt: a.lastUsedAt, endpoint: port ? 'http://127.0.0.1:' + port + '/api/agent/mcp' : null };
+  return { enabled: !!a.enabled, allowWrite: !!a.allowWrite, hasToken: !!a.tokenHash, tokenPrefix: a.tokenPrefix || '', createdAt: a.createdAt, lastUsedAt: a.lastUsedAt, endpoint: port ? 'http://127.0.0.1:' + port + '/api/agent/mcp' : null, stdio: require('./core-bridge').stdioConfig(store) };
 }
 
 function newToken(store) {

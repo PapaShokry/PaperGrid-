@@ -135,6 +135,7 @@ async function startServer(opts) {
   const url = 'http://127.0.0.1:' + port + '/';
   writeServerInfo(dataDir, { pid: process.pid, port, url, startedAt: new Date().toISOString() });
 
+  indexer.bus.on('scan.finished', () => { require('./core-bridge').sync(store, log).catch(() => null); });
   if (store.db.settings.watch) watcher.start();
   if (store.db.settings.scanOnStart && store.db.roots.length) {
     indexer.scan(null, {}).catch((err) => console.log('Startup scan failed: ' + err.message));
