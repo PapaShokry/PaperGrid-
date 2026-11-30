@@ -109,17 +109,17 @@ function openSettingsModal() {
   const wrap = openModal({
     title: 'Settings',
     wide: true,
-    body: [
-      settingsOcrSection(s, engines),
-      settingsVisionSection(s),
-      settingsEmbedSection(s),
-      settingsAiSection(s),
-      settingsIndexingSection(s),
-      settingsLibrarySection(),
-      settingsAboutSection()
-    ].join(''),
+    body: '<div class="set-tabs" id="setTabs">' +
+      [['models', 'Models'], ['ocr', 'OCR'], ['library', 'Library'], ['about', 'About']].map((t, i) => '<button class="set-tab' + (i ? '' : ' active') + '" data-page="' + t[0] + '">' + t[1] + '</button>').join('') +
+      '</div>' +
+      '<div class="set-page" data-page="models">' + settingsOllamaSection() + settingsAiSection(s) + settingsVisionSection(s) + settingsEmbedSection(s) + '</div>' +
+      '<div class="set-page" data-page="ocr" hidden>' + settingsOcrSection(s, engines) + '</div>' +
+      '<div class="set-page" data-page="library" hidden>' + settingsIndexingSection(s) + settingsLibrarySection() + '</div>' +
+      '<div class="set-page" data-page="about" hidden>' + settingsAboutSection() + '</div>',
     footer: '<button class="ghost-btn" id="testVlm">Test vision</button><button class="ghost-btn" id="testEmb">Test embeddings</button><button class="ghost-btn" id="buildIndex">Build semantic index</button><button class="ghost-btn" id="testAi">Test AI</button><button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="saveSettings">Save</button>'
   });
+  bindSettingsTabs(wrap);
+  bindOllamaPanel(wrap);
   bindLibraryHealth(wrap);
   bindLibraryReset(wrap);
   bindAiTest(wrap);
@@ -310,4 +310,102 @@ function bindSaveSettings(wrap) {
       toast('Settings saved');
     } catch (err) { toast(err.message, 'error'); }
   });
+}
+
+
+/** Page tabs. Every field stays in the dialog, so Save writes all pages at once. */
+function bindSettingsTabs(wrap) {
+  $$('.set-tab', wrap).forEach((tab) => tab.addEventListener('click', () => {
+    $$('.set-tab', wrap).forEach((t) => t.classList.toggle('active', t === tab));
+    $$('.set-page', wrap).forEach((pg) => { pg.hidden = pg.dataset.page !== tab.dataset.page; });
+  }));
+}
+
+function settingsOllamaSection() {
+  const rows = [['ai', 'Summaries, metadata and Ask'], ['vlm', 'Vision OCR (scans, photos)'], ['embed', 'Semantic search (embeddings)']];
+  return '<div class="section-title">Ollama on this PC</div>' +
+    '<div id="ollamaBox" class="form-hint">Checking Ollama…</div>' +
+    '<div class="ollama-tasks">' + rows.map((r) => '<div class="ollama-row"><span class="ollama-task">' + esc(r[1]) + '</span>' +
+      '<select id="ollamaPick-' + r[0] + '"><option value="">Pick a model</option></select>' +
+      '<button class="ghost-btn" data-use="' + r[0] + '">Use for this</button><span class="form-hint" id="ollamaCur-' + r[0] + '"></span></div>').join('') + '</div>' +
+    '<div style="margin:8px 0"><button class="ghost-btn" id="ollamaRefresh">Refresh models</button></div>' +
+    '<div class="section-title">Live model requests</div>' +
+    '<div id="reqLive" class="req-live"><div class="form-hint">No requests yet. They appear here as PaperGrid calls a model.</div></div>';
+}
+
+const TASK_FIELDS = { ai: ['setAiOn', 'setAiUrl', 'setAiModel', 'setAiKey'], vlm: ['setVlmOn', 'setVlmUrl', 'setVlmModel', 'setVlmKey'], embed: ['setEmbOn', 'setEmbUrl', 'setEmbModel', 'setEmbKey'] };
+
+/** Lists the models installed in Ollama, lets each task use one (saved at once), and shows model requests live. */
+function bindOllamaPanel(wrap) {
+  let host = 'http://127.0.0.1:11434';
+  let lastId = 0;
+  const alive = () => document.body.contains(wrap);
+  const showCurrent = () => {
+    for (const task of Object.keys(TASK_FIELDS)) {
+      const f = TASK_FIELDS[task];
+      const el = $('#ollamaCur-' + task, wrap);
+      if (el) el.textContent = $('#' + f[2], wrap).value ? 'Now: ' + $('#' + f[2], wrap).value : 'Not set';
+    }
+  };
+  const refresh = async () => {
+    const box = $('#ollamaBox', wrap);
+    if (!box) return;
+    try {
+      const st = await api('/ollama/status');
+      host = st.host || host;
+      if (!st.running) {
+        box.innerHTML = '<span class="pill bad">not running</span> ' + esc(st.error || 'Ollama is not running.');
+      } else {
+        box.innerHTML = '<span class="pill ok">running</span> Ollama ' + esc(st.version || '') + ' at ' + esc(st.host) + '. ' + st.models.length + ' model(s) installed' +
+          (st.loaded && st.loaded.length ? '; in memory now: ' + esc(st.loaded.join(', ')) : '') + '.';
+      }
+      for (const task of Object.keys(TASK_FIELDS)) {
+        const sel = $('#ollamaPick-' + task, wrap);
+        if (!sel) continue;
+        const keep = sel.value || $('#' + TASK_FIELDS[task][2], wrap).value;
+        sel.innerHTML = '<option value="">Pick a model</option>' + st.models.map((m) => '<option value="' + esc(m.name) + '">' + esc(m.name) + '</option>').join('');
+        if (st.models.some((m) => m.name === keep)) sel.value = keep;
+      }
+    } catch (err) { box.textContent = 'Could not check Ollama: ' + err.message; }
+    showCurrent();
+  };
+  $$('[data-use]', wrap).forEach((btn) => btn.addEventListener('click', async () => {
+    const task = btn.dataset.use;
+    const model = $('#ollamaPick-' + task, wrap).value;
+    if (!model) { toast('Pick a model first', 'error'); return; }
+    try {
+      await api('/settings', { method: 'PATCH', body: { [task]: { enabled: true, baseUrl: host + '/v1', apiKey: '', model } } });
+      const f = TASK_FIELDS[task];
+      $('#' + f[0], wrap).checked = true; $('#' + f[1], wrap).value = host + '/v1'; $('#' + f[2], wrap).value = model; $('#' + f[3], wrap).value = '';
+      showCurrent();
+      await refreshBoot();
+      toast(model + ' saved for this task');
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+  $('#ollamaRefresh', wrap).addEventListener('click', refresh);
+  const poll = async () => {
+    if (!alive()) return;
+    try {
+      const r = await api('/ai/requests?after=' + lastId);
+      if (r.requests.length) {
+        const box = $('#reqLive', wrap);
+        if (lastId === 0) box.innerHTML = '';
+        for (const q of r.requests) {
+          lastId = Math.max(lastId, q.id);
+        }
+      }
+      const all = await api('/ai/requests');
+      const box = $('#reqLive', wrap);
+      if (all.requests.length && box) {
+        box.innerHTML = '<table class="req-table"><thead><tr><th>Time</th><th>Task</th><th>Model</th><th>Result</th><th>ms</th></tr></thead><tbody>' +
+          all.requests.slice().reverse().slice(0, 30).map((q) => '<tr><td>' + esc(new Date(q.startedAt).toLocaleTimeString()) + '</td><td>' + esc({ ai: 'summary/ask', vlm: 'vision', embed: 'embedding' }[q.kind] || q.kind) + '</td><td>' + esc(q.model) + '</td><td>' +
+            (q.status === 'running' ? '<span class="pill warn">running</span>' : q.status === 'ok' ? '<span class="pill ok">ok</span>' : '<span class="pill bad">' + esc(q.error || 'error') + '</span>') + '</td><td>' + (q.ms === null ? '' : q.ms) + '</td></tr>').join('') + '</tbody></table>';
+      }
+    } catch (err) { /* keep polling */ }
+    setTimeout(poll, 2000);
+  };
+  refresh();
+  setTimeout(refresh, 0);
+  poll();
+  const again = setInterval(() => { if (!alive()) clearInterval(again); else refresh(); }, 15000);
 }

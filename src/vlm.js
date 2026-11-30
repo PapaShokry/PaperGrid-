@@ -50,7 +50,7 @@ async function transcribeImageBuffer(settings, buf, mime) {
   };
   let res;
   try {
-    res = await fetch(url, {
+    res = await require('./reqlog').tracked('vlm', body.model, url, {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json' }, conn.apiKey ? { Authorization: 'Bearer ' + conn.apiKey } : {}),
       body: JSON.stringify(body),

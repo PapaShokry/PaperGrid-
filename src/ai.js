@@ -32,7 +32,7 @@ async function chat(settings, messages, opts) {
   if (options.json) body.response_format = { type: 'json_object' };
   let res;
   try {
-    res = await fetch(url, {
+    res = await require('./reqlog').tracked('ai', body.model, url, {
       method: 'POST',
       headers: Object.assign(
         { 'Content-Type': 'application/json' },

@@ -52,6 +52,10 @@ function register(ctx) {
     if (watcher) watcher.refresh();
     sendJson(res, 200, settingsView());
   });
+  route('GET', /^\/api\/ai\/requests$/, async (req, res) => {
+    const u = new URL(req.url, 'http://x');
+    sendJson(res, 200, { requests: require('./reqlog').list(u.searchParams.get('after')) });
+  });
   route('POST', /^\/api\/settings\/test-ai$/, async (req, res) => {
     try {
       const result = await ai.testConnection(store.db.settings);

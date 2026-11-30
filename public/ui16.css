@@ -225,3 +225,14 @@ table.grid thead th.drop-after { box-shadow: inset -3px 0 0 var(--accent); }
 table.grid thead th[draggable="true"] { cursor: grab; }
 table.grid td.cell, table.grid thead th { overflow: hidden; text-overflow: ellipsis; }
 table.grid thead th .col-resize { overflow: visible; }
+
+.set-tabs { display: flex; gap: 4px; margin: -4px 0 12px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); z-index: 3; }
+.set-tab { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 14px; cursor: pointer; color: var(--muted); font: inherit; font-weight: 600; }
+.set-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.set-page[hidden] { display: none; }
+.ollama-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+.ollama-task { width: 210px; font-weight: 600; }
+.ollama-row select { min-width: 200px; }
+.req-live { max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+.req-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.req-table th, .req-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--border); }

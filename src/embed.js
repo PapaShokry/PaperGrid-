@@ -79,7 +79,7 @@ async function embedTexts(settings, texts) {
   if (conn.dimensions) body.dimensions = conn.dimensions;
   let res;
   try {
-    res = await fetch(url, {
+    res = await require('./reqlog').tracked('embed', conn.model, url, {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json' }, conn.apiKey ? { Authorization: 'Bearer ' + conn.apiKey } : {}),
       body: JSON.stringify(body),
