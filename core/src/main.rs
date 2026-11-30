@@ -7,6 +7,7 @@ mod storage;
 mod snapshot;
 mod native_scan;
 mod native_extract;
+mod rich_extract;
 mod native_service;
 mod native_mcp;
 mod native_log;
@@ -28,6 +29,17 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match args.first() { Some(c) => c.as_str(), None => usage() };
+    if cmd == "extract-rich" {
+        // pgcore extract-rich --file PATH : builds an inventory-style record from the file and extracts PDF/Office text.
+        let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let f = arg(&args, "--file").ok_or("--file required")?;
+            let md = std::fs::symlink_metadata(&f)?;
+            let mtime = md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+            rich_extract::extract(&serde_json::json!({"path": f, "size": md.len(), "mtime": mtime}))
+        })();
+        match result { Ok(v) => println!("{}", v), Err(e) => { eprintln!("Rich extraction: {}", e); std::process::exit(1); } }
+        return;
+    }
     if cmd.starts_with("snapshot-") {
         match snapshot::run(&args) {
             Ok(v) => println!("{}", v),
