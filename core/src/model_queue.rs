@@ -406,7 +406,7 @@ mod tests {
         let dir = tmp("perm");
         let q = Queue::open(&dir).unwrap();
         let id = q.enqueue("ocr", None, None, &json!({"path": dir.join("missing.png").to_str().unwrap()}), 0).unwrap();
-        std::env::set_var("PG_TEST_KEY", "k");
+        std::env::set_var("PG_TEST_KEY", "secret-key-123");
         q.run_next(&cfg("http://127.0.0.1:9", "ollama")).unwrap();
         let j = q.job(id).unwrap().unwrap();
         assert_eq!(j["status"], "failed"); assert_eq!(j["attempts"], 1);
@@ -424,7 +424,7 @@ mod tests {
     fn rejects_non_image_and_oversize_inputs() {
         let dir = tmp("img");
         let bad = dir.join("a.png"); fs::write(&bad, b"not an image").unwrap();
-        let p = load_provider(&{ std::env::set_var("PG_TEST_KEY", "k"); cfg("http://127.0.0.1:9", "ollama") }, "ocr").unwrap();
+        let p = load_provider(&{ std::env::set_var("PG_TEST_KEY", "secret-key-123"); cfg("http://127.0.0.1:9", "ollama") }, "ocr").unwrap();
         assert!(build_generate(&p, "x", None, Some(&fs::read(&bad).unwrap())).is_err());
     }
 }
