@@ -144,12 +144,18 @@ function bindToolbar() {
   });
 }
 
-/** Global keyboard shortcuts: "/" focuses search, Escape closes the top layer. */
+/** Global keyboard shortcuts: "/" or Ctrl/Cmd+F focuses search, Escape closes the top layer. */
 function bindKeyboard() {
   document.addEventListener('keydown', (e) => {
     if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement.tagName)) {
       e.preventDefault();
       $('#searchInput').focus();
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      const box = $('#searchInput');
+      box.focus();
+      box.select();
     }
     if (e.key === 'Escape') {
       if ($('#modalRoot').children.length) closeModal();
