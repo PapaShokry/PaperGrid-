@@ -79,11 +79,11 @@ impl Storage {
         let check: String = copied.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if check != "ok" { return Err(error("backup integrity check failed")); }
         drop(copied);
-        File::open(&target)?.sync_all()?;
+        OpenOptions::new().write(true).open(&target)?.sync_all()?;
         let bytes = fs::read(&target)?;
         let manifest = json!({"kind":"papergrid-native-backup-v1","bytes":bytes.len(),"sha256":digest(&bytes)});
         fs::write(backup.join("manifest.json"), manifest.to_string())?;
-        File::open(backup.join("manifest.json"))?.sync_all()?;
+        OpenOptions::new().write(true).open(backup.join("manifest.json"))?.sync_all()?;
         verify_backup(backup)?;
         Ok(json!({"verified":true,"backup":backup.to_string_lossy(),"bytes":bytes.len()}))
     }
