@@ -8,6 +8,7 @@ mod snapshot;
 mod native_scan;
 mod native_extract;
 mod rich_extract;
+mod model_queue;
 mod native_service;
 mod native_mcp;
 mod native_log;
@@ -29,6 +30,13 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match args.first() { Some(c) => c.as_str(), None => usage() };
+    if cmd.starts_with("queue-") {
+        match model_queue::run_cli(&args) {
+            Ok(v) => println!("{}", v),
+            Err(e) => { eprintln!("Model queue: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
     if cmd == "extract-rich" {
         // pgcore extract-rich --file PATH : builds an inventory-style record from the file and extracts PDF/Office text.
         let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {

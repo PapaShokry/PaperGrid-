@@ -1,0 +1,15 @@
+# Native PDF/Office extraction and model queue
+
+## Rich extraction (`core/src/rich_extract.rs`)
+`rich_extract::extract(record)` takes an inventory record `{path,size,mtime,cloudOnly}` and returns `{sha256,text,source,size,mtime}` (+ `pages`, `needsOcr` for PDFs). Supported: `.pdf` (pdf-extract, text layer only), `.docx` (body, headers, footers, notes), `.pptx` (slides in numeric order, notes), `.xlsx` (shared and inline strings, tab-separated rows, sheet names). Pure Rust, no subprocesses, no network.
+Guards: shared `native_extract::read_guarded` opens first, validates the opened handle (regular file, not a link/reparse/online-only), checks size/mtime against inventory, and re-checks the handle and path after reading. Limits: 50 MiB file, 64 MiB per archive entry, 160 MiB expanded total, 4000 entries, 5000 PDF pages, 8 MiB of text, 90 s PDF timeout. Encrypted PDFs are refused.
+`needsOcr` is true when a PDF has under about 20 letters per page. `pdf_page_jpegs` pulls embedded JPEG page scans for OCR. Rendering vector PDF pages to images is not implemented.
+Plain text (`native_extract`) now also falls back to Windows-1256 for non-UTF-8 Arabic text files and reports `encoding`.
+CLI: `pgcore extract-rich --file PATH`.
+
+## Model queue (`core/src/model_queue.rs`)
+One worker, one job at a time, for OCR, summaries and embeddings. Jobs are in `<data-dir>/model-queue.db` with its own exclusive lock; crashed `running` jobs return to `queued`. Transient failures (network, 429, 5xx) retry with 5 s, 20 s, 80 s backoff up to 4 attempts; other failures stop as `failed` until retried. `dedupe` keys stop duplicate jobs.
+Providers: `ollama`, `openai` (any OpenAI-compatible endpoint), `gemini`. Config JSON: `{"ocr":"id","summary":"id","embedding":"id","providers":[{"id","kind","baseUrl","model","apiKeyEnv"|"apiKeyFile","timeoutSecs"}]}`. Keys are read from the named env var or file, sent only in headers, never stored, logged or returned. Non-local providers must be https. Redirects are not followed.
+OCR input: `{"path": image or scanned PDF}` (PNG/JPEG/WebP up to 20 MiB). Summary/embedding input: `{"text": ...}`.
+CLI: `queue-enqueue --data-dir D --kind K --input-file F [--doc KEY] [--dedupe KEY]`, `queue-run --data-dir D --providers F [--forever]`, `queue-status`, `queue-job --id N`, `queue-retry`.
+Tested against local mock servers for each provider API shape, not against real Gemini/OpenAI/Ollama services or a real Arabic page.
