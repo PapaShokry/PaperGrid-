@@ -4,6 +4,12 @@
  */
 const { spawn } = require('child_process');
 
+/** The folder dialog prints the path as base64 of UTF-8 so Arabic and other non-ASCII names survive the Windows console. */
+function decodePickedPath(out) {
+  const text = String(out || '').trim();
+  return text ? Buffer.from(text, 'base64').toString('utf8') : null;
+}
+
 function register(ctx) {
   const { route, sendJson, readBody, store, jobs, indexer, watcher } = ctx;
 
@@ -47,15 +53,15 @@ function register(ctx) {
       '$f = New-Object System.Windows.Forms.FolderBrowserDialog',
       '$f.Description = "Choose a folder to index in PaperGrid"',
       '$f.ShowNewFolderButton = $true',
-      'if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }'
+      'if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($f.SelectedPath)) }'
     ].join('; ');
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', script], { windowsHide: false });
     let out = '';
     child.stdout.on('data', (d) => { out += d.toString(); });
-    child.on('close', () => sendJson(res, 200, { path: out.trim() || null }));
+    child.on('close', () => sendJson(res, 200, { path: decodePickedPath(out) }));
     child.on('error', () => sendJson(res, 200, { path: null, unsupported: true }));
   });
 
 }
 
-module.exports = { register };
+module.exports = { register, decodePickedPath };

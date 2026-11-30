@@ -1,7 +1,7 @@
 /* PaperGrid 1.6 "Ember" UI: glass panels, floating Apple-style windows, calm motion. */
 :root {
   --ease: cubic-bezier(.22, .8, .24, 1);
-  --glass-blur: blur(22px) saturate(165%);
+  --glass-blur: blur(8px);
   --r-win: 16px; --r-ctl: 10px;
   --radius: 10px;
   --row-h: 36px;
@@ -40,7 +40,7 @@ body { background: var(--wallpaper) fixed; font-size: 13px; letter-spacing: -.00
 .app { padding: 10px; gap: 10px; height: 100vh; }
 .sidebar, .main {
   border: 1px solid var(--border); border-radius: var(--r-win);
-  background: var(--panel); backdrop-filter: var(--glass-blur); -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--panel);
   box-shadow: var(--win-edge);
 }
 .sidebar { padding: 14px 10px 10px; }
@@ -93,7 +93,7 @@ button:active { transform: scale(.975); }
 .ver-dot { box-shadow: 0 0 6px var(--accent); background: var(--accent); }
 
 /* ---- table ---- */
-table.grid thead th { background: color-mix(in srgb, var(--panel) 85%, transparent); backdrop-filter: var(--glass-blur); border-bottom: 1px solid var(--border-strong); text-transform: none; }
+table.grid thead th { background: var(--bg); border-bottom: 1px solid var(--border-strong); text-transform: none; }
 .th-type { display: none; }
 .th-inner { height: 34px; }
 tbody tr:hover td { background: var(--panel-3); }
@@ -131,7 +131,7 @@ tbody tr:hover td.col-check { background: transparent; }
 [data-theme="light"] .drawer, [data-theme="light"] .modal { background: rgba(255,255,255,.82); }
 [data-theme="dark"] .drawer, [data-theme="dark"] .modal { background: rgba(26,26,31,.78); }
 @keyframes sheetIn { from { transform: translateX(24px) scale(.985); opacity: 0; } to { transform: none; opacity: 1; } }
-.modal-backdrop { background: rgba(0,0,0,.32); backdrop-filter: blur(6px); animation: fade .2s ease-out; }
+.modal-backdrop { background: rgba(0,0,0,.4); animation: fade .2s ease-out; }
 .modal { border-radius: var(--r-win); backdrop-filter: var(--glass-blur); box-shadow: var(--shadow-md), var(--win-edge); animation: pop .26s var(--ease); }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes pop { from { opacity: 0; transform: translateY(8px) scale(.97); } to { opacity: 1; transform: none; } }

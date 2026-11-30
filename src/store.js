@@ -124,6 +124,13 @@ function emptyDoc() {
   };
 }
 
+/** Copy of an object without keys whose value is undefined (so they never overwrite stored values). */
+function withoutUndefined(obj) {
+  const out = {};
+  for (const k of Object.keys(obj)) if (obj[k] !== undefined) out[k] = obj[k];
+  return out;
+}
+
 function pathKey(p) {
   const r = path.resolve(String(p));
   return process.platform === 'win32' ? r.toLowerCase() : r;
@@ -170,13 +177,22 @@ class Store {
       if (!Array.isArray(this.db.views) || !this.db.views.length) this.db.views = JSON.parse(JSON.stringify(DEFAULT_VIEWS));
       if (!Array.isArray(this.db.roots)) this.db.roots = [];
     }
-    for (const doc of this.db.documents || []) {
-      const d = Object.assign(emptyDoc(), doc);
-      this.docs.set(d.id, d);
-      if (d.path) this.byPath.set(pathKey(d.path), d.id);
-    }
+    this._loadDocuments(this.db.documents || []);
     this.reindexAll();
+    if (this.mergedDuplicates) this.scheduleSave();
     return this;
+  }
+
+  /** Loads saved documents. Entries that share one file path (created by an old scan bug) are merged into the oldest one. */
+  _loadDocuments(list) {
+    const sorted = list.slice().sort((a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
+    for (const doc of sorted) {
+      const d = Object.assign(emptyDoc(), doc);
+      const key = d.path ? pathKey(d.path) : null;
+      if (key && this.byPath.has(key)) { this.mergedDuplicates = (this.mergedDuplicates || 0) + 1; continue; }
+      this.docs.set(d.id, d);
+      if (key) this.byPath.set(key, d.id);
+    }
   }
 
   _reconcileFields(fields) {
@@ -262,7 +278,7 @@ class Store {
 
   upsertDoc(input) {
     const existing = input.id ? this.docs.get(input.id) : (input.path ? this.getByPath(input.path) : null);
-    const doc = Object.assign(emptyDoc(), existing || {}, input);
+    const doc = Object.assign(emptyDoc(), existing || {}, withoutUndefined(input));
     if (!doc.id) doc.id = util.newId('doc');
     if (!doc.addedAt) doc.addedAt = util.nowIso();
     doc.updatedAt = util.nowIso();

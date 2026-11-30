@@ -256,7 +256,14 @@ class Indexer {
     return updated;
   }
 
-  async scan(rootId, opts) {
+  /** Runs scans one at a time so overlapping file-change events never index the same file twice. */
+  scan(rootId, opts) {
+    const run = () => this._scan(rootId, opts);
+    this._scanQueue = (this._scanQueue || Promise.resolve()).then(run, run);
+    return this._scanQueue;
+  }
+
+  async _scan(rootId, opts) {
     const options = opts || {};
     const store = this.store;
     const roots = rootId ? [store.getRoot(rootId)].filter(Boolean) : store.db.roots.slice();

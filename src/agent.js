@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const util = require('./util');
 
-const SERVER_INFO = { name: 'papergrid', version: '1.6.1' };
+const SERVER_INFO = { name: 'papergrid', version: '1.6.2' };
 const SECRET_KEYS = /(apikey|secret|token|password|refresh)/i;
 
 function hash(t) { return crypto.createHash('sha256').update(String(t)).digest('hex'); }
