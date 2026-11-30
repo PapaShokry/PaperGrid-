@@ -45,9 +45,10 @@ test('Windows actual v1.7.5 executable library survives Rust snapshot, restore a
     await api('/api/settings', { watch: false, autoOcr: false, theme: 'light' }, 'PATCH');
     await api('/api/roots', { path: root, label: 'Synthetic Arabic fixture' });
     const scan = async () => {
+      const previous = new Set((await (await fetch(baseUrl + '/api/jobs')).json()).jobs.map(j => j.id));
       const job = await api('/api/scan', {});
       for (let i = 0; i < 160; i++) {
-        const j = (await (await fetch(baseUrl + '/api/jobs')).json()).jobs.find(j => j.id === job.jobId);
+        const j = (await (await fetch(baseUrl + '/api/jobs')).json()).jobs.find(j => j.type === 'scan' && (job.jobId ? j.id === job.jobId : !previous.has(j.id)));
         if (j && j.status !== 'running') { assert.equal(j.status, 'done', JSON.stringify(j)); return; }
         await sleep(100);
       }
