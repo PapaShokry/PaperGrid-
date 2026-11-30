@@ -13,6 +13,7 @@ async function loadDocs() {
   if (state.groupBy) params.set('groupBy', state.groupBy);
   if (state.rootId) params.set('rootId', state.rootId);
   params.set('limit', '500');
+  state.renderCount = 80;
   try {
     const result = await api('/docs?' + params.toString());
     state.docs = result.docs || [];
@@ -180,7 +181,9 @@ function renderTable() {
 
   const rows = [];
   let lastGroup = '\u0000';
-  for (const doc of state.docs) {
+  // Only the first rows are drawn; more are added while scrolling, so a big library opens instantly.
+  const shown = state.docs.slice(0, state.renderCount || 80);
+  for (const doc of shown) {
     if (state.groupBy) {
       const key = String(getVal(doc, state.groupBy) ?? '');
       if (key !== lastGroup) {
@@ -209,26 +212,8 @@ function renderTable() {
     });
   }
 
-  $$('#tablewrap tbody tr[data-id]').forEach((tr) => {
-    const id = tr.dataset.id;
-    const doc = state.docs.find((d) => d.id === id);
-    tr.querySelector('.row-check').addEventListener('change', (e) => {
-      if (e.target.checked) state.selected.add(id); else state.selected.delete(id);
-      tr.classList.toggle('selected', e.target.checked);
-      renderFilterbar();
-    });
-    tr.addEventListener('click', (e) => {
-      if (e.target.closest('.row-check') || e.target.closest('input')) return;
-      const cell = e.target.closest('td.cell');
-      if (cell && cell.dataset.field !== 'name' && !e.target.closest('.row-open')) {
-        startCellEdit(cell, doc, cell.dataset.field);
-        return;
-      }
-      openDrawer(doc);
-    });
-    const nameCell = tr.querySelector('td[data-field="name"]');
-    if (nameCell) nameCell.addEventListener('dblclick', (e) => { e.stopPropagation(); startCellEdit(nameCell, doc, 'name'); });
-  });
+  bindRowEvents();
+  bindRowScroll();
 
   $$('#tablewrap thead th[data-field]').forEach((th) => {
     th.addEventListener('click', () => {
@@ -241,6 +226,51 @@ function renderTable() {
       loadDocs();
     });
   });
+}
+
+/** One set of listeners on the table body handles every row (checkbox, open drawer, edit cell). */
+function bindRowEvents() {
+  const body = $('#tablewrap tbody');
+  if (!body) return;
+  const docFor = (tr) => state.docs.find((d) => d.id === tr.dataset.id);
+  body.addEventListener('change', (e) => {
+    const box = e.target.closest('.row-check');
+    const tr = box && box.closest('tr[data-id]');
+    if (!tr) return;
+    if (box.checked) state.selected.add(tr.dataset.id); else state.selected.delete(tr.dataset.id);
+    tr.classList.toggle('selected', box.checked);
+    renderFilterbar();
+  });
+  body.addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-id]');
+    if (!tr || e.target.closest('.row-check') || e.target.closest('input')) return;
+    const doc = docFor(tr);
+    if (!doc) return;
+    const cell = e.target.closest('td.cell');
+    if (cell && cell.dataset.field !== 'name' && !e.target.closest('.row-open')) { startCellEdit(cell, doc, cell.dataset.field); return; }
+    openDrawer(doc);
+  });
+  body.addEventListener('dblclick', (e) => {
+    const nameCell = e.target.closest('td[data-field="name"]');
+    const tr = nameCell && nameCell.closest('tr[data-id]');
+    const doc = tr && docFor(tr);
+    if (doc) { e.stopPropagation(); startCellEdit(nameCell, doc, 'name'); }
+  });
+}
+
+/** Draws 80 more rows when the user scrolls near the bottom of what is shown. */
+function bindRowScroll() {
+  const wrap = $('#tablewrap');
+  if (!wrap || wrap._pgScroll) return;
+  wrap._pgScroll = true;
+  wrap.addEventListener('scroll', () => {
+    if ((state.renderCount || 80) >= state.docs.length) return;
+    if (wrap.scrollTop + wrap.clientHeight < wrap.scrollHeight - 500) return;
+    const top = wrap.scrollTop;
+    state.renderCount = (state.renderCount || 80) + 80;
+    renderTable();
+    wrap.scrollTop = top;
+  }, { passive: true });
 }
 
 function startCellEdit(td, doc, fieldId) {
