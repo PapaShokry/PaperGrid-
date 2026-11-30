@@ -199,7 +199,7 @@ fn main() {
         .build(&event_loop)
         .unwrap_or_else(|e| fail(&data, &format!("cannot open the window: {}", e)));
     let mut ctx = WebContext::new(Some(data.join("lite-webview")));
-    let _webview = WebViewBuilder::new_with_web_context(&mut ctx)
+    let _webview = WebViewBuilder::with_web_context(&mut ctx)
         .with_url(url.as_str())
         .build(&window)
         .unwrap_or_else(|e| fail(&data, &format!("cannot open the page (is the WebView2 runtime installed?): {}", e)));
