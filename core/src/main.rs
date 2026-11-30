@@ -5,6 +5,7 @@ mod index;
 mod library;
 mod storage;
 mod snapshot;
+mod native_scan;
 mod mcp;
 mod norm;
 mod scan;

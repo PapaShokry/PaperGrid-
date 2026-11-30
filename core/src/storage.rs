@@ -8,7 +8,7 @@ use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn error(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s).into() }
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
-pub struct Storage { conn: Connection, _lock: File }
+pub struct Storage { conn: Connection, _lock: File, dir: PathBuf }
 impl Storage {
     pub fn open(dir: &Path, create: bool) -> R<Self> {
         if !create && !dir.join("library.sqlite").is_file() { return Err(error("native library missing")); }
@@ -21,9 +21,10 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS inventory (key TEXT PRIMARY KEY, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
-        Ok(Self { conn, _lock: lock })
+        Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
     }
     pub fn import(&mut self, source: &Path) -> R<Value> {
         // This is an offline importer. Refuse even a stale engine marker rather than guessing.
@@ -88,6 +89,35 @@ impl Storage {
         OpenOptions::new().write(true).open(backup.join("manifest.json"))?.sync_all()?;
         verify_backup(backup)?;
         Ok(json!({"verified":true,"backup":backup.to_string_lossy(),"bytes":bytes.len()}))
+    }
+    pub fn scan(&mut self, roots: &[PathBuf]) -> R<Value> {
+        if roots.is_empty() { return Err(error("at least one --root required")); }
+        // Each successful scan replaces the entire inventory root set. Legacy docs stay immutable.
+        let files = crate::native_scan::inventory(roots, &self.dir)?;
+        let tx = self.conn.transaction()?;
+        let mut added=0;let mut updated=0;let mut unchanged=0;
+        for file in &files {
+            let key=file["key"].as_str().ok_or("missing key")?;
+            let old=tx.query_row("SELECT json FROM inventory WHERE key=?1",[key],|r|r.get::<_,String>(0));
+            match old {
+                Ok(raw) if serde_json::from_str::<Value>(&raw)? == *file => unchanged+=1,
+                Ok(_) => updated+=1,
+                Err(rusqlite::Error::QueryReturnedNoRows) => added+=1,
+                Err(e) => return Err(e.into())
+            }
+        }
+        tx.execute("UPDATE inventory SET missing=1",[])?;
+        for file in &files {tx.execute("INSERT INTO inventory(key,json,missing) VALUES (?1,?2,0) ON CONFLICT(key) DO UPDATE SET json=excluded.json,missing=0",params![file["key"].as_str(),file.to_string()])?;}
+        let missing:u64=tx.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
+        tx.commit()?;
+        Ok(json!({"engine":"rust","files":files.len(),"added":added,"updated":updated,"unchanged":unchanged,"missing":missing,"sourceFilesOpened":0}))
+    }
+    pub fn inventory_list(&self) -> R<Value> {
+        let mut stmt=self.conn.prepare("SELECT json,missing FROM inventory ORDER BY key LIMIT 1000")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let mut files=Vec::new();for (raw,missing) in rows {let mut f:Value=serde_json::from_str(&raw)?;f["missing"]=json!(missing);files.push(f);}
+        let total:u64=self.conn.query_row("SELECT count(*) FROM inventory",[],|r|r.get(0))?;
+        Ok(json!({"files":files,"total":total,"limit":1000}))
     }
     pub fn document(&self, id: &str) -> R<Value> {
         self.verify()?;
@@ -166,6 +196,13 @@ pub fn run(args: &[String]) -> R<Value> {
             // Separate new destination required. Never open a legacy directory as the native store.
             fs::create_dir(&output)?;
             Storage::open(&output, true)?.import(&source)
+        },
+        "native-scan" | "native-inventory" | "native-watch" => {
+            let mut lib=Storage::open(&arg("--data-dir")?,false)?;
+            if args[0]=="native-inventory" { lib.inventory_list() } else {
+                let roots:Vec<PathBuf>=args.iter().enumerate().filter(|(i,a)|a.as_str()=="--root" && i+1<args.len()).map(|(i,_)|PathBuf::from(&args[i+1])).collect();
+                if args[0]=="native-watch" { crate::native_scan::watch(&mut lib,&roots)?; Ok(json!({"stopped":true})) } else { lib.scan(&roots) }
+            }
         },
         "native-get" | "native-history" | "native-edit" => {
             let id = args.iter().position(|a| a == "--id").and_then(|i| args.get(i+1)).ok_or("--id required")?;
