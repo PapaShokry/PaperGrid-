@@ -1,5 +1,9 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
+// Native folder dialog: returns the real Unicode path (Arabic names included), unlike a console-based picker.
+contextBridge.exposeInMainWorld('papergridNative', {
+  pickFolder: () => ipcRenderer.invoke('pg:pick-folder')
+});
 contextBridge.exposeInMainWorld('papergridUpdate', {
   getState: () => ipcRenderer.invoke('pg:update-state'),
   check: () => ipcRenderer.invoke('pg:update-check'),

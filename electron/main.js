@@ -269,6 +269,10 @@ async function boot() {
   buildTray();
 
   updater = createUpdater();
+  ipcMain.handle('pg:pick-folder', async () => {
+    const r = await dialog.showOpenDialog(win || undefined, { title: 'Choose a folder for PaperGrid to index', properties: ['openDirectory'] });
+    return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+  });
   ipcMain.handle('pg:update-state', () => (updater ? updater.publicState() : null));
   ipcMain.handle('pg:update-check', async () => { if (updater) await updater.check('inapp'); return updater ? updater.publicState() : null; });
   ipcMain.handle('pg:update-install', () => { if (updater) updater.install(); });

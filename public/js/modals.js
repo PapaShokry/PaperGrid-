@@ -49,7 +49,7 @@ function openRootModal() {
   if (browse) browse.addEventListener('click', async () => {
     browse.disabled = true;
     try {
-      const res = await api('/pick-folder', { method: 'POST' });
+      const res = window.papergridNative ? { path: await window.papergridNative.pickFolder() } : await api('/pick-folder', { method: 'POST' });
       if (res.path) $('#rootPath', wrap).value = res.path;
       else if (res.unsupported) toast('Folder picker is only available on Windows; type the path instead.');
     } catch (err) { toast(err.message, 'error'); }
