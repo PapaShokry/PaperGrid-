@@ -8,6 +8,8 @@ mod snapshot;
 mod native_scan;
 mod native_parity;
 mod native_rules;
+mod native_parity_http;
+mod native_query;
 mod native_files;
 mod native_extract;
 mod rich_extract;

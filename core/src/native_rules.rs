@@ -186,6 +186,13 @@ fn add_days_iso(base: &str, days: i64) -> Option<String> {
     Some(format!("{y2:04}-{m2:02}-{d2:02}T00:00:00.000Z"))
 }
 
+pub fn iso_from_millis(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = days_to_civil(secs.div_euclid(86400));
+    let rest = secs.rem_euclid(86400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", rest / 3600, (rest % 3600) / 60, rest % 60)
+}
+
 pub fn now_iso() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (y, m, d) = days_to_civil(secs / 86400);
