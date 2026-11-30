@@ -172,12 +172,13 @@ function renderTable() {
   const fields = visibleFields();
   const head = fields.map((f) => {
     const sort = state.sorts.find((s) => s.field === f.id);
-    return '<th data-field="' + esc(f.id) + '" style="width:' + (f.width || 160) + 'px"><div class="th-inner">' +
+    return '<th data-field="' + esc(f.id) + '" draggable="true" style="width:' + (f.width || 160) + 'px"><div class="th-inner">' +
       '<span>' + esc(f.name) + '</span>' +
       '<span class="th-type">' + esc(f.type === 'longtext' ? 'text' : f.type) + '</span>' +
       (sort ? '<span class="sort-mark">' + (sort.dir === 'asc' ? '↑' : '↓') + '</span>' : '') +
-      '</div></th>';
+      '</div><span class="col-resize" data-resize="' + esc(f.id) + '" title="Drag to resize"></span></th>';
   }).join('');
+  const tableWidth = 36 + fields.reduce((n, f) => n + (f.width || 160), 0);
 
   const rows = [];
   let lastGroup = '\u0000';
@@ -198,7 +199,7 @@ function renderTable() {
       '</tr>');
   }
 
-  const table = '<table class="grid"><thead><tr><th class="col-check"><div class="cell-inner"><input type="checkbox" id="checkAll"></div></th>' + head + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+  const table = '<table class="grid" style="table-layout:fixed;width:' + tableWidth + 'px"><thead><tr><th class="col-check"><div class="cell-inner"><input type="checkbox" id="checkAll"></div></th>' + head + '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
   $('#tablewrap').innerHTML = table;
 
   const checkAll = $('#checkAll');
@@ -214,9 +215,11 @@ function renderTable() {
 
   bindRowEvents();
   bindRowScroll();
+  bindColumnDrag();
 
   $$('#tablewrap thead th[data-field]').forEach((th) => {
     th.addEventListener('click', () => {
+      if (Date.now() - (state.colGestureAt || 0) < 300) return; // a resize or drag just ended, not a sort click
       const field = th.dataset.field;
       const existing = state.sorts.find((s) => s.field === field);
       if (!existing) state.sorts = [{ field, dir: 'asc' }];
@@ -226,6 +229,97 @@ function renderTable() {
       loadDocs();
     });
   });
+}
+
+/** Saves a column width or position change to the server and keeps the local copy in step. */
+function saveFieldPatch(id, patch) {
+  const f = (state.boot.fields || []).find((x) => x.id === id);
+  if (f) Object.assign(f, patch);
+  return api('/fields/' + encodeURIComponent(id), { method: 'PATCH', body: patch }).catch((err) => toast(err.message, 'error'));
+}
+
+/** Moves a column next to another one and renumbers every field's order so the new layout is kept. */
+function moveColumn(dragId, targetId, after) {
+  const all = (state.boot.fields || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+  const from = all.findIndex((f) => f.id === dragId);
+  if (from < 0 || dragId === targetId) return;
+  const [moved] = all.splice(from, 1);
+  const to = all.findIndex((f) => f.id === targetId);
+  if (to < 0) return;
+  all.splice(after ? to + 1 : to, 0, moved);
+  const saves = [];
+  all.forEach((f, i) => { const order = (i + 1) * 10; if (f.order !== order) saves.push(saveFieldPatch(f.id, { order })); });
+  renderTable();
+  return Promise.all(saves);
+}
+
+/** Notion-style header: drag the right edge to resize, drag a header to move the column. */
+function bindColumnDrag() {
+  const head = $('#tablewrap thead');
+  if (!head) return;
+  let dragId = null;
+  const clear = () => $$('#tablewrap th.drop-before, #tablewrap th.drop-after, #tablewrap th.dragging').forEach((el) => el.classList.remove('drop-before', 'drop-after', 'dragging'));
+
+  head.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('.col-resize');
+    if (!handle) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const th = handle.closest('th');
+    const id = handle.dataset.resize;
+    const startX = e.clientX;
+    const startW = th.getBoundingClientRect().width;
+    const table = th.closest('table');
+    const startTable = table.getBoundingClientRect().width;
+    let width = startW;
+    th.draggable = false;
+    handle.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      width = Math.max(60, Math.min(900, Math.round(startW + ev.clientX - startX)));
+      th.style.width = width + 'px';
+      table.style.width = Math.round(startTable + width - startW) + 'px';
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      th.draggable = true;
+      state.colGestureAt = Date.now();
+      if (Math.abs(width - startW) >= 1) saveFieldPatch(id, { width });
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  });
+  head.addEventListener('click', (e) => { if (e.target.closest('.col-resize')) e.stopPropagation(); }, true);
+
+  head.addEventListener('dragstart', (e) => {
+    const th = e.target.closest && e.target.closest('th[data-field]');
+    if (!th) return;
+    dragId = th.dataset.field;
+    th.classList.add('dragging');
+    if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', dragId); } catch (err) { /* ignore */ } }
+  });
+  head.addEventListener('dragover', (e) => {
+    const th = e.target.closest && e.target.closest('th[data-field]');
+    if (!dragId || !th || th.dataset.field === dragId) return;
+    e.preventDefault();
+    const r = th.getBoundingClientRect();
+    const after = e.clientX > r.left + r.width / 2;
+    $$('#tablewrap th.drop-before, #tablewrap th.drop-after').forEach((el) => el.classList.remove('drop-before', 'drop-after'));
+    th.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+  head.addEventListener('drop', (e) => {
+    const th = e.target.closest && e.target.closest('th[data-field]');
+    if (!dragId || !th) return;
+    e.preventDefault();
+    const r = th.getBoundingClientRect();
+    const id = dragId;
+    dragId = null;
+    state.colGestureAt = Date.now();
+    moveColumn(id, th.dataset.field, e.clientX > r.left + r.width / 2);
+  });
+  head.addEventListener('dragend', () => { dragId = null; state.colGestureAt = Date.now(); clear(); });
 }
 
 /** One set of listeners on the table body handles every row (checkbox, open drawer, edit cell). */
