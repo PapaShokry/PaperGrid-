@@ -17,6 +17,7 @@
     "dist:desktop": "electron-builder --win nsis portable --publish never",
     "build:core": "node build/build-core.js",
     "predist:desktop": "node build/build-core.js",
+    "postdist:desktop": "node build/build-lite.js",
     "pretest": "node build/build-core.js"
   },
   "engines": {

@@ -20,6 +20,8 @@ function parseArgs(argv) {
     if (a === '--no-open') args.open = false;
     else if (a === '--selftest') args.selftest = true;
     else if (a === '--quiet') args.quiet = true;
+    else if (a === '--lite-prepare') args.litePrepare = true;
+    else if (a === '--lite-restore') args.liteRestore = argv[++i];
     else if (a === '--version' || a === '-v') args.version = true;
     else if (a === '--help' || a === '-h') args.help = true;
     else if (a === '--port') args.port = Number(argv[++i]);
@@ -115,7 +117,8 @@ async function startServer(opts) {
   const watcher = new Watcher(store, indexer, (msg) => { if (!opts.quiet) console.log(msg); });
   const log = opts.quiet ? null : (line) => console.log(line);
   let livePort = null;
-  const server = createApp(store, jobs, indexer, watcher, { version: VERSION, log, getPort: () => livePort });
+  let shutdownRef = null;
+  const server = createApp(store, jobs, indexer, watcher, { version: VERSION, log, getPort: () => livePort, quit: () => { if (shutdownRef) shutdownRef(0); } });
 
   const preferred = Number(opts.port || store.db.settings.port || 8737);
   let port = null;
@@ -165,6 +168,7 @@ async function startServer(opts) {
     server.close(() => process.exit(code || 0));
     setTimeout(() => process.exit(code || 0), 1500).unref();
   };
+  shutdownRef = shutdown;
   process.on('SIGINT', () => shutdown(0));
   process.on('SIGTERM', () => shutdown(0));
   process.on('exit', () => {
@@ -198,6 +202,18 @@ async function main() {
   if (args.version) {
     console.log(VERSION);
     return;
+  }
+  if (args.litePrepare || args.liteRestore) {
+    const lm = require('./lite-migrate');
+    const dir = path.resolve(args.dataDir || defaultDataDir());
+    try {
+      const r = args.liteRestore ? await lm.restoreBackup(dir, path.resolve(args.liteRestore)) : await lm.prepare(dir);
+      console.log(JSON.stringify(r));
+      process.exit(0);
+    } catch (err) {
+      console.error(String((err && err.message) || err));
+      process.exit(2);
+    }
   }
   if (args.selftest) {
     const { runSelftest } = require('./selftest');

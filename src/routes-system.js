@@ -7,6 +7,12 @@ const ocr = require('./ocr');
 function register(ctx) {
   const { route, sendJson, store, jobs, opts, bootstrap, events } = ctx;
 
+  // Lets PaperGrid Lite close the engine cleanly (flushes the database). The custom header keeps web pages from calling it.
+  route('POST', /^\/api\/lite-quit$/, async (req, res) => {
+    if (req.headers['x-pg-lite'] !== '1' || !opts.quit) return sendJson(res, 403, { ok: false });
+    sendJson(res, 200, { ok: true });
+    setTimeout(() => opts.quit(), 50);
+  });
   route('GET', /^\/api\/health$/, async (req, res) => sendJson(res, 200, { ok: true, version: opts.version || '1.0.0', uptime: process.uptime() }));
   route('GET', /^\/api\/bootstrap$/, async (req, res) => sendJson(res, 200, bootstrap()));
   route('GET', /^\/api\/stats$/, async (req, res) => sendJson(res, 200, store.stats()));

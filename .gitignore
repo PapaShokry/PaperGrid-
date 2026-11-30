@@ -8,3 +8,4 @@ src/embedded-assets.js
 assets/pdfium.wasm
 dist-desktop/
 core/target/
+shell/target/
