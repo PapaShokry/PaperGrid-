@@ -68,9 +68,10 @@ test('native core stays fast at 5,000-file scale', { timeout: 600000 }, () => {
     assert.equal(searchEn.r.status, 0, searchEn.r.stderr);
     assert.ok(JSON.parse(searchEn.r.stdout).hits.length > 0, 'english FTS search returned hits');
 
+    const doc0 = ok('native-get', '--data-dir', data, '--id', 'd0');
     const patch = path.join(base, 'patch.json');
     fs.writeFileSync(patch, JSON.stringify({ notes: 'ملاحظة' }));
-    step('revision-checked edit', 2000, () => ok('native-edit', '--data-dir', data, '--id', 'd0', '--revision', 0, '--patch-file', patch));
+    step('revision-checked edit', 2000, () => ok('native-edit', '--data-dir', data, '--id', 'd0', '--revision', String(doc0.revision), '--patch-file', patch));
 
     const hist = ok('native-history', '--data-dir', data, '--id', 'd0');
     assert.ok(Array.isArray(hist.history) && hist.history.length >= 1, 'edit recorded in history');
