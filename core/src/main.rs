@@ -6,6 +6,7 @@ mod library;
 mod storage;
 mod snapshot;
 mod native_scan;
+mod native_extract;
 mod mcp;
 mod norm;
 mod scan;

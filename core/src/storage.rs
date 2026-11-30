@@ -21,6 +21,7 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS inventory (key TEXT PRIMARY KEY, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
@@ -112,6 +113,24 @@ impl Storage {
         tx.commit()?;
         Ok(json!({"engine":"rust","files":files.len(),"added":added,"updated":updated,"unchanged":unchanged,"missing":missing,"sourceFilesOpened":0}))
     }
+    pub fn extract(&mut self, path: &Path) -> R<Value> {
+        let mut stmt=self.conn.prepare("SELECT key,json FROM inventory WHERE missing=0")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+        drop(stmt);
+        let canonical=path.canonicalize()?;
+        let found=rows.into_iter().find_map(|(key,raw)|{
+            let value=serde_json::from_str::<Value>(&raw).ok()?;
+            let p=Path::new(value["path"].as_str()?);
+            let same = if cfg!(windows) {
+                let clean=|p:&Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+                clean(p)==clean(&canonical)
+            } else { p==canonical };
+            if same {Some((key,value))}else{None}
+        }).ok_or("file is not present in current inventory")?;
+        let extracted=crate::native_extract::extract(&found.1)?;
+        self.conn.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![found.0,extracted.to_string()])?;
+        Ok(extracted)
+    }
     pub fn inventory_list(&self) -> R<Value> {
         let mut stmt=self.conn.prepare("SELECT json,missing FROM inventory ORDER BY key LIMIT 1000")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -197,6 +216,7 @@ pub fn run(args: &[String]) -> R<Value> {
             fs::create_dir(&output)?;
             Storage::open(&output, true)?.import(&source)
         },
+        "native-extract" => Storage::open(&arg("--data-dir")?,false)?.extract(&arg("--path")?),
         "native-scan" | "native-inventory" | "native-watch" => {
             let mut lib=Storage::open(&arg("--data-dir")?,false)?;
             if args[0]=="native-inventory" { lib.inventory_list() } else {
