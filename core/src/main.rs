@@ -8,6 +8,7 @@ mod snapshot;
 mod native_scan;
 mod native_extract;
 mod native_service;
+mod native_mcp;
 mod mcp;
 mod norm;
 mod scan;
@@ -35,7 +36,7 @@ fn main() {
     }
     if cmd.starts_with("native-") {
         match storage::run(&args) {
-            Ok(v) => println!("{}", v),
+            Ok(v) => { if !v.is_null() { println!("{}", v); } },
             Err(e) => { eprintln!("Native storage: {}", e); std::process::exit(1); }
         }
         return;

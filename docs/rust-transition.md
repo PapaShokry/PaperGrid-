@@ -78,3 +78,9 @@ This phase does not support PDF, Office files, OCR, cloud model calls or documen
 Default is read-only. With explicit `--allow-write`, `PATCH /api/doc` accepts `{id, revision, patch}` using the existing typed metadata editor and transaction/history logic. Patch bodies need a Content-Length no larger than 1 MiB. No file mutation, settings/scan endpoint, shell execution, external network access, document-download route or UI assets are exposed. Errors returned to clients omit internal details.
 
 This service is not the final app protocol or UI integration. It processes requests sequentially and does not yet have rate limits, client timeouts, full request audit logs or graceful shutdown. Keep it on loopback and protect the token. A slow local client can block it. Status reports the imported snapshot counts rather than a merged inventory/document lifecycle. A native window/engine combination and full feature parity remain future work.
+
+## Phase 4B: native SQLite stdio MCP
+
+`native-mcp --data-dir DIR` exposes read-only `search_documents`, `get_document` and `get_status` over newline-delimited JSON-RPC on standard input/output. It starts no Node process or network listener. Metadata search sees native edit overlays, but not extracted full text. Requests are capped at 1 MiB; notifications produce no reply and stdout contains protocol messages only. Supported initialization versions are 2024-11-05, 2025-03-26 and 2025-06-18. No write tools, document-content download or remote MCP transport in this phase.
+
+The process holds the native library ownership lock, so it cannot coexist with the native HTTP service or watcher yet. A unified long-running engine is still needed. No app settings connection or external client interoperability test has been performed; CI sends protocol messages directly. Do not describe the app's MCP implementation as fully replaced by this development command.

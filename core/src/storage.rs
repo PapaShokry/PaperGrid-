@@ -230,6 +230,7 @@ pub fn run(args: &[String]) -> R<Value> {
             fs::create_dir(&output)?;
             Storage::open(&output, true)?.import(&source)
         },
+        "native-mcp" => { crate::native_mcp::serve(Storage::open(&arg("--data-dir")?,false)?)?; Ok(Value::Null) },
         "native-serve" => {
             let lib=Storage::open(&arg("--data-dir")?,false)?;
             let token=arg("--token-file")?;
