@@ -23,7 +23,7 @@ RequestExecutionLevel user
 !insertmacro MUI_LANGUAGE "English"
 Section "Install"
   SetOutPath "$INSTDIR"
-  File /oname=PaperGrid\ Native.exe "${EXE}"
+  File "/oname=PaperGrid Native.exe" "${EXE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\PaperGrid Native.lnk" "$INSTDIR\PaperGrid Native.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PaperGridNative" "DisplayName" "PaperGrid Native"
