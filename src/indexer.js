@@ -128,10 +128,11 @@ class Indexer {
     if (!text && (kind === 'image' || kind === 'pdf')) ocrStatus = 'pending';
     let dupOf = null;
     if (sha) {
-      for (const other of store.docs.values()) {
-        if (other.id !== (existing && existing.id) && other.sha256 === sha && !other.trashed) {
-          dupOf = other.id;
-          break;
+      const first = this._hashMap ? this._hashMap.get(sha) : null;
+      if (first && first !== (existing && existing.id) && store.docs.get(first) && !store.docs.get(first).trashed) dupOf = first;
+      else if (!this._hashMap) {
+        for (const other of store.docs.values()) {
+          if (other.id !== (existing && existing.id) && other.sha256 === sha && !other.trashed) { dupOf = other.id; break; }
         }
       }
     }
@@ -176,6 +177,7 @@ class Indexer {
       patch.ocr = { status: ocrStatus, engine: null, at: null, error: null };
     }
     const doc = store.upsertDoc(patch);
+    if (this._hashMap && sha && !this._hashMap.has(sha)) this._hashMap.set(sha, doc.id);
     if (text) store.writeText(doc.id, text);
     else if (!existing) store.deleteText(doc.id);
     store.reindexDoc(doc.id);
@@ -274,6 +276,10 @@ class Indexer {
     }
     const job = this.jobs.create('scan', 'Scanning ' + (roots.length === 1 ? roots[0].label : roots.length + ' folders'));
     const summary = { files: 0, added: 0, updated: 0, skipped: 0, errors: 0, missing: 0 };
+    this._hashMap = new Map();
+    for (const d of store.docs.values()) if (d.sha256 && !d.trashed && !this._hashMap.has(d.sha256)) this._hashMap.set(d.sha256, d.id);
+    store.bulk = true;
+    let lastTick = 0;
     try {
       for (const root of roots) {
         if (!fs.existsSync(root.path)) {
@@ -298,7 +304,8 @@ class Indexer {
           } catch (err) {
             summary.errors++;
           }
-          if (summary.files % 5 === 0 || summary.files === 1) {
+          if (Date.now() - lastTick > 400) {
+            lastTick = Date.now();
             this.jobs.update(job.id, {
               done: summary.files,
               message: path.basename(fileInfo.path) + ' \u00b7 ' + summary.added + ' new, ' + summary.updated + ' updated'
@@ -321,11 +328,17 @@ class Indexer {
         root.fileCount = Array.from(store.docs.values()).filter((d) => d.rootId === root.id && !d.trashed).length;
         this.scanning.delete(root.id);
       }
+      store.bulk = false;
+      this._hashMap = null;
+      this.lastScanEnd = Date.now();
       store.saveNow();
       this.jobs.finish(job.id);
       this.bus.emit('scan.finished', summary);
       return Object.assign({ jobId: job.id }, summary);
     } catch (err) {
+      store.bulk = false;
+      this._hashMap = null;
+      this.lastScanEnd = Date.now();
       this.jobs.finish(job.id, err);
       throw err;
     }

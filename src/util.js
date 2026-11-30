@@ -115,6 +115,11 @@ function humanBytes(n) {
   return (i === 0 ? String(v) : v.toFixed(v < 10 ? 1 : 0)) + ' ' + units[i];
 }
 
+/** True for Office lock files, temp files and system files that are never real documents. */
+function isNoiseFile(name) {
+  return name.startsWith('~$') || name.startsWith('.~lock') || /^(desktop\.ini|thumbs\.db|\.ds_store)$/i.test(name) || /\.(tmp|crdownload|part)$/i.test(name);
+}
+
 // Async recursive file walk. Yields {path, name, ext, size, mtime} for files only.
 /** Async generator that yields every file under a folder. */
 async function* walkFiles(root, opts) {
@@ -141,6 +146,7 @@ async function* walkFiles(root, opts) {
         continue;
       }
       if (!ent.isFile()) continue; // skip symlinks and specials
+      if (isNoiseFile(ent.name)) continue;
       let st;
       try {
         st = await fs.promises.stat(full);
@@ -194,7 +200,7 @@ function sleep(ms) {
 }
 
 module.exports = {
-  SKIP_DIRS, newId, nowIso, sha256File, atomicWrite, mimeFor, kindFor, isTextExt,
+  SKIP_DIRS, isNoiseFile, newId, nowIso, sha256File, atomicWrite, mimeFor, kindFor, isTextExt,
   extOf, withinPath, safeFileName, humanBytes, walkFiles, parseDateLoose, parseAmount,
   truncate, sleep
 };

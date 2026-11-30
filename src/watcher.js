@@ -1,6 +1,7 @@
 'use strict';
 /** Watches folders and reports file changes. */
 const fs = require('fs');
+const util = require('./util');
 
 // Watches every root folder and asks the indexer for an incremental scan after changes settle.
 class Watcher {
@@ -28,7 +29,10 @@ class Watcher {
     if (!this.active) return;
     if (!fs.existsSync(root.path)) return;
     try {
-      const w = fs.watch(root.path, { recursive: true, persistent: false }, () => this._schedule(root.id));
+      const w = fs.watch(root.path, { recursive: true, persistent: false }, (evt, name) => {
+        if (name && util.isNoiseFile(require('path').basename(String(name)))) return;
+        this._schedule(root.id);
+      });
       w.on('error', () => {});
       this.watchers.push(w);
     } catch (err) {
@@ -44,8 +48,10 @@ class Watcher {
       this.timers.delete(rootId);
       if (!this.active) return;
       if (!this.store.db.settings.watch) return;
+      // a scan reading cloud files (OneDrive) can itself raise change events: never chain scans from our own activity
+      if (this.indexer.scanning.size || this.store.bulk || Date.now() - (this.indexer.lastScanEnd || 0) < 60000) return;
       this.indexer.scan(rootId, {}).catch((err) => this.log('Rescan failed: ' + err.message));
-    }, 4000);
+    }, 10000);
     if (timer.unref) timer.unref();
     this.timers.set(rootId, timer);
   }

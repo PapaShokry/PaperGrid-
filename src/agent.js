@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const util = require('./util');
 
-const SERVER_INFO = { name: 'papergrid', version: '1.6.2' };
+const SERVER_INFO = { name: 'papergrid', version: '1.6.3' };
 const SECRET_KEYS = /(apikey|secret|token|password|refresh)/i;
 
 function hash(t) { return crypto.createHash('sha256').update(String(t)).digest('hex'); }
@@ -185,6 +185,10 @@ function register(ctx) {
       default: throw Object.assign(new Error('Unknown tool ' + name), { code: -32602 });
     }
   }
+
+  // Streamable HTTP clients probe with GET for a server-push stream and DELETE to end a session. We have no stream: answer fast.
+  route('GET', /^\/api\/agent\/mcp$/, async (req, res) => { res.writeHead(405, { Allow: 'POST' }); res.end(); });
+  route('DELETE', /^\/api\/agent\/mcp$/, async (req, res) => { res.writeHead(200); res.end(); });
 
   route('POST', /^\/api\/agent\/mcp$/, async (req, res) => {
     const a = cfg(store);

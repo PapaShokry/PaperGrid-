@@ -132,7 +132,7 @@ function withoutUndefined(obj) {
 }
 
 function pathKey(p) {
-  const r = path.resolve(String(p));
+  const r = path.resolve(String(p)).normalize('NFC');
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
@@ -236,7 +236,7 @@ class Store {
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
       this.saveNow();
-    }, 400);
+    }, this.bulk ? 15000 : 400);
     if (this._saveTimer.unref) this._saveTimer.unref();
   }
 
