@@ -22,6 +22,7 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS text_search USING fts5(key UNINDEXED, path UNINDEXED, text);
             CREATE TABLE IF NOT EXISTS inventory (key TEXT PRIMARY KEY, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
@@ -110,6 +111,12 @@ impl Storage {
         tx.execute("UPDATE inventory SET missing=1",[])?;
         for file in &files {tx.execute("INSERT INTO inventory(key,json,missing) VALUES (?1,?2,0) ON CONFLICT(key) DO UPDATE SET json=excluded.json,missing=0",params![file["key"].as_str(),file.to_string()])?;}
         let missing:u64=tx.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
+        // Cached extracted text is valid only for unchanged, present inventory metadata.
+        let stale:Vec<String>={
+            let mut stmt=tx.prepare("SELECT e.key FROM extracted e LEFT JOIN inventory i ON i.key=e.key WHERE i.key IS NULL OR i.missing=1 OR json_extract(e.json,'$.size')!=json_extract(i.json,'$.size') OR json_extract(e.json,'$.mtime')!=json_extract(i.json,'$.mtime')")?;
+            let keys=stmt.query_map([],|r|r.get(0))?.collect::<Result<Vec<_>,_>>()?;keys
+        };
+        for key in stale {tx.execute("DELETE FROM extracted WHERE key=?1",[&key])?;tx.execute("DELETE FROM text_search WHERE key=?1",[&key])?;}
         tx.commit()?;
         Ok(json!({"engine":"rust","files":files.len(),"added":added,"updated":updated,"unchanged":unchanged,"missing":missing,"sourceFilesOpened":0}))
     }
@@ -128,8 +135,21 @@ impl Storage {
             if same {Some((key,value))}else{None}
         }).ok_or("file is not present in current inventory")?;
         let extracted=crate::native_extract::extract(&found.1)?;
-        self.conn.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![found.0,extracted.to_string()])?;
+        let tx=self.conn.transaction()?;
+        tx.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![found.0,extracted.to_string()])?;
+        tx.execute("DELETE FROM text_search WHERE key=?1",[&found.0])?;
+        tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![found.0,found.1["path"].as_str(),crate::norm::normalize(extracted["text"].as_str().unwrap_or(""))])?;
+        tx.commit()?;
         Ok(extracted)
+    }
+    pub fn text_search(&self,query:&str,limit:usize)->R<Value>{
+        let normalized=crate::norm::normalize(query);
+        // Literal terms only. Never interpret a caller's FTS operators or column selectors.
+        let terms:Vec<String>=normalized.split_whitespace().take(32).map(|t|format!("\"{}\"",t.replace('"',"\"\""))).collect();
+        if terms.is_empty(){return Ok(json!({"hits":[],"source":"native-fts5"}));}
+        let mut stmt=self.conn.prepare("SELECT key,path,snippet(text_search,2,'[',']','...',24),bm25(text_search) FROM text_search WHERE text_search MATCH ?1 ORDER BY bm25(text_search) LIMIT ?2")?;
+        let rows=stmt.query_map(params![terms.join(" AND "),limit.clamp(1,200) as u64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+        Ok(json!({"hits":rows.into_iter().map(|(key,path,snippet,rank)|json!({"key":key,"path":path,"snippet":snippet,"rank":rank})).collect::<Vec<_>>(),"source":"native-fts5"}))
     }
     pub fn inventory_list(&self) -> R<Value> {
         let mut stmt=self.conn.prepare("SELECT json,missing FROM inventory ORDER BY key LIMIT 1000")?;
@@ -157,8 +177,10 @@ impl Storage {
         let original: String = self.conn.query_row("SELECT json FROM documents WHERE id=?1", [id], |r| r.get(0))?;
         let mut doc: Value = serde_json::from_str(&original)?;
         let mut revision = 0u64;
-        if let Ok((text, rev)) = self.conn.query_row("SELECT json,revision FROM edits WHERE id=?1", [id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,u64>(1)?))) {
-            doc = serde_json::from_str(&text)?; revision = rev;
+        match self.conn.query_row("SELECT json,revision FROM edits WHERE id=?1", [id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,u64>(1)?))) {
+            Ok((text,rev))=>{doc=serde_json::from_str(&text)?;revision=rev;},
+            Err(rusqlite::Error::QueryReturnedNoRows)=>{},
+            Err(e)=>return Err(e.into())
         }
         Ok(json!({"document":doc,"revision":revision}))
     }
@@ -238,6 +260,10 @@ pub fn run(args: &[String]) -> R<Value> {
             let roots:Vec<PathBuf>=args.iter().enumerate().filter(|(i,a)|a.as_str()=="--root" && i+1<args.len()).map(|(i,_)|PathBuf::from(&args[i+1])).collect();
             crate::native_service::serve(lib,port,&token,args.iter().any(|a|a=="--allow-write"),roots)?;
             Ok(json!({"stopped":true}))
+        },
+        "native-text-search" => {
+            let query=args.iter().position(|a|a=="--query").and_then(|i|args.get(i+1)).ok_or("--query required")?;
+            Storage::open(&arg("--data-dir")?,false)?.text_search(query,50)
         },
         "native-extract" => Storage::open(&arg("--data-dir")?,false)?.extract(&arg("--path")?),
         "native-scan" | "native-inventory" | "native-watch" => {

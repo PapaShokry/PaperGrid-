@@ -18,9 +18,20 @@ test('Rust extracts bounded UTF-8 and UTF-16 Arabic text, hashes it and rejects 
   const extract=p=>ok('native-extract','--data-dir',data,'--path',p);
   assert.equal(extract(a).text,text);assert.equal(extract(a).sha256,crypto.createHash('sha256').update(text).digest('hex'));
   assert.equal(extract(b).text,text);
+  const search=q=>ok('native-text-search','--data-dir',data,'--query',q);
+  assert.equal(search('تَقْرِير').hits.length,2);
+  assert.equal(search('Annual report').hits.length,2);
+  assert.equal(search('NOT nonexistent').hits.length,0,'FTS operators treated literally');
+  assert.equal(search('"').hits.length,0);
+  const backup=path.join(base,'backup');ok('native-backup','--data-dir',data,'--backup',backup);
+  const restored=path.join(base,'restored');ok('native-restore','--backup',backup,'--output',restored);
+  assert.equal(ok('native-text-search','--data-dir',restored,'--query','تقرير').hits.length,2);
   for(const p of [bad,pdf,big])assert.notEqual(run('native-extract','--data-dir',data,'--path',p).status,0);
   fs.writeFileSync(a,'changed bytes after inventory');assert.notEqual(run('native-extract','--data-dir',data,'--path',a).status,0);
-  ok('native-scan','--data-dir',data,'--root',root);assert.equal(extract(a).text,'changed bytes after inventory');
-  assert.equal(fs.readFileSync(b).subarray(0,2).toString('hex'),'fffe');
+  ok('native-scan','--data-dir',data,'--root',root);
+  assert.equal(search('تقرير').hits.length,1,'rescan removes stale extracted text');
+  assert.equal(extract(a).text,'changed bytes after inventory');
+  fs.unlinkSync(b);ok('native-scan','--data-dir',data,'--root',root);assert.equal(search('تقرير').hits.length,0,'missing source text excluded');
+
  }finally{fs.rmSync(base,{recursive:true,force:true});}
 });

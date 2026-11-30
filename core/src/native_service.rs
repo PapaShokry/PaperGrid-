@@ -40,6 +40,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 "/api/status"=>lib.status(),
                 "/api/watch"=>Ok(json!({"enabled":!roots.is_empty(),"lastScan":scan_status})),
                 "/api/inventory"=>lib.inventory_list(),
+                "/api/text-search"=>lib.text_search(param("q").unwrap_or(""),param("limit").and_then(|s|s.parse().ok()).unwrap_or(50)),
                 "/api/docs"=>lib.search(param("q").unwrap_or(""),param("offset").and_then(|s|s.parse().ok()).unwrap_or(0),param("limit").and_then(|s|s.parse().ok()).unwrap_or(50)),
                 "/api/doc"=>lib.document(param("id").unwrap_or("")),
                 "/api/history"=>lib.history(param("id").unwrap_or("")),
