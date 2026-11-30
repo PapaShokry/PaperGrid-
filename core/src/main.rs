@@ -6,6 +6,9 @@ mod library;
 mod storage;
 mod snapshot;
 mod native_scan;
+mod native_parity;
+mod native_rules;
+mod native_files;
 mod native_extract;
 mod rich_extract;
 mod model_queue;
@@ -23,7 +26,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 fn usage() -> ! {
-    eprintln!("pgcore scan --root DIR [--root DIR...] --index FILE\npgcore search --index FILE [--limit N] QUERY...\npgcore dups --index FILE\npgcore status --index FILE\npgcore mcp --index FILE\npgcore library-status --data-dir DIR\npgcore library-search --data-dir DIR --query TEXT\npgcore library-serve --data-dir DIR --token-file FILE [--port N]");
+    eprintln!("pgcore scan --root DIR [--root DIR...] --index FILE\npgcore search --index FILE [--limit N] QUERY...\npgcore dups --index FILE\npgcore status --index FILE\npgcore mcp --index FILE\npgcore library-status --data-dir DIR\npgcore library-search --data-dir DIR --query TEXT\npgcore library-serve --data-dir DIR --token-file FILE [--port N]\npgcore parity-settings|parity-fields|parity-views|parity-rules|parity-registries --data-dir DIR\npgcore files-rename|files-move|files-trash|files-restore --root DIR --path FILE");
     std::process::exit(2);
 }
 
@@ -52,6 +55,20 @@ fn main() {
         match snapshot::run(&args) {
             Ok(v) => println!("{}", v),
             Err(e) => { eprintln!("Library snapshot: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+    if cmd.starts_with("parity-") {
+        match native_parity::run(&args) {
+            Ok(v) => println!("{}", v),
+            Err(e) => { eprintln!("Parity store: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+    if cmd.starts_with("files-") {
+        match native_files::run(&args) {
+            Ok(v) => println!("{}", v),
+            Err(e) => { eprintln!("File action: {}", e); std::process::exit(1); }
         }
         return;
     }
