@@ -174,7 +174,8 @@ impl Storage {
             } else { p==canonical };
             if same {Some((key,value))}else{None}
         }).ok_or("file is not present in current inventory")?;
-        let extracted=crate::native_extract::extract(&found.1)?;
+        let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_lowercase();
+        let extracted=if crate::rich_extract::supported(&ext){crate::rich_extract::extract(&found.1)?}else{crate::native_extract::extract(&found.1)?};
         let source_bytes=fs::read(path)?;
         if digest(&source_bytes)!=extracted["sha256"].as_str().unwrap_or(""){return Err(error("source changed before version commit"));}
         let tx=self.conn.transaction()?;
@@ -188,7 +189,9 @@ impl Storage {
             tx.execute("INSERT INTO content_versions(id,n,sha256,bytes,at) VALUES (?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,n,sha,source_bytes])?;
             doc["versions"].as_array_mut().unwrap().push(json!({"n":n,"sha256":sha,"size":extracted["size"],"nativeStored":true}));
         }
-        doc["sha256"]=json!(sha);doc["textLen"]=json!(extracted["text"].as_str().unwrap_or("").chars().count());doc["textSource"]=json!("native-text");
+        doc["sha256"]=json!(sha);doc["textLen"]=json!(extracted["text"].as_str().unwrap_or("").chars().count());doc["textSource"]=extracted["source"].clone();
+        if let Some(pages)=extracted.get("pages"){doc["pages"]=pages.clone();}
+        if extracted["needsOcr"]==true{doc["ocr"]=json!({"status":"pending","engine":null,"error":null});}
         tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
         tx.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![found.0,extracted.to_string()])?;
         tx.execute("DELETE FROM text_search WHERE key=?1",[&found.0])?;
