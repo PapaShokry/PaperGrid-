@@ -16,6 +16,8 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   const stop=async()=>{const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;child=null;};
   let url=await start(false);
   assert.equal((await fetch(url+'/api/status')).status,401);
+  const wrongHost=await new Promise((resolve,reject)=>{const req=require('http').get(url+'/api/status',{headers:{...headers,Host:'attacker.invalid'}},res=>{res.resume();resolve(res.statusCode);});req.on('error',reject);});
+  assert.equal(wrongHost,403);
   assert.equal((await fetch(url+'/api/status',{headers:{...headers,Origin:'https://bad.invalid'}})).status,403);
   const body=JSON.stringify({id:'a',revision:0,patch:{notes:'native edit'}});
   assert.equal((await fetch(url+'/api/doc',{method:'PATCH',headers,body})).status,403);

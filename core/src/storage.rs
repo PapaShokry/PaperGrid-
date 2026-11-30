@@ -7,6 +7,11 @@ use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn error(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s).into() }
+fn path_key(path:&Path)->String {
+    let raw=path.to_string_lossy().replace('\\',"/");
+    let raw=raw.trim_start_matches("//?/");
+    if cfg!(windows){raw.to_lowercase()}else{raw.to_string()}
+}
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 pub struct Storage { conn: Connection, _lock: File, dir: PathBuf }
 impl Storage {
@@ -21,6 +26,8 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS live_documents (id TEXT PRIMARY KEY, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS content_versions (id TEXT NOT NULL, n INTEGER NOT NULL, sha256 TEXT NOT NULL, bytes BLOB NOT NULL, at TEXT NOT NULL, PRIMARY KEY(id,n));
             CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE VIRTUAL TABLE IF NOT EXISTS text_search USING fts5(key UNINDEXED, path UNINDEXED, text);
             CREATE TABLE IF NOT EXISTS inventory (key TEXT PRIMARY KEY, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);
@@ -43,6 +50,10 @@ impl Storage {
         tx.execute("INSERT INTO meta VALUES ('source_sha256',?1)", [digest(&bytes)])?;
         for d in db["documents"].as_array().ok_or("missing documents")? {
             tx.execute("INSERT INTO documents VALUES (?1,?2)", params![d["id"].as_str().ok_or("missing document id")?, d.to_string()])?;
+            if let Some(path)=d["path"].as_str().filter(|p|!p.is_empty()) {
+                let key=path_key(Path::new(path));
+                tx.execute("INSERT INTO live_documents(id,path_key,json,revision) VALUES (?1,?2,?3,0)",params![d["id"].as_str(),key,d.to_string()])?;
+            }
         }
         // Re-read the source before committing. The old engine must stay closed during import.
         if fs::read(source.join("db.json"))? != bytes { return Err(error("source changed during import; transaction rolled back")); }
@@ -60,7 +71,7 @@ impl Storage {
         let mut rows = self.conn.prepare("SELECT id,json FROM documents ORDER BY id")?;
         let actual = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
         if actual.len() != db["documents"].as_array().ok_or("missing documents")?.len() { return Err(error("document count mismatch")); }
-        let expected: std::collections::HashMap<&str, &Value> = db["documents"].as_array().unwrap().iter().map(|d| (d["id"].as_str().unwrap_or(""), d)).collect();
+        let expected: std::collections::HashMap<&str, &Value> = db["documents"].as_array().ok_or("documents array missing")?.iter().map(|d| (d["id"].as_str().unwrap_or(""), d)).collect();
         for (id, text) in actual {
             let d: Value = serde_json::from_str(&text)?;
             if expected.get(id.as_str()).copied() != Some(&d) { return Err(error("document metadata differs from imported snapshot")); }
@@ -71,7 +82,7 @@ impl Storage {
         self.verify()?;
         let raw: String = self.conn.query_row("SELECT value FROM meta WHERE key='legacy_json'", [], |r| r.get(0))?;
         let db: Value = serde_json::from_str(&raw)?;
-        let docs = db["documents"].as_array().unwrap();
+        let docs = db["documents"].as_array().ok_or("documents array missing")?;
         Ok(json!({"engine":"rust","phase":2,"storage":"sqlite","documents":docs.len(),
             "versions":docs.iter().map(|d| d["versions"].as_array().map_or(0, |v| v.len())).sum::<usize>(),"verified":true}))
     }
@@ -112,6 +123,34 @@ impl Storage {
         tx.execute("UPDATE inventory SET missing=1",[])?;
         for file in &files {tx.execute("INSERT INTO inventory(key,json,missing) VALUES (?1,?2,0) ON CONFLICT(key) DO UPDATE SET json=excluded.json,missing=0",params![file["key"].as_str(),file.to_string()])?;}
         let missing:u64=tx.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
+        // Merge inventory into live document identities, never rewriting the imported snapshot.
+        let mut present=std::collections::HashSet::new();
+        for file in &files {
+            let path=file["path"].as_str().ok_or("missing inventory path")?;let key=path_key(Path::new(path));
+            let existing=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)));
+            let (id,mut doc,rev)=match existing {
+                Ok((id,raw,rev))=>(id,serde_json::from_str::<Value>(&raw)?,rev),
+                Err(rusqlite::Error::QueryReturnedNoRows)=>{
+                    let id=format!("doc_{:x}",Sha256::digest(key.as_bytes()));
+                    (id.clone(),json!({"id":id,"versions":[],"custom":{},"tags":[],"notes":"","summary":"","native":true}),0)
+                },
+                Err(e)=>return Err(e.into())
+            };
+            present.insert(id.clone());
+            let before=doc.clone();
+            for field in ["path","name","size","mtime","cloudOnly"] {doc[field]=file[field].clone();}
+            doc["missing"]=json!(false);
+            let changed=before!=doc;
+            tx.execute("INSERT INTO live_documents(id,path_key,json,revision) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET json=excluded.json,revision=excluded.revision",params![id,key,doc.to_string(),rev+u64::from(changed)])?;
+        }
+        let old:Vec<(String,String,u64)>={let mut s=tx.prepare("SELECT id,json,revision FROM live_documents")?;let rows=s.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
+        for (id,raw,rev) in old {
+            if present.contains(&id){continue;}
+            let mut doc:Value=serde_json::from_str(&raw)?;
+            // Root-set scans only mark files under this scan's roots as missing.
+            let under=doc["path"].as_str().map(|p|roots.iter().any(|r|Path::new(p).starts_with(r))).unwrap_or(false);
+            if under && doc["missing"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
+        }
         // Cached extracted text is valid only for unchanged, present inventory metadata.
         let stale:Vec<String>={
             let mut stmt=tx.prepare("SELECT e.key FROM extracted e LEFT JOIN inventory i ON i.key=e.key WHERE i.key IS NULL OR i.missing=1 OR json_extract(e.json,'$.size')!=json_extract(i.json,'$.size') OR json_extract(e.json,'$.mtime')!=json_extract(i.json,'$.mtime')")?;
@@ -136,7 +175,21 @@ impl Storage {
             if same {Some((key,value))}else{None}
         }).ok_or("file is not present in current inventory")?;
         let extracted=crate::native_extract::extract(&found.1)?;
+        let source_bytes=fs::read(path)?;
+        if digest(&source_bytes)!=extracted["sha256"].as_str().unwrap_or(""){return Err(error("source changed before version commit"));}
         let tx=self.conn.transaction()?;
+        let doc_key=path_key(path);
+        let (id,raw,rev):(String,String,u64)=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&doc_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let mut doc:Value=serde_json::from_str(&raw)?;
+        let sha=extracted["sha256"].as_str().ok_or("missing extracted hash")?;
+        if doc["sha256"].as_str()!=Some(sha) || doc["versions"].as_array().map_or(true,|v|v.is_empty()){
+            if !doc["versions"].is_array(){doc["versions"]=json!([]);}
+            let n=doc["versions"].as_array().unwrap().iter().filter_map(|v|v["n"].as_u64()).max().unwrap_or(0)+1;
+            tx.execute("INSERT INTO content_versions(id,n,sha256,bytes,at) VALUES (?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,n,sha,source_bytes])?;
+            doc["versions"].as_array_mut().unwrap().push(json!({"n":n,"sha256":sha,"size":extracted["size"],"nativeStored":true}));
+        }
+        doc["sha256"]=json!(sha);doc["textLen"]=json!(extracted["text"].as_str().unwrap_or("").chars().count());doc["textSource"]=json!("native-text");
+        tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
         tx.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![found.0,extracted.to_string()])?;
         tx.execute("DELETE FROM text_search WHERE key=?1",[&found.0])?;
         tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![found.0,found.1["path"].as_str(),crate::norm::normalize(extracted["text"].as_str().unwrap_or(""))])?;
@@ -152,6 +205,13 @@ impl Storage {
         let rows=stmt.query_map(params![terms.join(" AND "),limit.clamp(1,200) as u64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
         Ok(json!({"hits":rows.into_iter().map(|(key,path,snippet,rank)|json!({"key":key,"path":path,"snippet":snippet,"rank":rank})).collect::<Vec<_>>(),"source":"native-fts5"}))
     }
+    pub fn export_version(&self,id:&str,n:u64,file:&Path)->R<Value>{
+        let (bytes,sha):(Vec<u8>,String)=self.conn.query_row("SELECT bytes,sha256 FROM content_versions WHERE id=?1 AND n=?2",params![id,n],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if digest(&bytes)!=sha{return Err(error("stored version hash mismatch"));}
+        use std::io::Write;
+        let mut out=OpenOptions::new().write(true).create_new(true).open(file)?;out.write_all(&bytes)?;out.sync_all()?;
+        Ok(json!({"exported":true,"sha256":sha,"bytes":bytes.len()}))
+    }
     pub fn inventory_list(&self) -> R<Value> {
         let mut stmt=self.conn.prepare("SELECT json,missing FROM inventory ORDER BY key LIMIT 1000")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -161,7 +221,7 @@ impl Storage {
     }
     pub fn search(&self, query: &str, offset: usize, limit: usize) -> R<Value> {
         let q=crate::norm::normalize(query);let terms:Vec<&str>=q.split_whitespace().collect();
-        let mut stmt=self.conn.prepare("SELECT COALESCE(e.json,d.json),COALESCE(e.revision,0) FROM documents d LEFT JOIN edits e ON e.id=d.id ORDER BY d.id")?;
+        let mut stmt=self.conn.prepare("SELECT json,revision FROM live_documents UNION ALL SELECT COALESCE(e.json,d.json),COALESCE(e.revision,0) FROM documents d LEFT JOIN edits e ON e.id=d.id WHERE d.id NOT IN (SELECT id FROM live_documents)")?;
         let mut rows=stmt.query([])?;let mut total=0;let mut documents=Vec::new();
         while let Some(row)=rows.next()? {
             let doc:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;
@@ -175,6 +235,10 @@ impl Storage {
     }
     pub fn document(&self, id: &str) -> R<Value> {
         self.verify()?;
+        match self.conn.query_row("SELECT json,revision FROM live_documents WHERE id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))) {
+            Ok((raw,rev))=>return Ok(json!({"document":serde_json::from_str::<Value>(&raw)?,"revision":rev})),
+            Err(rusqlite::Error::QueryReturnedNoRows)=>{},Err(e)=>return Err(e.into())
+        }
         let original: String = self.conn.query_row("SELECT json FROM documents WHERE id=?1", [id], |r| r.get(0))?;
         let mut doc: Value = serde_json::from_str(&original)?;
         let mut revision = 0u64;
@@ -201,6 +265,7 @@ impl Storage {
         let current = self.document(id)?;
         if current["revision"].as_u64() != Some(expected) { return Err(error("revision conflict; reload the document before editing")); }
         let before = current["document"].clone(); let mut after = before.clone();
+        if !after.is_object(){return Err(error("stored document must be an object"));}
         for (key, value) in fields {
             if key == "custom" {
                 if !after["custom"].is_object() { after["custom"] = json!({}); }
@@ -209,6 +274,7 @@ impl Storage {
         }
         let tx = self.conn.transaction()?;
         tx.execute("INSERT INTO edits (id,json,revision) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET json=excluded.json,revision=excluded.revision", params![id,after.to_string(),expected+1])?;
+        tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,after.to_string(),expected+1])?;
         tx.execute("INSERT INTO edit_history (id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,before.to_string(),after.to_string()])?;
         tx.commit()?;
         self.document(id)
@@ -261,6 +327,11 @@ pub fn run(args: &[String]) -> R<Value> {
             let roots:Vec<PathBuf>=args.iter().enumerate().filter(|(i,a)|a.as_str()=="--root" && i+1<args.len()).map(|(i,_)|PathBuf::from(&args[i+1])).collect();
             crate::native_service::serve(lib,port,&token,args.iter().any(|a|a=="--allow-write"),roots)?;
             Ok(json!({"stopped":true}))
+        },
+        "native-export-version" => {
+            let id=args.iter().position(|a|a=="--id").and_then(|i|args.get(i+1)).ok_or("--id required")?;
+            let n=args.iter().position(|a|a=="--version").and_then(|i|args.get(i+1)).ok_or("--version required")?.parse::<u64>()?;
+            Storage::open(&arg("--data-dir")?,false)?.export_version(id,n,&arg("--output")?)
         },
         "native-text-search" => {
             let query=args.iter().position(|a|a=="--query").and_then(|i|args.get(i+1)).ok_or("--query required")?;

@@ -15,14 +15,14 @@ impl Library {
         if !db.is_object() || !db["documents"].is_array() { return Err("expected a library object with a documents array".into()); }
         if db["version"].as_u64() != Some(1) { return Err("unsupported library schema version".into()); }
         let mut ids = std::collections::HashSet::new();
-        for d in db["documents"].as_array().unwrap() {
+        for d in db["documents"].as_array().ok_or("documents array missing")? {
             let id = d["id"].as_str().filter(|s| !s.is_empty()).ok_or("document has no id")?;
             if !ids.insert(id) { return Err("duplicate document id; refusing ambiguous library".into()); }
         }
         Ok(Self { db })
     }
     pub fn status(&self) -> Value {
-        let docs = self.db["documents"].as_array().unwrap();
+        let docs = self.db["documents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         json!({"engine":"rust", "phase":1, "readOnly":true, "schemaVersion":self.db["version"],
             "documents":docs.len(), "activeDocuments":docs.iter().filter(|d| d["trashed"] != true && d["missing"] != true).count(),
             "versions":docs.iter().map(|d| d["versions"].as_array().map_or(0, |v| v.len())).sum::<usize>(),
@@ -36,7 +36,7 @@ impl Library {
         let terms: Vec<&str> = q.split_whitespace().collect();
         let mut total = 0;
         let mut result = Vec::new();
-        for d in self.db["documents"].as_array().unwrap() {
+        for d in self.db["documents"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             if d["trashed"] == true || d["missing"] == true { continue; }
             let hay = normalize(&["name", "path", "summary", "notes", "excerpt"].iter()
                 .filter_map(|k| d[*k].as_str()).collect::<Vec<_>>().join(" "));
