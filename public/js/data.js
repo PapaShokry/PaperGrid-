@@ -12,6 +12,7 @@ async function loadDocs() {
   if (state.sorts.length) params.set('sorts', JSON.stringify(state.sorts));
   if (state.groupBy) params.set('groupBy', state.groupBy);
   if (state.rootId) params.set('rootId', state.rootId);
+  if (state.rootId && state.folderPath) params.set('folder', state.folderPath);
   params.set('limit', '500');
   state.renderCount = 80;
   try {

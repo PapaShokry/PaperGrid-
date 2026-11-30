@@ -770,6 +770,7 @@ class Store {
     const filtered = candidates.filter((doc) => {
       if (!includeTrashed && doc.trashed) return false;
       if (options.rootId && doc.rootId !== options.rootId) return false;
+      if (options.folder && !String(doc.relPath || '').replace(/\\/g, '/').startsWith(options.folder + '/')) return false;
       if (options.missing !== true && doc.missing) return false;
       for (const f of filters) {
         if (!this._matchesFilter(doc, f)) return false;

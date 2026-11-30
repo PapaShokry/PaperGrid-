@@ -50,11 +50,30 @@ function bindSidebarClicks() {
     if (!btn) return;
     toggleFilter({ field: 'docType', op: 'is', value: btn.dataset.type });
   });
+  $('#folderTree').addEventListener('click', (e) => {
+    const caret = e.target.closest('[data-toggle]');
+    if (caret) {
+      const set = state.folderOpen || (state.folderOpen = new Set());
+      const p = caret.dataset.toggle;
+      if (set.has(p)) set.delete(p); else set.add(p);
+      renderFolderTree();
+      e.stopPropagation();
+      return;
+    }
+    const btn = e.target.closest('[data-folder]');
+    if (!btn) return;
+    state.folderPath = btn.dataset.folder || '';
+    renderFolderTree();
+    loadDocs();
+  });
   $('#rootsList').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-root]');
     if (!btn) return;
     state.rootId = state.rootId === btn.dataset.root ? null : btn.dataset.root;
+    state.folderPath = '';
+    state.folderTree = [];
     renderSidebar();
+    loadFolderTree();
     renderFilterbar();
     loadDocs();
   });

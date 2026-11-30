@@ -57,4 +57,35 @@ function renderSidebar() {
   $('#rootsList').innerHTML = roots.length
     ? roots.map((r) => '<button class="side-item' + (state.rootId === r.id ? ' active' : '') + '" data-root="' + r.id + '" title="' + esc(r.path) + '"><span class="ico">' + ICONS.folder + '</span><span class="label">' + esc(r.label) + '</span><span class="num">' + (s.byRoot && s.byRoot[r.id] ? s.byRoot[r.id] : '') + '</span></button>').join('')
     : '<div class="side-empty">Add a folder to index</div>';
+  renderFolderTree();
+}
+
+/** Nested folders of the selected watched folder, so you can move between them. */
+function renderFolderTree() {
+  const host = $('#folderTree');
+  if (!host) return;
+  const tree = state.folderTree || [];
+  if (!state.rootId || !tree.length) { host.innerHTML = ''; return; }
+  const open = state.folderOpen || (state.folderOpen = new Set());
+  const cur = state.folderPath || '';
+  const visible = tree.filter((f) => {
+    const parts = f.path.split('/');
+    if (parts.length === 1) return true;
+    for (let i = 1; i < parts.length; i++) if (!open.has(parts.slice(0, i).join('/'))) return false;
+    return true;
+  });
+  const hasKids = (p) => tree.some((f) => f.path.startsWith(p + '/'));
+  host.innerHTML = '<button class="side-item tree-item' + (cur ? '' : ' active') + '" data-folder="" style="padding-left:14px"><span class="label">All files</span></button>' +
+    visible.map((f) => {
+      const parts = f.path.split('/');
+      return '<button class="side-item tree-item' + (cur === f.path ? ' active' : '') + '" data-folder="' + esc(f.path) + '" style="padding-left:' + (14 + parts.length * 12) + 'px">' +
+        (hasKids(f.path) ? '<span class="tree-caret" data-toggle="' + esc(f.path) + '">' + (open.has(f.path) ? '\u25be' : '\u25b8') + '</span>' : '<span class="tree-caret"></span>') +
+        '<span class="label" title="' + esc(f.path) + '">' + esc(parts[parts.length - 1]) + '</span><span class="num">' + f.count + '</span></button>';
+    }).join('');
+}
+
+async function loadFolderTree() {
+  if (!state.rootId) { state.folderTree = []; renderFolderTree(); return; }
+  try { state.folderTree = (await api('/folders?rootId=' + encodeURIComponent(state.rootId))).folders; } catch (e) { state.folderTree = []; }
+  renderFolderTree();
 }

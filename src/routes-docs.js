@@ -57,6 +57,7 @@ function register(ctx) {
       sorts,
       groupBy: q.get('groupBy') || (view && view.groupBy) || null,
       rootId: q.get('rootId') || null,
+      folder: (q.get('folder') || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') || null,
       limit: q.get('limit') || 200,
       offset: q.get('offset') || 0,
       includeTrashed: q.get('trashed') === '1'
@@ -65,6 +66,17 @@ function register(ctx) {
     return result;
   }
 
+  // Folder tree of one watched folder: every sub-folder with its file count (nested files included).
+  route('GET', /^\/api\/folders$/, async (req, res) => {
+    const rootId = new URL(req.url, 'http://x').searchParams.get('rootId');
+    const counts = new Map();
+    for (const d of store.docs.values()) {
+      if (d.trashed || d.missing || d.rootId !== rootId) continue;
+      const parts = String(d.relPath || '').replace(/\\/g, '/').split('/').slice(0, -1);
+      for (let i = 1; i <= parts.length; i++) { const p = parts.slice(0, i).join('/'); counts.set(p, (counts.get(p) || 0) + 1); }
+    }
+    sendJson(res, 200, { folders: Array.from(counts, ([p, n]) => ({ path: p, count: n })).sort((a, b) => a.path.localeCompare(b.path)) });
+  });
   route('GET', /^\/api\/docs$/, async (req, res) => {
     sendJson(res, 200, await runDocsQuery(req.query));
   });
