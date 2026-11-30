@@ -35,6 +35,35 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
         Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
     }
+    pub fn dir(&self)->&Path{&self.dir}
+    pub fn relocate(&mut self,id:&str,meta:&Value,expected_revision:u64)->R<Value>{
+        let current=self.document(id)?;
+        if current["revision"].as_u64()!=Some(expected_revision){return Err(error("revision conflict"));}
+        let mut after=current["document"].clone();
+        let fields=meta.as_object().ok_or("relocation metadata must be an object")?;
+        for (k,v) in fields {
+            if !["path","name","relPath","folder","missing","trashed","trashPath"].contains(&k.as_str()){return Err(error("unsupported relocation field"));}
+            if ["missing","trashed"].contains(&k.as_str()){if !v.is_boolean(){return Err(error("expected boolean"));}}
+            else if !v.is_string() && !v.is_null(){return Err(error("expected string or null"));}
+            after[k]=v.clone();
+        }
+        let path=after["path"].as_str().filter(|s|!s.is_empty()).ok_or("relocation path missing")?;
+        let key=path_key(Path::new(path));let tx=self.conn.transaction()?;
+        tx.execute("UPDATE live_documents SET path_key=?2,json=?3,revision=?4 WHERE id=?1",params![id,key,after.to_string(),expected_revision+1])?;
+        tx.execute("DELETE FROM text_search WHERE key IN (SELECT key FROM inventory WHERE json_extract(json,'$.path')=?1)",[current["document"]["path"].as_str()])?;
+        tx.execute("INSERT INTO edit_history(id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,current["document"].to_string(),after.to_string()])?;
+        tx.commit()?;self.document(id)
+    }
+    pub fn delete_custom_field(&mut self,field:&str)->R<usize>{
+        let mut stmt=self.conn.prepare("SELECT id,json,revision FROM live_documents")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)))?.collect::<Result<Vec<_>,_>>()?;drop(stmt);
+        let tx=self.conn.transaction()?;let mut changed=0;
+        for (id,raw,rev) in rows {let mut doc:Value=serde_json::from_str(&raw)?;let before=doc.clone();if let Some(custom)=doc["custom"].as_object_mut(){if custom.remove(field).is_some(){
+            tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
+            tx.execute("INSERT INTO edit_history(id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,before.to_string(),doc.to_string()])?;changed+=1;
+        }}}
+        tx.commit()?;Ok(changed)
+    }
     pub fn log(&self,event:&str,code:u16)->R<()> {crate::native_log::write(&self.dir,event,code)?;Ok(())}
     pub fn import(&mut self, source: &Path) -> R<Value> {
         // This is an offline importer. Refuse even a stale engine marker rather than guessing.
@@ -176,7 +205,7 @@ impl Storage {
         }).ok_or("file is not present in current inventory")?;
         let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_lowercase();
         let extracted=if crate::rich_extract::supported(&ext){crate::rich_extract::extract(&found.1)?}else{crate::native_extract::extract(&found.1)?};
-        let source_bytes=fs::read(path)?;
+        let (source_bytes,_,_,_)=crate::native_extract::read_guarded(&found.1,&|_|true,crate::rich_extract::MAX_FILE)?;
         if digest(&source_bytes)!=extracted["sha256"].as_str().unwrap_or(""){return Err(error("source changed before version commit"));}
         let tx=self.conn.transaction()?;
         let doc_key=path_key(path);
@@ -198,6 +227,36 @@ impl Storage {
         tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![found.0,found.1["path"].as_str(),crate::norm::normalize(extracted["text"].as_str().unwrap_or(""))])?;
         tx.commit()?;
         Ok(extracted)
+    }
+    pub fn apply_model_result(&mut self,id:&str,kind:&str,result:&Value,expected_sha:&str)->R<Value>{
+        let current=self.document(id)?;let mut doc=current["document"].clone();
+        if !doc.is_object() || doc["missing"]==true || doc["sha256"].as_str()!=Some(expected_sha){return Err(error("model result is stale or document unavailable"));}
+        let rev=current["revision"].as_u64().ok_or("missing revision")?;
+        let tx=self.conn.transaction()?;
+        match kind {
+            "summary"=>{doc["summary"]=json!(result["summary"].as_str().ok_or("summary missing")?);},
+            "ocr"=>{
+                let text=result["text"].as_str().ok_or("OCR text missing")?;
+                let key=path_key(Path::new(doc["path"].as_str().ok_or("document path missing")?));
+                let inv:String=tx.query_row("SELECT json FROM inventory WHERE key=?1 AND missing=0",[&key],|r|r.get(0))?;
+                let inv:Value=serde_json::from_str(&inv)?;
+                let extracted=json!({"text":text,"source":"native-ocr","sha256":expected_sha,"size":inv["size"],"mtime":inv["mtime"]});
+                tx.execute("INSERT INTO extracted(key,json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",params![key,extracted.to_string()])?;
+                tx.execute("DELETE FROM text_search WHERE key=?1",[&key])?;
+                tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![key,doc["path"].as_str(),crate::norm::normalize(text)])?;
+                doc["textLen"]=json!(text.chars().count());doc["textSource"]=json!("native-ocr");doc["ocr"]=json!({"status":"done","engine":"native-model","error":null});
+            },
+            "embedding"=>{
+                let vector=result["vector"].as_array().ok_or("embedding vector missing")?;
+                if vector.is_empty()||vector.len()>65536||!vector.iter().all(|v|v.as_f64().map(f64::is_finite).unwrap_or(false)){return Err(error("invalid embedding vector"));}
+                tx.execute("CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, json TEXT NOT NULL)",[])?;
+                tx.execute("INSERT INTO embeddings(id,sha256,json) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET sha256=excluded.sha256,json=excluded.json",params![id,expected_sha,result.to_string()])?;
+            },
+            _=>return Err(error("unsupported model result kind"))
+        }
+        tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
+        tx.execute("INSERT INTO edit_history(id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,current["document"].to_string(),doc.to_string()])?;
+        tx.commit()?;self.document(id)
     }
     pub fn text_search(&self,query:&str,limit:usize)->R<Value>{
         let normalized=crate::norm::normalize(query);
