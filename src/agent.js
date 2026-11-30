@@ -1,4 +1,5 @@
 'use strict';
+const http = require('http');
 // Opt-in agent access: a Model Context Protocol (MCP) endpoint so an AI agent on this PC can inspect PaperGrid
 // settings and diagnostics. Off by default. Needs its own bearer token. Read-only unless the user also turns on
 // "allow changes". Never exposes API keys, never resets, deletes or trashes anything. Every call is logged.
@@ -12,6 +13,8 @@ const SECRET_KEYS = /(apikey|secret|token|password|refresh)/i;
 
 function hash(t) { return crypto.createHash('sha256').update(String(t)).digest('hex'); }
 
+const remote = { srv: null, listening: false, error: null, port: null, bind: null };
+
 function cfg(store) {
   const s = store.db.settings;
   if (!s.agent) s.agent = { enabled: false, allowWrite: false, tokenHash: '', tokenPrefix: '', createdAt: null, lastUsedAt: null };
@@ -20,7 +23,8 @@ function cfg(store) {
 
 function publicStatus(store, port) {
   const a = cfg(store);
-  return { enabled: !!a.enabled, allowWrite: !!a.allowWrite, hasToken: !!a.tokenHash, tokenPrefix: a.tokenPrefix || '', createdAt: a.createdAt, lastUsedAt: a.lastUsedAt, endpoint: port ? 'http://127.0.0.1:' + port + '/api/agent/mcp' : null, stdio: require('./core-bridge').stdioConfig(store) };
+  const rr = a.remote || {};
+  return { remote: { enabled: !!rr.enabled, port: rr.port || 8765, bind: rr.bind || 'local', listening: !!remote.listening, error: remote.error, warning: 'Remote access is plain HTTP. Use it only inside a VPN or SSH tunnel (for example Tailscale), never open the port to the internet.' }, enabled: !!a.enabled, allowWrite: !!a.allowWrite, hasToken: !!a.tokenHash, tokenPrefix: a.tokenPrefix || '', createdAt: a.createdAt, lastUsedAt: a.lastUsedAt, endpoint: port ? 'http://127.0.0.1:' + port + '/api/agent/mcp' : null, stdio: require('./core-bridge').stdioConfig(store) };
 }
 
 function newToken(store) {
@@ -102,6 +106,21 @@ function register(ctx) {
     if (!uiOnly(req, res)) return;
     const body = await ctx.readBody(req);
     const a = cfg(store);
+    if (body.remoteEnabled !== undefined || body.remotePort !== undefined || body.remoteBind !== undefined) {
+      const r = a.remote = Object.assign({ enabled: false, port: 8765, bind: 'local' }, a.remote || {});
+      if (body.remotePort !== undefined) {
+        const n = Number(body.remotePort);
+        if (!Number.isInteger(n) || n < 1024 || n > 65535) return reject(res, 400, 'Pick a port between 1024 and 65535.');
+        if (n === getPort()) return reject(res, 400, 'That port is the PaperGrid app port. Pick another.');
+        r.port = n;
+      }
+      if (body.remoteBind !== undefined) r.bind = body.remoteBind === 'all' ? 'all' : 'local';
+      if (body.remoteEnabled !== undefined) {
+        if (body.remoteEnabled && !(a.enabled && a.tokenHash)) return reject(res, 400, 'Turn on agent access and create a token first.');
+        r.enabled = !!body.remoteEnabled;
+      }
+      audit(store, { by: 'user', tool: 'remote-config', enabled: r.enabled, port: r.port, bind: r.bind });
+    }
     if (body.enabled !== undefined) {
       if (body.enabled && !a.tokenHash) return reject(res, 400, 'Create a token first.');
       a.enabled = !!body.enabled;
@@ -109,6 +128,7 @@ function register(ctx) {
     }
     if (body.allowWrite !== undefined) a.allowWrite = !!body.allowWrite && a.enabled;
     store.scheduleSave();
+    if (ctx.agentRemote) ctx.agentRemote.apply();
     audit(store, { by: 'user', tool: 'config', enabled: a.enabled, allowWrite: a.allowWrite });
     sendJson(res, 200, publicStatus(store, getPort()));
   });
@@ -121,7 +141,7 @@ function register(ctx) {
   route('DELETE', /^\/api\/agent\/token$/, async (req, res) => {
     if (!uiOnly(req, res)) return;
     const a = cfg(store);
-    a.tokenHash = ''; a.tokenPrefix = ''; a.enabled = false; a.allowWrite = false;
+    a.tokenHash = ''; a.tokenPrefix = ''; a.enabled = false; a.allowWrite = false; if (a.remote) a.remote.enabled = false; if (ctx.agentRemote) ctx.agentRemote.stop();
     store.scheduleSave();
     audit(store, { by: 'user', tool: 'token-revoked' });
     sendJson(res, 200, publicStatus(store, getPort()));
@@ -190,9 +210,9 @@ function register(ctx) {
   route('GET', /^\/api\/agent\/mcp$/, async (req, res) => { res.writeHead(405, { Allow: 'POST' }); res.end(); });
   route('DELETE', /^\/api\/agent\/mcp$/, async (req, res) => { res.writeHead(200); res.end(); });
 
-  route('POST', /^\/api\/agent\/mcp$/, async (req, res) => {
+  const mcpPost = async (req, res, remote) => {
     const a = cfg(store);
-    if (!automation.isLocalRequest(req)) return reject(res, 403, 'Agent access works from this PC only.');
+    if (remote ? !(a.remote && a.remote.enabled) : !automation.isLocalRequest(req)) return reject(res, 403, remote ? 'Remote access is turned off.' : 'Agent access works from this PC only.');
     if (!a.enabled) return reject(res, 403, 'Agent access is turned off in PaperGrid Settings.');
     if (!tokenOk(store, req.headers.authorization)) { audit(store, { by: 'agent', tool: 'auth', ok: false }); return reject(res, 401, 'Missing or wrong agent token.'); }
     a.lastUsedAt = util.nowIso();
@@ -219,7 +239,40 @@ function register(ctx) {
       }
     }
     return fail(-32601, 'Method not found');
-  });
+  };
+  route('POST', /^\/api\/agent\/mcp$/, (req, res) => mcpPost(req, res, false));
+
+  // ---- Optional remote MCP: its own listener on a port the user picks. Off by default. It serves only /mcp, never the UI. ----
+  const fails = new Map();
+  const blocked = (ip) => { const f = fails.get(ip); return !!(f && f.n >= 10 && Date.now() - f.t < 60000); };
+  const noteFail = (ip) => { const f = fails.get(ip); if (!f || Date.now() - f.t >= 60000) fails.set(ip, { n: 1, t: Date.now() }); else f.n++; };
+  const stopRemote = () => { if (remote.srv) { try { remote.srv.close(); if (remote.srv.closeAllConnections) remote.srv.closeAllConnections(); } catch (e) { /* ignore */ } } remote.srv = null; remote.listening = false; remote.error = null; };
+  const applyRemote = () => {
+    stopRemote();
+    const a = cfg(store);
+    const r = a.remote;
+    if (!(a.enabled && a.tokenHash && r && r.enabled)) return;
+    const bindHost = r.bind === 'local' ? '127.0.0.1' : '0.0.0.0';
+    const srv = http.createServer(async (req, res) => {
+      const ip = req.socket.remoteAddress || '?';
+      const pathname = String(req.url || '').split('?')[0];
+      res.setHeader('Cache-Control', 'no-store');
+      if (pathname !== '/mcp') { res.writeHead(404); return res.end(); }
+      if (blocked(ip)) { res.setHeader('Retry-After', '60'); return reject(res, 429, 'Too many wrong tokens. Wait a minute.'); }
+      if (!tokenOk(store, req.headers.authorization)) { noteFail(ip); audit(store, { by: 'remote', tool: 'auth', ok: false, ip }); return reject(res, 401, 'Missing or wrong agent token.'); }
+      if (req.method === 'GET') { res.writeHead(405, { Allow: 'POST' }); return res.end(); }
+      if (req.method === 'DELETE') { res.writeHead(200); return res.end(); }
+      if (req.method !== 'POST') { res.writeHead(405); return res.end(); }
+      try { await mcpPost(req, res, true); } catch (err) { if (!res.headersSent) reject(res, 400, 'Bad request'); }
+    });
+    srv.requestTimeout = 60000; srv.headersTimeout = 15000;
+    srv.on('error', (err) => { remote.listening = false; remote.error = err.code === 'EADDRINUSE' ? 'Port ' + r.port + ' is already in use.' : err.message; });
+    srv.listen(r.port, bindHost, () => { remote.listening = true; remote.error = null; });
+    if (srv.unref) srv.unref();
+    remote.srv = srv; remote.port = r.port; remote.bind = bindHost;
+  };
+  ctx.agentRemote = { apply: applyRemote, stop: stopRemote };
+  applyRemote();
 }
 
 module.exports = { register, publicStatus, newToken, tokenOk, redact, READ_TOOLS, WRITE_TOOLS };

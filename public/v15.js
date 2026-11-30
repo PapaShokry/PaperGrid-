@@ -156,6 +156,13 @@
         (newToken ? '<div class="answer-box" style="margin-bottom:8px">New token, shown once. Copy it now:<br><b style="user-select:all;word-break:break-all">' + esc(newToken) + '</b></div><div class="form-hint">MCP client config:</div><pre class="answer-box" style="user-select:all;overflow:auto">' + esc(cfg) + '</pre>' : (st.hasToken ? '<div class="form-hint">Token ' + esc(st.tokenPrefix) + '… created ' + esc(st.createdAt || '') + '. Last used ' + esc(st.lastUsedAt || 'never') + '.</div>' : '<div class="form-hint">No token yet.</div>')) +
         '<div style="display:flex;gap:8px;margin-top:6px"><button class="primary-btn" id="agNew">' + (st.hasToken ? 'Replace token' : 'Create token') + '</button>' + (st.hasToken ? '<button class="ghost-btn" id="agRevoke">Revoke and turn off</button>' : '') + '</div>' +
         '<div class="form-hint">Endpoint: ' + esc(st.endpoint || '') + '</div>' +
+        '<div class="section-title">Remote access (off by default)</div>' +
+        '<div class="form-hint">Lets an agent on another device reach PaperGrid on its own port. Only the MCP address is served on that port, never the app screens. It needs the token above on every request, blocks an address after 10 wrong tokens, and every call is logged below. It is plain HTTP, so use it inside a VPN or SSH tunnel (Tailscale is the easy way) and never open the port to the internet.</div>' +
+        '<label class="check-row"><input type="checkbox" id="rmOn"' + (st.remote.enabled ? ' checked' : '') + (st.enabled ? '' : ' disabled') + '> Allow remote agents</label>' +
+        '<div class="form-grid"><div class="form-row"><label>Port</label><input id="rmPort" type="number" min="1024" max="65535" value="' + esc(st.remote.port) + '"></div>' +
+        '<div class="form-row"><label>Reachable from</label><select id="rmBind"><option value="local"' + (st.remote.bind === 'local' ? ' selected' : '') + '>This PC only (for a tunnel such as SSH)</option><option value="all"' + (st.remote.bind === 'all' ? ' selected' : '') + '>Other devices on my network or VPN</option></select></div></div>' +
+        '<div style="display:flex;gap:8px"><button class="ghost-btn" id="rmSave">Save remote settings</button></div>' +
+        (st.remote.enabled ? '<div class="form-hint">' + (st.remote.listening ? 'Listening on port ' + esc(st.remote.port) + ' (' + (st.remote.bind === 'all' ? 'all network addresses' : 'this PC only') + '). Address for the client: http://YOUR-DEVICE-ADDRESS:' + esc(st.remote.port) + '/mcp' : (st.remote.error ? esc(st.remote.error) : 'Starting...')) + '</div>' : '') +
         '<div class="section-title">What the agent did</div>' +
         (log.entries.length ? log.entries.slice(0, 40).map((x) => '<div class="form-hint" style="margin:2px 0">' + esc(x.at) + ' · ' + esc(x.by) + ' · <b>' + esc(x.tool) + '</b>' + (x.write ? ' (change)' : '') + (x.ok === false ? ' · refused: ' + esc(x.error || 'bad token') : '') + '</div>').join('') : '<div class="side-empty">No calls yet</div>'),
       footer: '<button class="ghost-btn" data-close>Close</button>'
@@ -165,6 +172,12 @@
     wrap.querySelector('#agWrite').addEventListener('change', (e) => {
       if (e.target.checked && !confirm('Let connected agents change safe settings and start scans? They still cannot touch API keys, folders, resets, or your files.')) { e.target.checked = false; return; }
       cfgPost({ allowWrite: e.target.checked });
+    });
+    wrap.querySelector('#rmSave').addEventListener('click', () => {
+      const on = wrap.querySelector('#rmOn').checked;
+      const bind = wrap.querySelector('#rmBind').value;
+      if (on && bind === 'all' && !confirm('Let other devices on your network reach PaperGrid agent access on this port? Anyone who has the token can read your document index. Use a VPN such as Tailscale, never the open internet.')) return;
+      cfgPost({ remotePort: Number(wrap.querySelector('#rmPort').value), remoteBind: bind, remoteEnabled: on });
     });
     wrap.querySelector('#agNew').addEventListener('click', async () => { try { const r = await api('/agent/token', { method: 'POST', body: {} }); openAgent(r.token); } catch (err) { fail(err); } });
     const rv = wrap.querySelector('#agRevoke');
