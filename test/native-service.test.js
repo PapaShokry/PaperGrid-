@@ -6,10 +6,11 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
  try{
   const legacy=path.join(base,'legacy');fs.mkdirSync(legacy);fs.writeFileSync(path.join(legacy,'db.json'),JSON.stringify({version:1,documents:[{id:'a',name:'تقرير.txt',notes:'old',versions:[{n:1}]}]}));
   const data=path.join(base,'native');const imported=spawnSync(bin,['native-import','--source',legacy,'--output',data],{encoding:'utf8'});assert.equal(imported.status,0,imported.stderr);
+  const root=path.join(base,'watched');fs.mkdirSync(root);
   const token=crypto.randomBytes(32).toString('hex');const tokenFile=path.join(base,'token');fs.writeFileSync(tokenFile,token);
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
   const start=async write=>{
-   child=spawn(bin,['native-serve','--data-dir',data,'--token-file',tokenFile,...(write?['--allow-write']:[])],{stdio:['ignore','pipe','pipe']});
+   child=spawn(bin,['native-serve','--data-dir',data,'--token-file',tokenFile,'--root',root,...(write?['--allow-write']:[])],{stdio:['ignore','pipe','pipe']});
    return new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),10000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
   };
   const stop=async()=>{const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;child=null;};
@@ -25,6 +26,13 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   const old=await(await fetch(url+'/api/docs?q=old',{headers})).json();assert.equal(old.total,0);
   const hist=await(await fetch(url+'/api/history?id=a',{headers})).json();assert.equal(hist.history.length,1);
   assert.equal((await fetch(url+'/api/settings',{headers})).status,404);
+  const mcp=await(await fetch(url+'/mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_document',arguments:{id:'a'}}})})).json();
+  assert.equal(JSON.parse(mcp.result.content[0].text).document.notes,'native edit');
+  fs.writeFileSync(path.join(root,'added.txt'),'new file');
+  let inventory;const deadline=Date.now()+15000;
+  while(Date.now()<deadline){inventory=await(await fetch(url+'/api/inventory',{headers})).json();if(inventory.total===1)break;await new Promise(r=>setTimeout(r,100));}
+  assert.equal(inventory.total,1,'watcher and HTTP share one native store');
+  const watching=await(await fetch(url+'/api/watch',{headers})).json();assert.equal(watching.enabled,true);
   await stop();
  }finally{if(child && child.exitCode===null){const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;}fs.rmSync(base,{recursive:true,force:true});}
 });

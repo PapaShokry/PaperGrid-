@@ -7,7 +7,7 @@ fn tools()->Value{json!([
  {"name":"get_document","description":"Read a document metadata record and its native revision.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
  {"name":"get_status","description":"Read imported library counts and integrity status.","inputSchema":{"type":"object","properties":{}}}
 ])}
-fn handle(lib:&crate::storage::Storage,msg:&Value)->Option<Value>{
+pub fn handle(lib:&crate::storage::Storage,msg:&Value)->Option<Value>{
  let id=msg.get("id")?.clone();
  let ok=|v:Value|Some(json!({"jsonrpc":"2.0","id":id,"result":v}));
  let err=|code:i64,message:&str|Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}));

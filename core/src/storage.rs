@@ -235,7 +235,8 @@ pub fn run(args: &[String]) -> R<Value> {
             let lib=Storage::open(&arg("--data-dir")?,false)?;
             let token=arg("--token-file")?;
             let port=args.iter().position(|a|a=="--port").and_then(|i|args.get(i+1)).map(|s|s.parse::<u16>()).transpose()?.unwrap_or(0);
-            crate::native_service::serve(lib,port,&token,args.iter().any(|a|a=="--allow-write"))?;
+            let roots:Vec<PathBuf>=args.iter().enumerate().filter(|(i,a)|a.as_str()=="--root" && i+1<args.len()).map(|(i,_)|PathBuf::from(&args[i+1])).collect();
+            crate::native_service::serve(lib,port,&token,args.iter().any(|a|a=="--allow-write"),roots)?;
             Ok(json!({"stopped":true}))
         },
         "native-extract" => Storage::open(&arg("--data-dir")?,false)?.extract(&arg("--path")?),

@@ -3,13 +3,30 @@ use serde_json::{json,Value};
 use std::{fs,path::Path,io::Write};
 use tiny_http::{Header,Method,Response,Server,StatusCode};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_write:bool)->R<()> {
+pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_write:bool,roots:Vec<std::path::PathBuf>)->R<()> {
     let token=fs::read_to_string(token_file)?;let token=token.trim();
     if token.len()<32 || token.chars().any(char::is_whitespace){return Err("token must have at least 32 non-whitespace bytes".into());}
     let expected=format!("Bearer {token}");
+    use notify::{Watcher,RecursiveMode};
+    let (tx,rx)=std::sync::mpsc::channel();
+    let mut watcher=notify::recommended_watcher(move |event:Result<notify::Event,notify::Error>|{let _=tx.send(event);})?;
+    let mut scan_status=Value::Null;
+    for root in &roots{watcher.watch(root,RecursiveMode::Recursive)?;}
+    if !roots.is_empty(){scan_status=lib.scan(&roots)?;}
+    let mut pending:Option<std::time::Instant>=None;
+    let mut last_reconcile=std::time::Instant::now();
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
-    for mut req in server.incoming_requests(){
+    loop {
+        for event in rx.try_iter(){
+            let relevant=match event{Ok(e)=>!matches!(e.kind,notify::EventKind::Access(_)),Err(_)=>true};
+            if relevant && pending.is_none(){pending=Some(std::time::Instant::now());}
+        }
+        if !roots.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
+            scan_status=match lib.scan(&roots){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
+            pending=None;last_reconcile=std::time::Instant::now();
+        }
+        let Some(mut req)=server.recv_timeout(std::time::Duration::from_millis(100))? else{continue;};
         let auth=req.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str()).unwrap_or("");
         let origin=req.headers().iter().any(|h|h.field.equiv("Origin"));
         let (path,query)=req.url().split_once('?').unwrap_or((req.url(),""));let path=path.to_string();
@@ -21,12 +38,26 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let result=match path.as_str(){
                 "/api/health"=>Ok(json!({"ok":true,"engine":"rust","storage":"sqlite","readOnly":!allow_write})),
                 "/api/status"=>lib.status(),
+                "/api/watch"=>Ok(json!({"enabled":!roots.is_empty(),"lastScan":scan_status})),
+                "/api/inventory"=>lib.inventory_list(),
                 "/api/docs"=>lib.search(param("q").unwrap_or(""),param("offset").and_then(|s|s.parse().ok()).unwrap_or(0),param("limit").and_then(|s|s.parse().ok()).unwrap_or(50)),
                 "/api/doc"=>lib.document(param("id").unwrap_or("")),
                 "/api/history"=>lib.history(param("id").unwrap_or("")),
                 _=>Err("route unavailable".into())
             };
             match result{Ok(v)=>(200,v),Err(_)=>(404,json!({"error":"resource unavailable"}))}
+        }else if req.method()==&Method::Post && path=="/mcp" {
+            if req.body_length().map(|n|n>1024*1024).unwrap_or(true){(413,json!({"error":"known body size up to 1 MiB required"}))}
+            else {
+                let mut bytes=Vec::new();use std::io::Read;
+                match req.as_reader().take(1024*1024+1).read_to_end(&mut bytes){
+                    Ok(_) if bytes.len()<=1024*1024=>match serde_json::from_slice::<Value>(&bytes){
+                        Ok(msg)=>match crate::native_mcp::handle(&lib,&msg){Some(v)=>(200,v),None=>(202,Value::Null)},
+                        Err(_)=>(400,json!({"error":"invalid JSON"}))
+                    },
+                    _=>(400,json!({"error":"invalid body"}))
+                }
+            }
         }else if req.method()==&Method::Patch && path=="/api/doc" {
             if !allow_write {(403,json!({"error":"write access disabled"}))}
             else if req.body_length().map(|n|n>1024*1024).unwrap_or(true){(413,json!({"error":"known body size up to 1 MiB required"}))}
@@ -53,5 +84,4 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             .with_header(Header::from_bytes("X-Content-Type-Options","nosniff").unwrap());
         let _=req.respond(response);
     }
-    Ok(())
 }
