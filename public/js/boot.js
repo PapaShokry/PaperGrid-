@@ -47,3 +47,11 @@ async function refreshStats() {
     renderStatus();
   } catch (err) { /* ignore */ }
 }
+
+// Report script errors to the PaperGrid activity log (message and place only).
+window.addEventListener('error', (e) => {
+  try { fetch('/api/debug/client-error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: e.message, where: (e.filename || '').split('/').pop() + ':' + e.lineno }) }); } catch (x) { /* ignore */ }
+});
+window.addEventListener('unhandledrejection', (e) => {
+  try { fetch('/api/debug/client-error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: String((e.reason && e.reason.message) || e.reason), where: 'promise' }) }); } catch (x) { /* ignore */ }
+});

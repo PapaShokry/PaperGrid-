@@ -24,6 +24,9 @@ const routesSettings = require('./routes-settings');
 
 function createApp(store, jobs, indexer, watcher, options) {
   const opts = options || {};
+  const applog = require('./applog');
+  applog.init(store.dataDir);
+  applog.log('info', 'app', 'PaperGrid started', { version: opts.version, platform: process.platform, node: process.version, docs: store.docs.size, roots: store.db.roots.length });
   const events = createEventHub();
   const { broadcast } = events;
   const state = createAppState({ store, jobs, indexer, opts });
@@ -72,6 +75,14 @@ async function handleRequest(req, res, routes, opts) {
   const pathname = url.pathname;
   res.on('finish', () => {
     if (opts.log) opts.log(req.method + ' ' + pathname + ' ' + res.statusCode + ' ' + (Date.now() - started) + 'ms');
+    const ms = Date.now() - started;
+    const mutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    if (pathname.startsWith('/api/') && !pathname.startsWith('/api/debug/')) {
+      const path0 = pathname.replace(/doc_[\w-]+/g, 'doc_*').replace(/\/(root|tag|corr|view)_[\w-]+/g, '/$1_*');
+      if (mutating) require('./applog').log('audit', 'action', req.method + ' ' + path0 + ' -> ' + res.statusCode, { ms });
+      else if (res.statusCode >= 400) require('./applog').log('warn', 'http', req.method + ' ' + path0 + ' -> ' + res.statusCode, { ms });
+      else if (ms > 800) require('./applog').log('debug', 'http', 'slow ' + req.method + ' ' + path0, { ms });
+    }
   });
   try {
     const local = automation.isLocalRequest(req);

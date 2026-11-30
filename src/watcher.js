@@ -50,11 +50,12 @@ class Watcher {
       if (!this.store.db.settings.watch) return;
       // Never drop a change. While a scan runs, try again shortly. Right after a scan, our own reads can raise
       // events, so scan only when a cheap look at names, sizes and dates shows something really changed.
-      if (this.indexer.scanning.size || this.store.bulk) { this._schedule(rootId); return; }
+      const L = require('./applog');
+      if (this.indexer.scanning.size || this.store.bulk) { L.log('debug', 'watch', 'change seen while scanning, retrying', { rootId }); this._schedule(rootId); return; }
       const recent = Date.now() - (this.indexer.lastScanEnd || 0) < 60000;
       const run = () => this.indexer.scan(rootId, {}).catch((err) => this.log('Rescan failed: ' + err.message));
-      if (!recent) { run(); return; }
-      this.indexer.hasChanges(rootId).then((changed) => { if (changed) run(); }).catch(() => {});
+      if (!recent) { L.log('info', 'watch', 'folder changed, scanning', { rootId }); run(); return; }
+      this.indexer.hasChanges(rootId).then((changed) => { L.log('debug', 'watch', changed ? 'real change after a scan, scanning' : 'only read events after a scan, skipped', { rootId }); if (changed) run(); }).catch(() => {});
     }, 10000);
     if (timer.unref) timer.unref();
     this.timers.set(rootId, timer);

@@ -97,7 +97,10 @@ function settingsLibrarySection() {
 
 /** Version, update box and data folder. */
 function settingsAboutSection() {
-  return '<div class="section-title">About</div>' +
+  return '<div class="section-title">Diagnostics and log</div>' +
+      '<div class="form-hint">Every step (scans, OCR, summaries, model requests, the folder watcher, and each action you take) is logged on this PC. Files rotate at 5 MB, so the log never grows without bound. File contents, keys and tokens are never logged.</div>' +
+      '<div style="display:flex;gap:8px;margin:8px 0"><button class="primary-btn" id="diagCopy">Copy full diagnostics</button><button class="ghost-btn" id="diagView">View log</button></div>' +
+      '<div class="section-title">About</div>' +
       '<div id="updBox" class="upd-box"></div>' +
       '<dl class="meta-list"><dt>Version</dt><dd>' + esc(state.boot.version) + '</dd><dt>Data folder</dt><dd>' + esc(state.boot.dataDir) + '</dd><dt>Platform</dt><dd>' + esc(state.boot.platform) + '</dd></dl>'
 }
@@ -315,6 +318,21 @@ function bindSaveSettings(wrap) {
 
 /** Page tabs. Every field stays in the dialog, so Save writes all pages at once. */
 function bindSettingsTabs(wrap) {
+  $('#diagCopy', wrap).addEventListener('click', async () => {
+    try {
+      const text = await (await fetch('/api/debug/diagnostics')).text();
+      try { await navigator.clipboard.writeText(text); toast('Diagnostics copied. Paste them in the chat.'); } catch (e) {
+        const ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Diagnostics copied. Paste them in the chat.');
+      }
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#diagView', wrap).addEventListener('click', async () => {
+    try {
+      const r = await api('/debug/log?n=300');
+      const w = openModal({ title: 'Activity log (newest last)', wide: true, body: '<pre class="log-view">' + r.entries.map((e) => esc(e.t.slice(11, 19) + ' ' + e.level.toUpperCase() + ' ' + e.area + ' ' + e.msg + (e.data ? ' ' + JSON.stringify(e.data) : ''))).join('\n') + '</pre>' });
+      const pre = $('.log-view', w); pre.scrollTop = pre.scrollHeight;
+    } catch (err) { toast(err.message, 'error'); }
+  });
   $$('.set-tab', wrap).forEach((tab) => tab.addEventListener('click', () => {
     $$('.set-tab', wrap).forEach((t) => t.classList.toggle('active', t === tab));
     $$('.set-page', wrap).forEach((pg) => { pg.hidden = pg.dataset.page !== tab.dataset.page; });

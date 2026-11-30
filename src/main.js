@@ -176,6 +176,7 @@ async function startServer(opts) {
   });
   process.on('uncaughtException', (err) => {
     console.error('Unexpected error: ' + ((err && err.stack) || err));
+    require('./applog').log('error', 'app', 'uncaught exception', { error: String((err && err.stack) || err).slice(0, 280) });
   });
 
   return { server, store, jobs, indexer, watcher, url, port, dataDir, shutdown };

@@ -110,6 +110,9 @@ class Indexer {
         const doc = this.store.getDoc(id);
         if (!doc || doc.trashed || doc.missing) continue;
         this.jobs.update(job.id, { done, message: (kind === 'ocr' ? 'OCR: ' : 'Summary: ') + doc.name + ' \u00b7 ' + (this.mq.ocr.length + this.mq.ai.length) + ' waiting' });
+        const t0 = Date.now();
+        const L = require('./applog');
+        L.log('debug', kind === 'ocr' ? 'ocr' : 'ai', 'start ' + doc.name, { id });
         try {
           if (kind === 'ocr') {
             used.vlm = true;
@@ -121,7 +124,8 @@ class Indexer {
             used.ai = true;
             await this.runSummary(id);
           }
-        } catch (err) { /* one failed file never stops the queue */ }
+          L.log('debug', kind === 'ocr' ? 'ocr' : 'ai', 'done ' + doc.name, { id, ms: Date.now() - t0 });
+        } catch (err) { L.log('error', kind === 'ocr' ? 'ocr' : 'ai', 'failed ' + doc.name, { id, error: err && err.message }); }
         done++;
       }
     } finally {
@@ -387,6 +391,7 @@ class Indexer {
       err.status = 400;
       throw err;
     }
+    require('./applog').log('info', 'scan', 'scan started', { roots: roots.length, rootId: rootId || 'all' });
     const job = this.jobs.create('scan', 'Scanning ' + (roots.length === 1 ? roots[0].label : roots.length + ' folders'));
     const summary = { files: 0, added: 0, updated: 0, skipped: 0, errors: 0, missing: 0 };
     this._hashMap = new Map();
@@ -416,6 +421,7 @@ class Indexer {
             else { summary.added++; if (res.doc) addedDocs.push(res.doc.id); }
           } catch (err) {
             summary.errors++;
+            require('./applog').log('error', 'scan', 'file failed: ' + path.basename(fileInfo.path), { error: err && err.message });
           }
           if (Date.now() - lastTick > 400) {
             lastTick = Date.now();
@@ -445,6 +451,7 @@ class Indexer {
       this._hashMap = null;
       this.lastScanEnd = Date.now();
       store.saveNow();
+      require('./applog').log('info', 'scan', 'scan finished', summary);
       this.jobs.finish(job.id);
       try {
         const st = this.getSettings();

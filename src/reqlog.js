@@ -27,6 +27,7 @@ async function tracked(kind, model, url, init) {
     throw err;
   } finally {
     e.ms = Date.now() - t0;
+    try { require('./applog').log(e.status === 'error' ? 'warn' : 'debug', 'model', kind + ' request ' + e.status, { model: e.model, endpoint: e.url, http: e.http, ms: e.ms, error: e.error }); } catch (x) { /* ignore */ }
   }
 }
 
