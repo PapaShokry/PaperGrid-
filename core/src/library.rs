@@ -84,7 +84,7 @@ pub fn serve(lib: Library, port: u16, token_file: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) { diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize; }
     diff == 0

@@ -7,6 +7,7 @@ mod storage;
 mod snapshot;
 mod native_scan;
 mod native_extract;
+mod native_service;
 mod mcp;
 mod norm;
 mod scan;

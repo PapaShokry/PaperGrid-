@@ -138,6 +138,20 @@ impl Storage {
         let total:u64=self.conn.query_row("SELECT count(*) FROM inventory",[],|r|r.get(0))?;
         Ok(json!({"files":files,"total":total,"limit":1000}))
     }
+    pub fn search(&self, query: &str, offset: usize, limit: usize) -> R<Value> {
+        let q=crate::norm::normalize(query);let terms:Vec<&str>=q.split_whitespace().collect();
+        let mut stmt=self.conn.prepare("SELECT COALESCE(e.json,d.json),COALESCE(e.revision,0) FROM documents d LEFT JOIN edits e ON e.id=d.id ORDER BY d.id")?;
+        let mut rows=stmt.query([])?;let mut total=0;let mut documents=Vec::new();
+        while let Some(row)=rows.next()? {
+            let doc:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;
+            if doc["missing"]==true || doc["trashed"]==true {continue;}
+            let hay=crate::norm::normalize(&["name","path","summary","notes","excerpt"].iter().filter_map(|k|doc[*k].as_str()).collect::<Vec<_>>().join(" "));
+            if !terms.iter().all(|t|hay.contains(t)){continue;}
+            if total>=offset && documents.len()<limit.min(200){documents.push(json!({"document":doc,"revision":row.get::<_,u64>(1)?}));}
+            total+=1;
+        }
+        Ok(json!({"documents":documents,"total":total,"offset":offset}))
+    }
     pub fn document(&self, id: &str) -> R<Value> {
         self.verify()?;
         let original: String = self.conn.query_row("SELECT json FROM documents WHERE id=?1", [id], |r| r.get(0))?;
@@ -215,6 +229,13 @@ pub fn run(args: &[String]) -> R<Value> {
             // Separate new destination required. Never open a legacy directory as the native store.
             fs::create_dir(&output)?;
             Storage::open(&output, true)?.import(&source)
+        },
+        "native-serve" => {
+            let lib=Storage::open(&arg("--data-dir")?,false)?;
+            let token=arg("--token-file")?;
+            let port=args.iter().position(|a|a=="--port").and_then(|i|args.get(i+1)).map(|s|s.parse::<u16>()).transpose()?.unwrap_or(0);
+            crate::native_service::serve(lib,port,&token,args.iter().any(|a|a=="--allow-write"))?;
+            Ok(json!({"stopped":true}))
         },
         "native-extract" => Storage::open(&arg("--data-dir")?,false)?.extract(&arg("--path")?),
         "native-scan" | "native-inventory" | "native-watch" => {
