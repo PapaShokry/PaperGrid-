@@ -3,6 +3,7 @@
 //! and serves the same data to AI agents over stdio MCP.
 mod index;
 mod library;
+mod storage;
 mod mcp;
 mod norm;
 mod scan;
@@ -21,6 +22,13 @@ fn usage() -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = match args.first() { Some(c) => c.as_str(), None => usage() };
+    if cmd.starts_with("native-") {
+        match storage::run(&args) {
+            Ok(v) => println!("{}", v),
+            Err(e) => { eprintln!("Native storage: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
     if cmd == "library-status" || cmd == "library-search" || cmd == "library-serve" {
         let dir = match arg(&args, "--data-dir") { Some(d) => PathBuf::from(d), None => usage() };
         let result = (|| -> Result<(), String> {

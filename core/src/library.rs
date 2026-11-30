@@ -8,7 +8,10 @@ pub struct Library { db: Value }
 impl Library {
     pub fn open(dir: &Path) -> Result<Self, String> {
         let bytes = fs::read(dir.join("db.json")).map_err(|e| format!("cannot read db.json: {e}"))?;
-        let db: Value = serde_json::from_slice(&bytes).map_err(|e| format!("invalid db.json: {e}"))?;
+        Self::from_bytes(&bytes)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let db: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid db.json: {e}"))?;
         if !db.is_object() || !db["documents"].is_array() { return Err("expected a library object with a documents array".into()); }
         if db["version"].as_u64() != Some(1) { return Err("unsupported library schema version".into()); }
         let mut ids = std::collections::HashSet::new();

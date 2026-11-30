@@ -32,3 +32,13 @@ The browser UI may remain HTML/CSS/JavaScript displayed by WebView2. This does n
 ## Release gates
 
 No cutover or update-feed changes in these phases. `latest.yml` continues to point only to the Electron installer. A phase is not reported CI-green until its Windows run passes. A Rust-only app is not reported complete until runtime parity and migration gates pass. No real user files, work paths or credentials belong in fixtures. Nothing is considered tested on a user's PC without evidence from that PC.
+
+## Phase 2A: isolated native SQLite snapshot storage
+
+`native-import --source OLD_DIR --output NEW_DIR` imports schema-v1 metadata into a new SQLite directory. The source must be offline; any `server.json` or `lite.lock` marker causes refusal. This is not cross-engine locking: the old app must stay closed. A byte recheck rejects a source change observed during import. The destination must not exist, so the working library is never overwritten.
+
+`native-status --data-dir DIR` verifies the SQLite integrity and imported document records against the original metadata snapshot. `native-backup --data-dir DIR --backup NEW_DIR` uses SQLite's backup API and checks integrity plus a SHA-256 manifest. `native-restore --backup DIR --output NEW_DIR` accepts a valid manifest and only restores into a new directory. `native-export-snapshot --data-dir DIR --output NEW_FILE` exports the exact original `db.json` bytes for inspection, never overwriting a file.
+
+An OS-level exclusive lock guards each native-store command and releases on exit or crash. There is not yet an editing API. Metadata is held both as its original snapshot and per-document SQLite records, so this initial format is deliberately redundant for verification and is not the final memory/storage performance claim. This phase imports metadata only: text caches, version file bytes, document files, and other library folders are NOT copied. Therefore it is not a complete library migration, a full-library backup, or a replacement for the previous app. Native backups in this phase cover only this isolated metadata store. Real old-version executable fixtures and a complete file-store migration remain required for the cutover gate.
+
+Tests verify the native lock, metadata import, retained unknown fields/settings/version records, exact snapshot export, damaged-original restoration into a fresh directory, corrupted-backup refusal and no overwrites. Node runs the CI harness but the native commands execute only Rust/SQLite.
