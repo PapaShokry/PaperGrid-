@@ -19,6 +19,28 @@ function openModal(opts) {
   return wrap;
 }
 
+/** Asks for one line of text in an in-app dialog. The desktop shells do not support window.prompt(). Resolves to the text, or null when cancelled. */
+function askText(title, label, opts) {
+  const o = opts || {};
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => { if (settled) return; settled = true; closeModal(); resolve(v); };
+    const wrap = openModal({
+      title,
+      body: '<div class="form-row"><label>' + esc(label) + '</label><input id="askTextInput" autocomplete="off"' + (o.list ? ' list="' + esc(o.list) + '"' : '') + ' placeholder="' + esc(o.placeholder || '') + '"></div>',
+      footer: '<button class="ghost-btn" data-close>Cancel</button><button class="primary-btn" id="askTextOk">OK</button>'
+    });
+    const input = $('#askTextInput', wrap);
+    input.focus();
+    $('#askTextOk', wrap).addEventListener('click', () => finish(input.value.trim() || null));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finish(input.value.trim() || null); }
+      if (e.key === 'Escape') finish(null);
+    });
+    wrap.addEventListener('click', (e) => { if (e.target === wrap || e.target.hasAttribute('data-close')) finish(null); });
+  });
+}
+
 function closeModal() {
   $('#modalRoot').innerHTML = '';
 }

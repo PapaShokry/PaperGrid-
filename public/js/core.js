@@ -13,6 +13,7 @@ const state = {
   sorts: [{ field: 'mtime', dir: 'desc' }],
   groupBy: null,
   hidden: new Set(),
+  showEmptyCols: true,
   selected: new Set(),
   openDoc: null,
   drawerTab: 'fields',

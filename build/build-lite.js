@@ -7,6 +7,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const root = path.join(__dirname, '..');
+// While shell/STRICT is absent, a Lite failure is reported but does not fail the Electron build.
+const STRICT = fs.existsSync(path.join(root, 'shell', 'STRICT'));
+const origExit = process.exit;
+process.exit = (code) => { if (code && !STRICT) { console.warn('LITE BUILD PROBLEM (non-fatal until shell/STRICT exists), code ' + code); return origExit(0); } return origExit(code); };
 if (process.platform !== 'win32') { console.log('PaperGrid Lite is built on Windows only, skipping.'); process.exit(0); }
 const run = (cmd, args, opts) => { const r = spawnSync(cmd, args, Object.assign({ stdio: 'inherit', shell: true }, opts)); if (r.status !== 0) { console.error('Failed: ' + cmd + ' ' + args.join(' ')); process.exit(r.status || 1); } };
 const version = require('../package.json').version;

@@ -29,6 +29,7 @@ async function buildOldLibrary() {
   app.store.upsertDoc({ rootId, path: path.join(root, 'cloud-only.pdf'), name: 'cloud-only.pdf', size: 9000000, cloudOnly: true, missing: false });
   app.store.db.settings.lite_test_setting = 'kept';
   app.store.saveNow();
+  await new Promise((r) => setTimeout(r, 2500)); // let the background fast-index sync finish writing
   const docs = app.store.docs.size;
   const versions = [...app.store.docs.values()].reduce((n, d) => n + (d.versions ? d.versions.length : 0), 0);
   // stop without ending the test process

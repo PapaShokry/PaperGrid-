@@ -111,7 +111,7 @@ function bindToolbar() {
   $('#settingsBtn').addEventListener('click', openSettingsModal);
   $('#settingsTopBtn').addEventListener('click', openSettingsModal);
   $('#addTagBtn').addEventListener('click', async () => {
-    const name = prompt('New tag name');
+    const name = await askText('New tag', 'Tag name', { placeholder: 'invoice' });
     if (!name) return;
     try {
       await api('/registries/tags', { method: 'POST', body: { name } });

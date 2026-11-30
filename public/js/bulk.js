@@ -15,17 +15,17 @@ async function bulkAction(kind) {
     if (kind === 'rename') return window.v12Rename(ids);
     if (kind === 'rules') return window.v12ApplyRules(ids);
     if (kind === 'tag') {
-      const value = prompt('Add a tag to ' + ids.length + ' document(s)');
+      const value = await askText('Add a tag', 'Tag for ' + ids.length + ' document(s)', { placeholder: 'invoice' });
       if (!value) return;
       await api('/docs/bulk', { method: 'POST', body: { ids, addTags: [value] } });
       toast('Tag added');
     } else if (kind === 'correspondent') {
-      const value = prompt('Set correspondent for ' + ids.length + ' document(s)');
+      const value = await askText('Set correspondent', 'Correspondent for ' + ids.length + ' document(s)', { list: 'dl-corr' });
       if (!value) return;
       await api('/docs/bulk', { method: 'POST', body: { ids, patch: { correspondent: value } } });
       toast('Correspondent set');
     } else if (kind === 'type') {
-      const value = prompt('Set doc type for ' + ids.length + ' document(s)');
+      const value = await askText('Set doc type', 'Doc type for ' + ids.length + ' document(s)', { list: 'dl-type' });
       if (!value) return;
       await api('/docs/bulk', { method: 'POST', body: { ids, patch: { docType: value } } });
       toast('Doc type set');
