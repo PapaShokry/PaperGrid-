@@ -199,6 +199,8 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
     let mut pending:Option<std::time::Instant>=None;
     let mut last_reconcile=std::time::Instant::now();
+    let mut hooks=crate::native_webhooks::Hooks::new();
+    let mut hooks_tick=std::time::Instant::now();
     // The parity store (settings, registries, fields, views, rules, the document query) lives in the
     // same library. The data directory is on the command line that started this service.
     let mut parity=crate::native_parity::Parity::open(lib.dir()).ok();
@@ -217,9 +219,22 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if relevant && pending.is_none(){pending=Some(std::time::Instant::now());}
         }
         if !watched.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
+            let want_added=parity.as_ref().map(|p|hooks.wants(p,"doc.added")).unwrap_or(false);
+            let known=if want_added {crate::native_webhooks::doc_ids(&lib)} else {Default::default()};
             scan_status=match lib.scan_roots(){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
+            if scan_status.get("error").is_none() {
+                if let Some(p)=parity.as_mut() {
+                    let changed=scan_status["added"].as_u64().unwrap_or(0)+scan_status["updated"].as_u64().unwrap_or(0);
+                    if want_added { for d in crate::native_webhooks::docs_not_in(&lib,&known) { hooks.emit(&lib,p,"doc.added",Some(&d),None); } }
+                    if changed>0 { hooks.emit(&lib,p,"scan.finished",None,Some(scan_status.clone())); }
+                }
+            }
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
             pending=None;last_reconcile=std::time::Instant::now();
+        }
+        if let Some(p)=parity.as_mut() {
+            hooks.drain(p);
+            if hooks_tick.elapsed()>=std::time::Duration::from_secs(2) { hooks_tick=std::time::Instant::now(); hooks.tick(&lib,p); }
         }
         if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib,parity.as_mut());} }
         // Remote MCP follows the saved agent settings: off by default, started or stopped within two seconds of a change.
@@ -590,8 +605,21 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             match rest.split_once('/') {
                 Some((id,act)) if act=="send"||act=="test" => {
                     if !allow_write {(403,json!({"error":"write access disabled"}))}
-                    else { match parity.as_mut() {
-                        Some(p)=>crate::native_apps::webhook_deliver(&lib,p,id,act),
+                    else { match parity.as_ref() {
+                        Some(p)=>match crate::native_apps::webhook_prepare(&lib,p,id,act) {
+                            Err(e)=>e,
+                            Ok(_) if !crate::native_webhooks::has_room() => (503,json!({"error":"too many webhook deliveries in progress"})),
+                            Ok(job)=>{
+                                // The receiver may be slow: post on a worker thread and answer from there.
+                                let respond:Box<dyn FnOnce(u16,Value)+Send>=Box::new(move|code,body|{
+                                    let r=Response::from_string(body.to_string()).with_status_code(StatusCode(code))
+                                        .with_header(Header::from_bytes("Content-Type","application/json; charset=utf-8").unwrap())
+                                        .with_header(Header::from_bytes("Cache-Control","no-store").unwrap());
+                                    let _=req.respond(r);
+                                });
+                                hooks.spawn(job,Some(respond)); let _=lib.log("webhook",202); continue;
+                            }
+                        },
                         None=>(503,json!({"error":"parity store unavailable"}))
                     } }
                 },
@@ -645,7 +673,11 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     Some(bytes) => match parse_json_body(&bytes) {
                         Err(e) => e,
                         Ok(body) => match parity.as_mut() {
-                            Some(p) => crate::native_docs::patch(&mut lib, p, &doc_id, &body),
+                            Some(p) => {
+                                let out=crate::native_docs::patch(&mut lib, p, &doc_id, &body);
+                                if out.0==200 { hooks.emit(&lib,p,"doc.updated",Some(&out.1),None); }
+                                out
+                            },
                             None => (503,json!({"error":"parity store unavailable"}))
                         }
                     }

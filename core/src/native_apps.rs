@@ -582,7 +582,9 @@ pub fn webhook_add(parity: &mut Parity, body: &Value) -> (u16, Value) {
     let hook = json!({"id": new_id("hook"), "name": body["name"].as_str().unwrap_or(""), "url": body["url"],
         "format": body["format"].as_str().unwrap_or("json"), "secret": body["secret"].as_str().unwrap_or(""),
         "allowPrivate": body["allowPrivate"].as_bool().unwrap_or(false), "lastRunAt": Value::Null, "lastStatus": Value::Null, "lastError": Value::Null,
-        "events": if body["events"].is_array() { body["events"].clone() } else { json!(["scan", "doc"]) }, "active": true,
+        "events": if body["events"].is_array() { body["events"].clone() } else { json!(["doc.added", "doc.updated"]) },
+        "active": body["enabled"].as_bool().unwrap_or(true), "enabled": body["enabled"].as_bool().unwrap_or(true),
+        "includeText": body["includeText"].as_bool().unwrap_or(false), "everyMinutes": body["everyMinutes"].as_f64().unwrap_or(0.0).max(0.0), "scope": body["scope"],
         "createdAt": crate::native_rules::now_iso()});
     match parity.webhook_add(&hook) { Ok(h) => (201, hook_view(&h)), Err(e) => (500, json!({"error": e.to_string()})) }
 }
@@ -604,42 +606,25 @@ fn recent_runs(hooks: &[Value]) -> Vec<Value> {
     runs
 }
 
-/// POST /api/webhooks/<id>/test and /send: deliver now, record the outcome on the hook.
-/// `send` posts the current library as one export; `test` posts a small test message.
-pub fn webhook_deliver(lib: &Storage, parity: &mut Parity, id: &str, action: &str) -> (u16, Value) {
+/// POST /api/webhooks/<id>/test and /send: build the delivery now; the caller posts it off the
+/// service loop. `send` exports the current library, `test` posts a small test message.
+pub fn webhook_prepare(lib: &Storage, parity: &Parity, id: &str, action: &str) -> Result<crate::native_webhooks::Job, (u16, Value)> {
     let hook = match parity.webhooks() {
         Ok(h) => h.into_iter().find(|h| h["id"].as_str() == Some(id)),
-        Err(e) => return (500, json!({"error": e.to_string()})),
+        Err(e) => return Err((500, json!({"error": e.to_string()}))),
     };
-    let Some(hook) = hook else { return (404, json!({"error": "Webhook not found"})) };
+    let Some(hook) = hook else { return Err((404, json!({"error": "Webhook not found"}))) };
     let at = crate::native_rules::now_iso();
     let (event, body, ctype, count) = if action == "test" {
         let (b, c) = crate::native_webhooks::test_payload(&hook, &at);
-        ("test", b, c, None)
+        ("test", b, c.to_string(), None)
     } else {
-        let found = match lib.search("", 0, 100_000) { Ok(v) => v, Err(e) => return (500, json!({"error": e.to_string()})) };
-        let docs: Vec<(Value, u64)> = found["documents"].as_array().cloned().unwrap_or_default().into_iter()
-            .map(|d| (d["document"].clone(), d["revision"].as_u64().unwrap_or(0))).collect();
-        if hook["format"].as_str() == Some("csv") {
-            ("export", crate::native_query::csv(&docs, &[]), "text/csv; charset=utf-8", Some(docs.len()))
-        } else {
-            let list: Vec<Value> = docs.iter().map(|(d, _)| {
-                let mut d = d.clone();
-                if let Some(o) = d.as_object_mut() { o.remove("text"); }
-                d
-            }).collect();
-            ("export", json!({"event": "export", "at": at, "count": list.len(), "docs": list}).to_string(), "application/json", Some(list.len()))
+        match crate::native_webhooks::export_body(lib, &hook, &at) {
+            Ok((b, c, n)) => ("export", b, c.to_string(), Some(n)),
+            Err(e) => return Err((500, json!({"error": e}))),
         }
     };
-    let mut result = crate::native_webhooks::post(&hook, &body, ctype, event);
-    let ok = result["ok"].as_bool().unwrap_or(false);
-    let status = result["status"].as_u64().unwrap_or(0);
-    let _ = parity.webhook_update(id, &json!({
-        "lastRunAt": at,
-        "lastStatus": if ok { format!("ok {status}") } else if status > 0 { format!("failed {status}") } else { "failed ".to_string() },
-        "lastError": if ok { Value::Null } else { result["error"].clone() }}));
-    if let (Some(n), Some(o)) = (count, result.as_object_mut()) { o.insert("count".into(), json!(n)); }
-    (if ok { 200 } else { 502 }, result)
+    Ok(crate::native_webhooks::Job { hook_id: id.to_string(), hook, body, ctype, event: event.to_string(), at, count })
 }
 
 // ---------- naming schema ----------

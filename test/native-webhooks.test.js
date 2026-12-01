@@ -22,6 +22,7 @@ test('Native webhooks: signed delivery to a local receiver, redirects and unsafe
       const body = Buffer.concat(chunks).toString('utf8');
       if (req.url === '/redirect') { res.writeHead(302, { Location: '/landed' }); return res.end(); }
       if (req.url === '/landed') { redirectedHit = true; res.writeHead(200); return res.end(); }
+      if (req.url === '/slow') { return setTimeout(() => { res.writeHead(200); res.end(); }, 2000); }
       if (req.url === '/fail') { res.writeHead(400); return res.end(); }
       seen.push({ url: req.url, headers: req.headers, body });
       res.writeHead(200); res.end('ok');
@@ -101,6 +102,40 @@ test('Native webhooks: signed delivery to a local receiver, redirects and unsafe
     const failed = await api('POST', '/api/webhooks/' + failing.id + '/test');
     assert.equal(failed.status, 502);
     assert.equal(failed.json.status, 400);
+
+    // A slow receiver does not block the service: health answers while the delivery waits.
+    const slow = (await api('POST', '/api/webhooks', { url: target + '/slow', allowPrivate: true })).json;
+    const pendingSlow = api('POST', '/api/webhooks/' + slow.id + '/test');
+    await new Promise((r) => setTimeout(r, 200));
+    const t0 = Date.now();
+    assert.equal((await fetch(url + '/api/health', { headers })).status, 200);
+    assert.ok(Date.now() - t0 < 1000, 'health answered while the webhook was in flight');
+    assert.equal((await pendingSlow).status, 200);
+
+    // Events: editing a document fires doc.updated at hooks that listen, signed like a test post.
+    const listener = (await api('POST', '/api/webhooks', { url: target + '/event', secret: 'evsecret', allowPrivate: true, events: ['doc.updated'] })).json;
+    const doc = (await api('GET', '/api/docs')).json.documents[0];
+    const quiet = (await api('POST', '/api/webhooks', { url: target + '/quiet', allowPrivate: true, events: ['scan.finished'] })).json;
+    const before = seen.length;
+    assert.equal((await api('PATCH', '/api/docs/' + doc.id, { notes: 'changed' })).status, 200);
+    for (let i = 0; i < 50 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 100));
+    const ev = seen.slice(before).find((e) => e.url === '/event');
+    assert.ok(ev, 'the event reached the receiver');
+    assert.equal(ev.headers['x-papergrid-event'], 'doc.updated');
+    assert.equal(JSON.parse(ev.body).doc.id, doc.id);
+    assert.equal(ev.headers['x-papergrid-signature'], 'sha256=' + crypto.createHmac('sha256', 'evsecret').update(ev.body).digest('hex'));
+    // A hook that does not list the event stays quiet.
+    assert.equal(seen.slice(before).filter((e) => e.url === '/quiet').length, 0);
+    await api('DELETE', '/api/webhooks/' + quiet.id);
+    await api('DELETE', '/api/webhooks/' + listener.id);
+
+    // Scheduled export: everyMinutes sends the library on its own.
+    const timed = (await api('POST', '/api/webhooks', { url: target + '/timed', allowPrivate: true, events: [], everyMinutes: 0.05 })).json;
+    let timedHit = null;
+    for (let i = 0; i < 150 && !timedHit; i++) { await new Promise((r) => setTimeout(r, 100)); timedHit = seen.find((e) => e.url === '/timed'); }
+    assert.ok(timedHit, 'the scheduled export arrived');
+    assert.equal(timedHit.headers['x-papergrid-event'], 'export');
+    await api('PATCH', '/api/webhooks/' + timed.id, { everyMinutes: 0 });
 
     // Metadata addresses are refused even with allowPrivate; the scheme is checked at creation.
     const meta = (await api('POST', '/api/webhooks', { url: 'http://169.254.169.254/latest/meta-data', allowPrivate: true })).json;
