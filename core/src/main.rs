@@ -24,6 +24,7 @@ mod model_apply;
 mod native_models;
 mod native_service;
 mod native_mcp;
+mod native_remote;
 mod native_log;
 mod mcp;
 mod norm;

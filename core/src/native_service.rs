@@ -207,6 +207,8 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     let mut models=parity.as_ref().and_then(|p|match crate::native_models::Models::start(lib.dir(),p,hub.clone()){Ok(m)=>Some(m),Err(e)=>{eprintln!("Model queue unavailable: {e}");None}});
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
+    let mut remote:Option<crate::native_remote::Remote>=None;let mut remote_check=std::time::Instant::now()-std::time::Duration::from_secs(5);
+    let bound_app_port=server.server_addr().to_ip().map(|a|a.port()).unwrap_or(0);
     loop {
         for event in rx.try_iter(){
             let relevant=match event{Ok(e)=>!matches!(e.kind,notify::EventKind::Access(_)),Err(_)=>true};
@@ -218,6 +220,20 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             pending=None;last_reconcile=std::time::Instant::now();
         }
         if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib,parity.as_mut());} }
+        // Remote MCP follows the saved agent settings: off by default, started or stopped within two seconds of a change.
+        if remote_check.elapsed()>=std::time::Duration::from_secs(2){
+            remote_check=std::time::Instant::now();
+            let want=crate::native_remote::wanted(lib.dir());
+            let have=remote.as_ref().map(|r|(r.port,r.all));
+            if want!=have{
+                if let Some(r)=remote.take(){r.stop();}
+                match want{
+                    Some((p,all))=>match crate::native_remote::Remote::start(lib.dir(),p,all,bound_app_port){Ok(r)=>{remote=Some(r);},Err(e)=>crate::native_remote::failed(e)},
+                    None=>crate::native_remote::off()
+                }
+            }
+        }
+        if let Some(r)=remote.as_ref(){r.pump(&lib);}
         let mut req=match server.recv_timeout(std::time::Duration::from_millis(100)){Ok(Some(req))=>req,Ok(None)=>continue,Err(e)=>{eprintln!("HTTP accept failed: {e}");std::thread::sleep(std::time::Duration::from_millis(100));continue;}};
         let auth=req.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str()).unwrap_or("");
         let host=req.headers().iter().find(|h|h.field.equiv("Host")).map(|h|h.value.as_str()).unwrap_or("");

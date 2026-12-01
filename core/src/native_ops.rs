@@ -107,15 +107,16 @@ fn agent_audit(dir: &Path, by: &str, tool: &str, extra: Value) {
 fn agent_status(dir: &Path) -> Value {
     let a = agent_cfg(dir);
     let r = &a["remote"];
+    let rs = crate::native_remote::current();
     let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string());
     json!({
         "remote": {"enabled": r["enabled"].as_bool().unwrap_or(false), "port": r["port"].as_u64().unwrap_or(8765), "bind": r["bind"].as_str().unwrap_or("local"),
-            "listening": false,
-            "error": "The remote MCP listener is not part of the native build yet. Settings are saved; use the local program connection below.",
+            "listening": rs.listening,
+            "error": rs.error.clone().map(Value::from).unwrap_or(Value::Null),
             "warning": "Remote access is plain HTTP. Use it only inside a VPN or SSH tunnel (for example Tailscale), never open the port to the internet."},
         "enabled": a["enabled"].as_bool().unwrap_or(false), "allowWrite": a["allowWrite"].as_bool().unwrap_or(false),
         "hasToken": !a["tokenHash"].as_str().unwrap_or("").is_empty(), "tokenPrefix": a["tokenPrefix"], "createdAt": a["createdAt"], "lastUsedAt": a["lastUsedAt"],
-        "endpoint": Value::Null,
+        "endpoint": if rs.listening { json!(format!("http://127.0.0.1:{}/mcp", rs.port.unwrap_or(0))) } else { Value::Null },
         "stdio": exe.map(|e| json!({"command": e, "args": ["native-mcp", "--data-dir", dir.to_string_lossy()]}))
     })
 }
