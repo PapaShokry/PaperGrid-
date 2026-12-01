@@ -82,7 +82,7 @@ impl Service {
         let mut s = TcpStream::connect(&self.addr).map_err(|e| e.to_string())?;
         let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let ct = content_type.filter(|c| !c.contains(['\r', '\n'])).unwrap_or("application/json");
-        let head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", method, target, self.token, ct, body.len());
+        let head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", method, target, self.addr, self.token, ct, body.len());
         s.write_all(head.as_bytes()).and_then(|_| s.write_all(body)).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
