@@ -40,6 +40,16 @@ fn free_target(target: &Path) -> R<()> {
     }
 }
 
+/// True when `target` is the same on-disk file as `real` and differs from it only by letter case
+/// (beta.txt to BETA.txt on a case-insensitive volume). Renaming a file onto itself is safe, so the
+/// "already exists" refusal must not apply.
+fn case_only_change(real: &Path, target: &Path) -> bool {
+    if real == target || real.parent() != target.parent() { return false; }
+    let (a, b) = (real.file_name().map(|n| n.to_string_lossy().to_lowercase()), target.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    if a.is_none() || a != b { return false; }
+    match (real.canonicalize(), target.canonicalize()) { (Ok(x), Ok(y)) => x == y, _ => false }
+}
+
 fn cross_device(err: &std::io::Error) -> bool {
     // EXDEV is 18 on Unix. On Windows the same condition is ERROR_NOT_SAME_DEVICE (17); 17 is
     // EEXIST on Unix, so it must never be read as a cross-device move there.
@@ -145,8 +155,10 @@ pub fn rename(root: &Path, current: &Path, new_name: &str) -> R<Value> {
     let dir = real.parent().ok_or_else(|| error("the file has no folder"))?;
     let target = dir.join(&clean);
     if target == real { return Ok(json!({"changed": false, "file": describe(&canonical_root, &real)})); }
-    free_target(&target)?;
-    move_file(&real, &target)?;
+    if case_only_change(&real, &target) { fs::rename(&real, &target)?; } else {
+        free_target(&target)?;
+        move_file(&real, &target)?;
+    }
     Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
 }
 
@@ -189,9 +201,11 @@ pub fn move_to_opts(root: &Path, current: &Path, rel_folder: &str, new_name: Opt
     fs::create_dir_all(&dir)?;
     let inside = dir.canonicalize()?;
     if !inside.starts_with(&canonical_root) { return Err(error("the target folder is outside the watched folder")); }
-    if keep_both && fs::symlink_metadata(&target).is_ok() { target = unique_target(&dir, &name); }
-    free_target(&target)?;
-    move_file(&real, &target)?;
+    if keep_both && fs::symlink_metadata(&target).is_ok() && !case_only_change(&real, &target) { target = unique_target(&dir, &name); }
+    if case_only_change(&real, &target) { fs::rename(&real, &target)?; } else {
+        free_target(&target)?;
+        move_file(&real, &target)?;
+    }
     Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
 }
 
@@ -229,7 +243,7 @@ pub fn plan_transfer(root: &Path, current: &Path, rel_folder: &str, new_name: Op
     let (canonical_root, dir, name) = destination(root, &real, rel_folder, new_name)?;
     let wanted = dir.join(&name);
     let same = wanted == real;
-    let exists = !same && fs::symlink_metadata(&wanted).is_ok();
+    let exists = !same && fs::symlink_metadata(&wanted).is_ok() && !case_only_change(&real, &wanted);
     let target = if exists && keep_both { unique_target(&dir, &name) } else { wanted };
     let info = describe(&canonical_root, &target);
     Ok(json!({"dryRun": true, "relPath": info["relPath"], "name": info["name"], "exists": exists,
@@ -321,6 +335,23 @@ mod tests {
         fs::write(dir.join("root/فاتورة.pdf"), b"one").unwrap();
         fs::create_dir_all(dir.join("data")).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_case_only_rename_works_and_a_real_clash_is_still_refused() {
+        let dir = workspace();
+        let root = dir.join("root");
+        fs::write(root.join("beta.txt"), b"beta").unwrap();
+        fs::write(root.join("Other.txt"), b"other").unwrap();
+        let moved = rename(&root, &root.join("beta.txt"), "BETA.txt").unwrap();
+        assert_eq!(moved["changed"], true);
+        let names: Vec<String> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"BETA.txt".to_string()) && !names.contains(&"beta.txt".to_string()), "{names:?}");
+        assert_eq!(fs::read(root.join("BETA.txt")).unwrap(), b"beta");
+        // A different file with that name (any case) is never replaced.
+        assert!(rename(&root, &root.join("BETA.txt"), "Other.txt").is_err());
+        assert_eq!(fs::read(root.join("Other.txt")).unwrap(), b"other");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
