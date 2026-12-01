@@ -275,3 +275,7 @@ tr.is-cut { opacity: .5; }
 .pg-menu button { text-align: start; background: transparent; border: 0; padding: 7px 10px; border-radius: 6px; color: inherit; cursor: pointer; font: inherit; }
 .pg-menu button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-text); }
 .pg-menu button:disabled { opacity: .4; cursor: default; }
+
+.need-link { cursor: pointer; text-decoration: underline dotted; }
+.need-link:hover { color: var(--accent-text); }
+#needsNav { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }

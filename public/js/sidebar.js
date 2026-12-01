@@ -58,6 +58,7 @@ function renderSidebar() {
     ? roots.map((r) => '<button class="side-item' + (state.rootId === r.id ? ' active' : '') + '" data-root="' + r.id + '" title="' + esc(r.path) + '"><span class="ico">' + ICONS.folder + '</span><span class="label">' + esc(r.label) + '</span><span class="num">' + (s.byRoot && s.byRoot[r.id] ? s.byRoot[r.id] : '') + '</span></button>').join('')
     : '<div class="side-empty">Add a folder to index</div>';
   renderFolderTree();
+  if (typeof renderNeedsNav === 'function') renderNeedsNav();
 }
 
 /** Nested folders of the selected watched folder, so you can move between them. */

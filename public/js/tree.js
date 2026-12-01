@@ -264,3 +264,72 @@ function bindTransfers() {
     ]);
   });
 }
+
+// ---------------- index status line and the "needs OCR / AI" library filter ----------------
+
+/** Reads the indexing status; polls slowly while work is pending and pauses while the window is hidden. */
+async function refreshIndexStatus() {
+  try { state.indexStatus = await api('/indexing/status'); } catch (e) { state.indexStatus = null; }
+  renderStatus();
+  renderNeedsNav();
+}
+
+function indexPollLoop() {
+  const tick = async () => {
+    if (!document.hidden) await refreshIndexStatus();
+    const st = state.indexStatus;
+    const busy = st && ((st.text && st.text.pending) || (st.embedding && st.embedding.pending) || st.modelJobsRunning);
+    setTimeout(tick, busy ? 5000 : 60000);
+  };
+  tick();
+}
+
+/** One line for the status bar's right side: text index first, then the optional parts. */
+function indexStatusHtml() {
+  const st = state.indexStatus;
+  if (!st) return null;
+  const t = st.text || {}, e = st.embedding || {}, o = st.ocr || {}, a = st.ai || {};
+  const total = (t.done || 0) + (t.pending || 0);
+  const bits = [];
+  bits.push('<span title="Words inside your files, searchable without any AI">Indexed ' + (t.done || 0) + ' / ' + total + '</span>');
+  if (e.enabled) bits.push('<span title="Meaning search (embeddings)">Embedded ' + (e.done || 0) + (e.pending ? ' \u00b7 ' + e.pending + ' waiting' : '') + '</span>');
+  if (o.mode !== 'off' && o.pending) bits.push('<span class="need-link" data-need="ocr" title="Files with no readable text. OCR is optional.">' + o.pending + ' need OCR</span>');
+  if (a.mode !== 'off' && a.pending) bits.push('<span class="need-link" data-need="ai" title="AI summaries are optional.">' + a.pending + ' could use an AI summary</span>');
+  return bits.join('');
+}
+
+function renderNeedsNav() {
+  const host = $('#navPrimary');
+  if (!host) return;
+  const old = $('#needsNav'); if (old) old.remove();
+  const st = state.indexStatus;
+  if (!st) return;
+  const items = [];
+  if (st.ocr && st.ocr.mode !== 'off' && st.ocr.pending) items.push({ kind: 'ocr', label: 'Needs OCR', n: st.ocr.pending });
+  if (st.ai && st.ai.mode !== 'off' && st.ai.pending) items.push({ kind: 'ai', label: 'Needs AI summary', n: st.ai.pending });
+  if (!items.length) return;
+  const wrap = document.createElement('div');
+  wrap.id = 'needsNav';
+  wrap.innerHTML = items.map((i) => '<button class="nav-item' + (state.needFilter && state.needFilter.kind === i.kind ? ' active' : '') + '" data-need="' + i.kind + '"><span class="label">' + esc(i.label) + '</span><span class="num">' + i.n + '</span></button>').join('');
+  host.insertAdjacentElement('afterend', wrap);
+}
+
+/** Show only the files that need OCR or an AI summary. Null clears it. Text search keeps working on the rest. */
+async function setNeedFilter(kind) {
+  if (!kind || (state.needFilter && state.needFilter.kind === kind)) { state.needFilter = null; await loadDocs(); renderNeedsNav(); return; }
+  try {
+    const out = await api('/indexing/needs?kind=' + encodeURIComponent(kind) + '&limit=1000');
+    state.needFilter = { kind, ids: new Set((out.items || []).map((i) => i.id)) };
+  } catch (err) { toast(err.message, 'error'); return; }
+  await loadDocs();
+  renderNeedsNav();
+}
+
+function bindIndexUi() {
+  document.addEventListener('click', (e) => {
+    const n = e.target.closest('[data-need]');
+    if (n) { e.preventDefault(); setNeedFilter(n.dataset.need); return; }
+    if (e.target.closest('[data-needclear]')) { e.preventDefault(); setNeedFilter(null); }
+  });
+  indexPollLoop();
+}
