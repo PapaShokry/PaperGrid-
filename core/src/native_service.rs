@@ -8,7 +8,7 @@ type R<T>=Result<T,Box<dyn std::error::Error>>;
 /// unknown route instead of being answered as a bad action.
 fn is_file_action(path:&str)->bool{
     matches!(path["/api/docs/".len()..].split_once('/').map(|(_, action)| action),
-        Some("rename")|Some("move")|Some("trash")|Some("restore")|Some("reveal"))
+        Some("rename")|Some("move")|Some("copy")|Some("trash")|Some("restore")|Some("reveal"))
 }
 
 /// Percent-decode one path segment (reminder ids are ISO dates, colons and all).
@@ -123,7 +123,8 @@ pub(crate) fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::Pat
             }
         }
         "move"=>{
-            let result=match crate::native_files::move_to(&root,&file,body["folder"].as_str().unwrap_or(""),body["name"].as_str()){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
+            if body["dryRun"]==true{return crate::native_files::transfer_action("move",&root,&file,body)}
+            let result=match crate::native_files::move_to_opts(&root,&file,body["folder"].as_str().unwrap_or(""),body["name"].as_str(),body["onConflict"].as_str()==Some("rename")){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
             let meta=relocation_meta(&result["file"]);
             match lib.relocate(id,&meta,revision){
                 Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"],"file":result["file"]})),
@@ -135,6 +136,7 @@ pub(crate) fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::Pat
                 }
             }
         }
+        "copy"=>crate::native_files::transfer_action("copy",&root,&file,body),
         "trash"=>{
             let result=match crate::native_files::trash(lib.dir(),&root,&file,id,&name){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
             let meta=json!({"trashed":true,"trashPath":result["trashPath"]});
