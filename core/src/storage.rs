@@ -169,6 +169,8 @@ impl Storage {
             let before=doc.clone();
             for field in ["path","name","size","mtime","cloudOnly"] {doc[field]=file[field].clone();}
             doc["missing"]=json!(false);
+            let content_changed=before["size"]!=doc["size"]||before["mtime"]!=doc["mtime"]||before["cloudOnly"]!=doc["cloudOnly"];
+            if content_changed {doc["sha256"]=Value::Null;doc["textLen"]=json!(0);doc["textSource"]=json!("pending");}
             let changed=before!=doc;
             tx.execute("INSERT INTO live_documents(id,path_key,json,revision) VALUES (?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET json=excluded.json,revision=excluded.revision",params![id,key,doc.to_string(),rev+u64::from(changed)])?;
         }
@@ -212,7 +214,8 @@ impl Storage {
         let (id,raw,rev):(String,String,u64)=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&doc_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let mut doc:Value=serde_json::from_str(&raw)?;
         let sha=extracted["sha256"].as_str().ok_or("missing extracted hash")?;
-        if doc["sha256"].as_str()!=Some(sha) || doc["versions"].as_array().map_or(true,|v|v.is_empty()){
+        let last_sha=doc["versions"].as_array().and_then(|v|v.last()).and_then(|v|v["sha256"].as_str());
+        if last_sha!=Some(sha){
             if !doc["versions"].is_array(){doc["versions"]=json!([]);}
             let n=doc["versions"].as_array().unwrap().iter().filter_map(|v|v["n"].as_u64()).max().unwrap_or(0)+1;
             tx.execute("INSERT INTO content_versions(id,n,sha256,bytes,at) VALUES (?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,n,sha,source_bytes])?;
