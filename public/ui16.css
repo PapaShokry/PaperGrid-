@@ -242,3 +242,8 @@ table.grid thead th .col-resize { overflow: visible; }
 .tree-item { font-size: 12.5px; }
 .tree-caret { display: inline-block; width: 14px; flex: none; color: var(--muted); cursor: pointer; }
 #folderTree { max-height: 40vh; overflow: auto; }
+
+/* Content-match snippet under the document name */
+.doc-name .name-col { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.doc-snippet { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; line-height: 1.5; color: var(--muted, #8b8b93); unicode-bidi: plaintext; text-align: start; }
+.doc-snippet mark { background: color-mix(in srgb, var(--accent) 28%, transparent); color: inherit; border-radius: 3px; padding: 0 2px; box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 35%, transparent); }

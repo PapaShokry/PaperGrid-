@@ -129,11 +129,20 @@ function statusPill(value) {
   return '<span class="pill ' + (map[value] || '') + '">' + esc(label) + '</span>';
 }
 
+// Content-match snippet: FTS marks hits with [brackets]. Escape the whole text first, then turn the markers into <mark>.
+function snippetHtml(doc) {
+  if (!state.q || typeof doc.snippet !== 'string') return '';
+  const text = doc.snippet.replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  const html = esc(text).replace(/\[([^\[\]]+)\]/g, '<mark>$1</mark>');
+  return '<span class="doc-snippet" dir="auto">' + html + '</span>';
+}
+
 function cellHtml(doc, field) {
   const value = getVal(doc, field.id);
   switch (field.id) {
     case 'name':
-      return '<div class="doc-name row-open">' + fileIcon(doc) + '<span class="name">' + esc(doc.name) + '</span></div>';
+      return '<div class="doc-name row-open">' + fileIcon(doc) + '<span class="name-col"><span class="name">' + esc(doc.name) + '</span>' + snippetHtml(doc) + '</span></div>';
     case 'tags':
       return (Array.isArray(value) ? value : []).map((t) => '<span class="tag" style="background:' + esc(tagColor(t)) + '1a;color:' + esc(tagColor(t)) + '">' + esc(t) + '</span>').join(' ');
     case 'docType':
