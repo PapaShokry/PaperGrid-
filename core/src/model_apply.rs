@@ -22,9 +22,10 @@ pub fn enqueue_for_document(q: &Queue, s: &Storage, doc_id: &str, kind: &str, te
         _ => return Err("kind must be ocr, summary or embedding".into()),
     }
     // The hash is part of the dedupe key, so an edited document gets fresh jobs and an unchanged one is never redone.
-    // Queue order: OCR first (it produces the text the other jobs read), then summaries and metadata, then embeddings.
+    // Queue order (preview 4): text indexing is the extraction queue and always comes first, then embeddings,
+    // then OCR, then summaries and metadata. A model-free library never queues any of them.
     // A user pressing a button on one document (force) jumps ahead of batches and always runs again.
-    let base = match kind { "ocr" => 20, "embedding" => 0, _ => 10 };
+    let base = match kind { "embedding" => 30, "ocr" => 20, _ => 10 };
     let dedupe = if force { None } else { Some(format!("{kind}:{doc_id}:{sha}")) };
     q.enqueue(kind, Some(doc_id), dedupe.as_deref(), &input, base + if force { 50 } else { 0 })
 }

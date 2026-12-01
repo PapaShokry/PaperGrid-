@@ -49,6 +49,7 @@ pub fn default_settings() -> Value {
         "versioning": {"enabled": true, "maxVersions": 30, "maxFileMB": 100},
         "reminders": {"enabled": true, "leadDays": [30, 7, 1], "desktop": true},
         "ollama": {"host": ""},
+        "indexing": {"ocr": "ask", "ai": "ask"},
         "backup": {"dir": "", "auto": false, "everyHours": 24, "keep": 14, "includeText": true, "includeSecrets": false},
         "drive": {"clientId": "", "clientSecret": "", "refreshToken": "", "folderId": "",
                   "folderName": "PaperGrid Backups", "auto": false},
@@ -143,7 +144,7 @@ impl Parity {
     /// The model settings with their keys, for in-process use only (never serialized to a client).
     pub fn model_settings(&self) -> R<Value> {
         let (s, _) = self.raw_settings()?;
-        Ok(json!({"ai": s["ai"], "vlm": s["vlm"], "embed": s["embed"], "ollama": s["ollama"]}))
+        Ok(json!({"ai": s["ai"], "vlm": s["vlm"], "embed": s["embed"], "ollama": s["ollama"], "indexing": s["indexing"]}))
     }
 
     /// Settings as a client may see them: secrets replaced by an empty string, presence listed separately.
@@ -209,6 +210,11 @@ impl Parity {
                 | "naming.useAI" | "versioning.enabled" | "reminders.enabled" | "reminders.desktop"
                 | "backup.auto" | "backup.includeText" | "backup.includeSecrets" | "drive.auto" =>
                     settings[group][key] = json!(boolean(&path, v)?),
+                "indexing.ocr" | "indexing.ai" => {
+                    let mode = text(&path, v, 8)?;
+                    if !["off", "ask", "auto"].contains(&mode.as_str()) { return Err(error(&format!("{path} must be off, ask or auto"))); }
+                    settings[group][key] = json!(mode);
+                }
                 "ai.maxChars" => settings[group][key] = json!(integer(&path, v, 200, 2_000_000)?),
                 "vlm.maxTokens" => settings[group][key] = json!(integer(&path, v, 64, 200_000)?),
                 "embed.dimensions" => settings[group][key] = json!(integer(&path, v, 0, 8192)?),
@@ -244,7 +250,7 @@ impl Parity {
         if obj.is_empty() { return Err(error("empty settings patch")); }
         let (mut settings, revision) = self.raw_settings()?;
         if let Some(want) = expected { if want != revision { return Err(error("settings changed since this copy was read; reload before saving")); } }
-        let groups = ["ai", "vlm", "embed", "autoArrange", "naming", "versioning", "reminders", "backup", "drive", "ollama"];
+        let groups = ["ai", "vlm", "embed", "autoArrange", "naming", "versioning", "reminders", "backup", "drive", "ollama", "indexing"];
         let mut working = settings.clone();
         for (key, value) in obj {
             if groups.contains(&key.as_str()) { Self::apply_group(&mut working, key, value)?; }
