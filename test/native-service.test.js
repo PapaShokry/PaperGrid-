@@ -27,7 +27,8 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   const search=await(await fetch(url+'/api/docs?q=native',{headers})).json();assert.equal(search.total,1);assert.equal(search.documents[0].revision,1);
   const old=await(await fetch(url+'/api/docs?q=old',{headers})).json();assert.equal(old.total,0);
   const hist=await(await fetch(url+'/api/history?id=a',{headers})).json();assert.equal(hist.history.length,1);
-  assert.equal((await fetch(url+'/api/settings',{headers})).status,404);
+  // The parity surface serves settings now; it must answer with the redacted view.
+  const settingsView=await(await fetch(url+'/api/settings',{headers})).json();assert.equal(settingsView.settings.port,8737);assert.equal(typeof settingsView.secretsSet,'object');
   const mcp=await(await fetch(url+'/mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_document',arguments:{id:'a'}}})})).json();
   assert.equal(JSON.parse(mcp.result.content[0].text).document.notes,'native edit');
   fs.writeFileSync(path.join(root,'added.txt'),'new file');
