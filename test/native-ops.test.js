@@ -47,6 +47,10 @@ test('native ops routes: local backup, restore, agent token, debug log and diagn
     assert.equal((await j('POST', '/api/drive/auth-url')).status, 400);
     // the sign-in redirect is open to the browser but only with a live one-time state
     { const r = await fetch(url + '/api/drive/callback?code=x&state=nope'); assert.equal(r.status, 400); assert.match(await r.text(), /expired|already used/); }
+    // library data backup (POST like the Node engine), once a minute, and the folder count check
+    { const b1 = await j('POST', '/api/library/backup-data'); assert.equal(b1.status, 200); assert.ok(fs.existsSync(path.join(b1.body.folder, 'library.sqlite')));
+      assert.equal((await j('POST', '/api/library/backup-data')).body.folder, b1.body.folder);
+      const ck = await j('POST', '/api/library/check', {}); assert.equal(ck.status, 200); assert.ok(Array.isArray(ck.body.roots)); }
     // agent access
     let st = (await j('GET', '/api/agent/status')).body; assert.equal(st.hasToken, false); assert.equal(st.enabled, false);
     assert.equal((await j('POST', '/api/agent/config', { enabled: true })).status, 400);
@@ -65,5 +69,7 @@ test('native ops routes: local backup, restore, agent token, debug log and diagn
     const diag = await (await fetch(url + '/api/debug/diagnostics', { headers: { Authorization: 'Bearer ' + token } })).text();
     assert.match(diag, /PaperGrid diagnostics/); assert.match(diag, /Documents: 1/); assert.match(diag, /== Errors and warnings/); assert.equal(diag.includes(token), false);
     assert.deepEqual((await j('POST', '/api/pick-folder')).body, { path: null, unsupported: true });
+    // shutdown answers and the service exits
+    { assert.equal((await j('POST', '/api/lite-quit')).status, 200); await new Promise((r) => (child.exitCode !== null ? r() : child.once('exit', r))); }
   } finally { await require('./helpers/stop').stopChild(child); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

@@ -17,6 +17,7 @@ const FORMAT: &str = "papergrid-backup";
 
 pub fn is_ops_path(p: &str) -> bool {
     p.starts_with("/api/backup/") || p == "/api/drive/auth-url" || p == "/api/pick-folder"
+        || p == "/api/library/check" || p == "/api/library/backup-data" || p == "/api/shutdown" || p == "/api/lite-quit"
         || p.starts_with("/api/agent/") || p.starts_with("/api/debug/")
 }
 
@@ -142,6 +143,16 @@ pub(crate) fn gunzip_or_raw(buf: &[u8]) -> std::io::Result<Vec<u8>> {
         flate2::read::GzDecoder::new(buf).take(BACKUP_LIMIT as u64 * 4).read_to_end(&mut out)?;
         Ok(out)
     } else { Ok(buf.to_vec()) }
+}
+/// Files under a folder, never following links, stopping at a million like the Node check.
+fn count_files(dir: &Path, n: &mut u64) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if *n > 1_000_000 { return; }
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_symlink() { continue; }
+        if t.is_dir() { count_files(&e.path(), n); } else if t.is_file() { *n += 1; }
+    }
 }
 pub(crate) fn file_name() -> String { format!("papergrid-backup-{}.json.gz", now_iso()[..19].replace(':', "-")) }
 
@@ -324,6 +335,36 @@ pub fn handle(c: &mut Ctx, method: &str, path: &str, q: &[(String, String)], bod
         ("POST", "/api/backup/restore") => restore_buf(c, &dir, body, param("mode").unwrap_or("all")),
         ("POST", "/api/backup/drive") | ("GET", "/api/backup/drive/list") | ("POST", "/api/backup/restore-drive") | ("POST", "/api/drive/auth-url") =>
             crate::native_drive::handle(c, method, path, body).unwrap_or_else(|| err(404, "not found")),
+        ("POST", "/api/shutdown") | ("POST", "/api/lite-quit") => {
+            // The store commits every write in a transaction, so leaving after the reply loses nothing.
+            std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(150)); std::process::exit(0); });
+            ok(json!({"ok": true}))
+        }
+        ("POST", "/api/library/backup-data") => {
+            static LAST: std::sync::Mutex<Option<(std::time::Instant, PathBuf)>> = std::sync::Mutex::new(None);
+            // One backup per minute, as in the Node engine: repeated clicks return the one just made.
+            if let Ok(g) = LAST.lock() { if let Some((t, p)) = g.as_ref() { if t.elapsed().as_secs() < 60 && p.exists() { return ok(json!({"ok": true, "folder": p.to_string_lossy()})); } } }
+            let base = dir.parent().map(|p| p.join("backups")).unwrap_or_else(|| dir.join("backups"));
+            let dest = base.join(format!("library-{}", now_iso().replace([':', '.'], "-")));
+            if let Err(e) = fs::create_dir_all(&base) { return err(500, &format!("Backup failed: {}", e)); }
+            match c.lib.backup(&dest) {
+                Ok(_) => { if let Ok(mut g) = LAST.lock() { *g = Some((std::time::Instant::now(), dest.clone())); } applog(&dir, "audit", "library", "library data backup made", None); ok(json!({"ok": true, "folder": dest.to_string_lossy()})) }
+                Err(e) => err(500, &format!("Backup failed: {}", e)),
+            }
+        }
+        ("POST", "/api/library/check") => {
+            let (code, mut h) = crate::native_apps::library_health(&*c.lib, &*c.parity);
+            if code != 200 { return (code, Out::Json(h)); }
+            if let Some(roots) = h["roots"].as_array_mut() {
+                for r in roots.iter_mut() {
+                    let p = r["path"].as_str().unwrap_or("").to_string();
+                    let mut n = 0u64;
+                    if r["exists"] == true { count_files(Path::new(&p), &mut n); }
+                    r["onDisk"] = json!(n);
+                }
+            }
+            (200, Out::Json(h))
+        }
         ("POST", "/api/pick-folder") => ok(json!({"path": Value::Null, "unsupported": true})),
         ("GET", "/api/agent/status") => ok(agent_status(&dir)),
         ("GET", "/api/agent/log") => ok(json!({"entries": read_audit(&dir, 200)})),
