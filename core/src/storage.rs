@@ -27,6 +27,7 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS roots (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS live_documents (id TEXT PRIMARY KEY, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS content_versions (id TEXT NOT NULL, n INTEGER NOT NULL, sha256 TEXT NOT NULL, bytes BLOB NOT NULL, at TEXT NOT NULL, PRIMARY KEY(id,n));
             CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
@@ -35,6 +36,59 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
         Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
+    }
+    pub fn roots(&self)->R<Vec<Value>>{
+        let mut stmt=self.conn.prepare("SELECT json FROM roots ORDER BY seq")?;
+        let raws=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        raws.into_iter().map(|s|serde_json::from_str(&s).map_err(Into::into)).collect()
+    }
+    pub fn add_root(&mut self,path:&Path,label:Option<&str>)->R<Value>{
+        let canonical=path.canonicalize()?;if !canonical.is_dir(){return Err(error("root must be an existing directory"));}
+        let key=path_key(&canonical);
+        if key==path_key(&self.dir)||key.starts_with(&(path_key(&self.dir)+"/"))||path_key(&self.dir).starts_with(&(key.clone()+"/")){return Err(error("root overlaps native data directory"));}
+        for root in self.roots()?{let old=path_key(Path::new(root["path"].as_str().ok_or("root path missing")?));
+            if key==old{return Ok(root);}
+            if key.starts_with(&(old.clone()+"/"))||old.starts_with(&(key.clone()+"/")){return Err(error("root overlaps an existing root"));}
+        }
+        let id=format!("root_{:x}",Sha256::digest(key.as_bytes()));
+        let at:String=self.conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
+        let root=json!({"id":id,"path":canonical.to_string_lossy(),"label":label.map(str::to_string).unwrap_or_else(||canonical.file_name().unwrap_or_default().to_string_lossy().to_string()),"addedAt":at,"lastScanAt":null,"fileCount":0});
+        self.conn.execute("INSERT INTO roots(id,path_key,json) VALUES (?1,?2,?3)",params![id,key,root.to_string()])?;Ok(root)
+    }
+    pub fn remove_root(&mut self,id:&str,remove_documents:bool)->R<bool>{
+        let tx=self.conn.transaction()?;
+        if remove_documents{
+            let ids:Vec<(String,String)>={let mut st=tx.prepare("SELECT id,json FROM live_documents WHERE json_extract(json,'$.rootId')=?1")?;let rows=st.query_map([id],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<Vec<_>,_>>()?;rows};
+            for (doc_id,raw) in ids{let d:Value=serde_json::from_str(&raw)?;let key=path_key(Path::new(d["path"].as_str().unwrap_or("")));
+                tx.execute("DELETE FROM extracted WHERE key IN (SELECT key FROM inventory WHERE json_extract(json,'$.path')=?1)",[d["path"].as_str()])?;
+                tx.execute("DELETE FROM text_search WHERE key IN (SELECT key FROM inventory WHERE json_extract(json,'$.path')=?1)",[d["path"].as_str()])?;
+                tx.execute("DELETE FROM inventory WHERE json_extract(json,'$.path')=?1",[d["path"].as_str()])?;
+                tx.execute("DELETE FROM live_documents WHERE path_key=?1",[key])?;
+                // Keep imported snapshot immutable; tombstone suppresses fallback reads.
+                tx.execute("INSERT INTO edits(id,json,revision) VALUES (?1,?2,1) ON CONFLICT(id) DO UPDATE SET json=excluded.json,revision=edits.revision+1",params![doc_id,json!({"id":doc_id,"trashed":true,"missing":true,"removedRoot":true}).to_string()])?;
+            }
+        }
+        let count=tx.execute("DELETE FROM roots WHERE id=?1",[id])?;tx.commit()?;Ok(count>0)
+    }
+    pub fn scan_roots(&mut self)->R<Value>{
+        let roots=self.roots()?;let paths:Vec<PathBuf>=roots.iter().filter_map(|r|r["path"].as_str().map(PathBuf::from)).collect();
+        if paths.is_empty(){return Ok(json!({"engine":"rust","files":0,"added":0,"updated":0,"unchanged":0,"missing":0,"sourceFilesOpened":0}));}
+        let result=self.scan(&paths)?;
+        let at:String=self.conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
+        for mut root in roots{let id=root["id"].as_str().ok_or("root id missing")?.to_string();
+            let count:u64=self.conn.query_row("SELECT count(*) FROM live_documents WHERE json_extract(json,'$.rootId')=?1 AND COALESCE(json_extract(json,'$.missing'),0)=0",[&id],|r|r.get(0))?;
+            root["fileCount"]=json!(count);root["lastScanAt"]=json!(at);self.conn.execute("UPDATE roots SET json=?2 WHERE id=?1",params![id,root.to_string()])?;
+        }Ok(result)
+    }
+    pub fn edit_current(&mut self,id:&str,patch:&Value)->R<Value>{
+        let revision=self.document(id)?["revision"].as_u64().ok_or("missing revision")?;
+        // Storage owns the OS exclusive lease, so no concurrent writer can intervene.
+        self.edit(id,patch,revision)
+    }
+    pub fn version_list(&self,id:&str)->R<Value>{Ok(json!({"versions":self.document(id)?["document"]["versions"]}))}
+    pub fn version_read(&self,id:&str,n:u64)->R<Vec<u8>>{
+        let (bytes,sha):(Vec<u8>,String)=self.conn.query_row("SELECT bytes,sha256 FROM content_versions WHERE id=?1 AND n=?2",params![id,n],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if digest(&bytes)!=sha{return Err(error("stored version hash mismatch"));}Ok(bytes)
     }
     pub fn dir(&self)->&Path{&self.dir}
     pub fn relocate(&mut self,id:&str,meta:&Value,expected_revision:u64)->R<Value>{
@@ -87,6 +141,11 @@ impl Storage {
         }
         // Re-read the source before committing. The old engine must stay closed during import.
         if fs::read(source.join("db.json"))? != bytes { return Err(error("source changed during import; transaction rolled back")); }
+        if let Some(roots)=db["roots"].as_array(){for root in roots{
+            if let (Some(id),Some(path))=(root["id"].as_str(),root["path"].as_str()){
+                tx.execute("INSERT OR IGNORE INTO roots(id,path_key,json) VALUES (?1,?2,?3)",params![id,path_key(Path::new(path)),root.to_string()])?;
+            }
+        }}
         tx.commit()?;
         self.verify()?;
         self.status()
@@ -138,6 +197,7 @@ impl Storage {
         if roots.is_empty() { return Err(error("at least one --root required")); }
         // Each successful scan replaces the entire inventory root set. Legacy docs stay immutable.
         let files = crate::native_scan::inventory(roots, &self.dir)?;
+        let persisted_roots=self.roots()?;
         let tx = self.conn.transaction()?;
         let mut added=0;let mut updated=0;let mut unchanged=0;
         for file in &files {
@@ -176,7 +236,9 @@ impl Storage {
             let owning_root=canonical_roots.iter().filter(|r|Path::new(path).starts_with(r)).max_by_key(|r|r.components().count());
             if let Some(root)=owning_root {
                 let root_key=path_key(&root);
-                let root_id=imported["roots"].as_array().and_then(|list|list.iter().find(|r|r["path"].as_str().map(|p|path_key(Path::new(p))==root_key).unwrap_or(false))).and_then(|r|r["id"].as_str()).map(str::to_string).unwrap_or_else(||format!("root_{:x}",Sha256::digest(root_key.as_bytes())));
+                let persisted=&persisted_roots;
+                let root_id=persisted.iter().chain(imported["roots"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter()).find(|r|r["path"].as_str().map(|p|path_key(Path::new(p))==root_key).unwrap_or(false)).and_then(|r|r["id"].as_str()).map(str::to_string).unwrap_or_else(||format!("root_{:x}",Sha256::digest(root_key.as_bytes())));
+
                 doc["rootId"]=json!(root_id);
                 doc["relPath"]=json!(Path::new(path).strip_prefix(&root).unwrap_or(Path::new(path)).to_string_lossy().replace('\\',"/"));
                 doc["folder"]=json!(Path::new(doc["relPath"].as_str().unwrap_or("")).parent().map(|p|p.to_string_lossy().replace('\\',"/")).unwrap_or_default());
