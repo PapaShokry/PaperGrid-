@@ -21,10 +21,17 @@ pub fn supported(ext: &str) -> bool { matches!(ext, "pdf" | "docx" | "xlsx" | "p
 
 /// Extract from an inventory record {path,size,mtime,cloudOnly}. Returns {sha256,text,source,size,mtime,needsOcr?,pages?}.
 pub fn extract(record: &Value) -> R<Value> {
-    // A result prepared off-thread by the extraction queue is used once, for that path only.
-    if let Some(path) = record["path"].as_str() {
-        let taken = PREPARED.lock().ok().and_then(|mut g| match g.take() { Some((p, v)) if p == path => Some(v), other => { *g = other; None } });
-        if let Some(v) = taken { return Ok(v); }
+    // Worker threads of the extraction queue parse in a killable child process instead of this thread.
+    if let Some((exe, secs)) = CHILD.with(|c| c.borrow().clone()) {
+        let path = record["path"].as_str().ok_or("inventory path missing")?;
+        let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if supported(&ext) {
+            // Same inventory freshness check read_guarded makes, before paying for a child process.
+            let md = std::fs::symlink_metadata(path)?;
+            let mtime = md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+            if record["size"].as_u64() != Some(md.len()) || record["mtime"].as_u64() != Some(mtime) { return Err(err("file changed since inventory; rescan first")); }
+            return extract_in_child(&exe, path, secs);
+        }
     }
     let (bytes, size, mtime, ext) = crate::native_extract::read_guarded(record, &supported, MAX_FILE)?;
     let sha = format!("{:x}", Sha256::digest(&bytes));
@@ -34,10 +41,9 @@ pub fn extract(record: &Value) -> R<Value> {
     Ok(out)
 }
 
-/// One result parsed in a killable child process by the extraction queue, waiting for the loop to commit it.
-static PREPARED: std::sync::Mutex<Option<(String, Value)>> = std::sync::Mutex::new(None);
-pub fn set_prepared(path: &str, value: Value) { if let Ok(mut g) = PREPARED.lock() { *g = Some((path.to_string(), value)); } }
-pub fn clear_prepared() { if let Ok(mut g) = PREPARED.lock() { *g = None; } }
+thread_local! { static CHILD: std::cell::RefCell<Option<(std::path::PathBuf, u64)>> = const { std::cell::RefCell::new(None) }; }
+/// Makes `extract` on THIS thread run PDF/Office parsing in a `pgcore extract-rich` child killed after `secs`.
+pub fn use_child_on_this_thread(setting: Option<(std::path::PathBuf, u64)>) { CHILD.with(|c| *c.borrow_mut() = setting); }
 
 /// Parses a PDF/Office file in a `pgcore extract-rich` child killed after `secs`. Runs off the service loop.
 pub fn extract_in_child(exe: &std::path::Path, path: &str, secs: u64) -> R<Value> {
