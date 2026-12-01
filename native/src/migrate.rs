@@ -21,6 +21,39 @@ fn core(exe: &Path, args: &[&std::ffi::OsStr]) -> Result<Value, String> {
 
 fn os(s: &str) -> &std::ffi::OsStr { std::ffi::OsStr::new(s) }
 
+fn pid_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let mut c = Command::new("tasklist");
+        c.args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"]);
+        match crate::service::quiet(&mut c).stdin(Stdio::null()).output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&format!("\"{}\"", pid)),
+            Err(_) => true,
+        }
+    } else { Path::new(&format!("/proc/{}", pid)).exists() }
+}
+
+/// Refuse while the old app is really running. A marker left by a crash is stale when its recorded process is
+/// gone (server.json) or it is older than 5 minutes (lite.lock, the old app's own rule). Stale markers are renamed
+/// to *.stale-<time>, the only change ever made in the legacy folder, so the core's own marker check passes.
+fn check_markers(legacy: &Path) -> Result<(), String> {
+    let open = |m: &str| format!("The old PaperGrid looks open ({} exists and its process is alive). Close it, then start again. Nothing was changed.", m);
+    for m in ["server.json", "lite.lock"] {
+        let f = legacy.join(m);
+        if !f.exists() { continue; }
+        let text = fs::read_to_string(&f).unwrap_or_default();
+        let pid: Option<u32> = if m == "server.json" { serde_json::from_str::<Value>(&text).ok().and_then(|v| v["pid"].as_u64()).map(|p| p as u32) } else { text.trim().parse().ok() };
+        let age = fs::metadata(&f).and_then(|x| x.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let alive = match (m, pid) {
+            ("lite.lock", _) => age < 300,
+            (_, Some(p)) => pid_alive(p),
+            _ => true,
+        };
+        if alive { return Err(open(m)); }
+        fs::rename(&f, legacy.join(format!("{}.stale-{}", m, stamp()))).map_err(|e| format!("cannot clear the stale {}: {}", m, e))?;
+    }
+    Ok(())
+}
+
 pub fn library_dir(root: &Path) -> PathBuf { root.join("library") }
 
 /// Make sure root/library is a verified native store. Returns a small report, also written to root/migration.json.
@@ -40,13 +73,13 @@ pub fn ensure(exe: &Path, legacy: &Path, root: &Path) -> Result<Value, String> {
     let source: PathBuf;
     let mut fresh_src: Option<PathBuf> = None;
     if has_legacy {
-        for m in ["server.json", "lite.lock"] {
-            if legacy.join(m).exists() { return Err(format!("the old PaperGrid looks open ({} exists). Close it, then start again. Nothing was changed.", m)); }
-        }
+        check_markers(legacy)?;
         let b = root.join("backups").join(format!("pre-migration-{}", stamp()));
         fs::create_dir_all(b.parent().unwrap()).map_err(|e| e.to_string())?;
         let made = core(exe, &[os("snapshot-create"), os("--source"), legacy.as_os_str(), os("--output"), b.as_os_str()]).map_err(|e| format!("backup of the old library failed, nothing was changed: {}", e))?;
         core(exe, &[os("snapshot-verify"), os("--backup"), b.as_os_str()]).map_err(|e| format!("backup verification failed, nothing was changed: {}", e))?;
+        // The old app may have started while the snapshot ran: look again before importing.
+        check_markers(legacy).map_err(|e| format!("{} The backup at {} is kept.", e, b.display()))?;
         backup = json!({"path": b.to_string_lossy(), "snapshot": made});
         source = legacy.to_path_buf();
     } else {
@@ -122,10 +155,23 @@ mod tests {
         let legacy = base.join("legacy");
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("db.json"), r#"{"version":1,"documents":[]}"#).unwrap();
-        fs::write(legacy.join("server.json"), "{}").unwrap();
+        fs::write(legacy.join("server.json"), format!("{{\"pid\":{}}}", std::process::id())).unwrap();
         let root = base.join("native");
         assert!(ensure(&exe, &legacy, &root).is_err());
         assert!(!library_dir(&root).exists() && !root.join("library.tmp").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn stale_marker_from_a_crash_does_not_block_migration() {
+        let Some(exe) = exe() else { return; };
+        let base = tmpdir("s");
+        let legacy = base.join("legacy");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("db.json"), r#"{"version":1,"documents":[]}"#).unwrap();
+        fs::write(legacy.join("server.json"), r#"{"pid":4294967}"#).unwrap();
+        let r = ensure(&exe, &legacy, &base.join("native")).unwrap();
+        assert_eq!(r["migrated"], true);
+        assert!(!legacy.join("server.json").exists());
         let _ = fs::remove_dir_all(base);
     }
     #[test]

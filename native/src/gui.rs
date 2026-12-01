@@ -22,7 +22,7 @@ pub fn run(svc: Service, root: &Path) -> ! {
     let mut ctx = WebContext::new(Some(root.join("webview")));
     let s2 = svc.clone();
     let _webview = WebViewBuilder::with_web_context(&mut ctx)
-        .with_asynchronous_custom_protocol("pg".into(), move |req: Request<Vec<u8>>, responder| {
+        .with_asynchronous_custom_protocol("pg".into(), move |_id, req: Request<Vec<u8>>, responder| {
             let s3 = s2.clone();
             std::thread::spawn(move || {
                 let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
