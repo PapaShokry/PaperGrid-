@@ -343,23 +343,71 @@
 
   window.v12Rename = async function (ids) {
     const nm = state.boot.settings.naming || {};
+    const sel = (id, opts, cur) => '<select id="' + id + '">' + opts.map((o) => '<option value="' + o[0] + '"' + ((cur || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>';
+    const tokens = ['date', 'year', 'month', 'day', 'correspondent', 'docType', 'tags', 'tag1', 'amount', 'title', 'original', 'folder', 'counter'];
     const wrap = openModal({
-      title: 'Rename by naming schema (' + ids.length + ' files)', wide: true,
-      body: '<div class="form-grid"><div class="form-row"><label>File name schema</label><input id="rnT" dir="auto" value="' + esc(nm.template || '') + '" placeholder="{date:YYYY-MM-DD}_{correspondent}_{docType}_{title}"></div><div class="form-row"><label>Folder schema (optional)</label><input id="rnF" dir="auto" value="' + esc(nm.folderTemplate || '') + '" placeholder="{year}/{docType}"></div></div><label class="check-row"><input type="checkbox" id="rnAI" ' + (nm.useAI !== false ? 'checked' : '') + '> Use the AI for {title} and missing fields</label><div id="rnOut" style="margin-top:10px" class="form-hint">Press Preview. Nothing is renamed until you apply.</div>',
+      title: 'Rename by naming rules (' + ids.length + ' files)', wide: true,
+      body: '<div class="form-row"><label>Saved rules</label><div style="display:flex;gap:6px"><select id="rnSch" style="flex:1"><option value="">Choose a saved rule...</option></select><button class="ghost-btn" id="rnSave" type="button">Save as...</button><button class="ghost-btn" id="rnDel" type="button" disabled>Delete</button></div></div>' +
+        '<div class="form-grid"><div class="form-row"><label>File name</label><input id="rnT" dir="auto" value="' + esc(nm.template || '') + '" placeholder="{date:YYYY-MM-DD}_{correspondent}_{docType}_{title}"></div><div class="form-row"><label>Folder (optional)</label><input id="rnF" dir="auto" value="' + esc(nm.folderTemplate || '') + '" placeholder="{year}/{docType}"></div></div>' +
+        '<div id="rnChips" style="display:flex;flex-wrap:wrap;gap:4px;margin:6px 0">' + tokens.map((t) => '<button type="button" class="filter-add" data-tok="' + t + '">{' + t + '}</button>').join('') + '</div>' +
+        '<div class="form-grid"><div class="form-row"><label>Letters</label>' + sel('rnCase', [['', 'Keep as is'], ['lower', 'lower case'], ['upper', 'UPPER CASE'], ['title', 'Title Case']], nm.caseStyle) + '</div><div class="form-row"><label>Spaces</label>' + sel('rnSp', [['', 'Keep spaces'], ['underscore', 'Underscore _'], ['dash', 'Dash -'], ['dot', 'Dot .']], nm.replaceSpaces) + '</div></div>' +
+        '<label class="check-row"><input type="checkbox" id="rnExt" ' + (nm.lowercaseExt ? 'checked' : '') + '> Lower-case the file extension</label>' +
+        '<label class="check-row"><input type="checkbox" id="rnAI" ' + (nm.useAI === true ? 'checked' : '') + '> Use the AI for {title} and missing fields (optional)</label><div id="rnOut" style="margin-top:10px" class="form-hint">Press Preview. Nothing is renamed until you confirm. You can undo a rename afterwards.</div>',
       footer: '<button class="ghost-btn" data-close>Close</button><button class="ghost-btn" id="rnPrev">Preview</button><button class="primary-btn" id="rnGo" disabled>Rename</button>'
     });
-    let items = [];
-    wrap.querySelector('#rnPrev').addEventListener('click', async () => {
-      const out = wrap.querySelector('#rnOut'); out.textContent = 'Working out names...';
+    const q = (s) => wrap.querySelector(s);
+    let items = []; let schemes = [];
+    const loadSchemes = async () => {
+      try { schemes = (await api('/naming/schemes')).schemes || []; } catch (e) { schemes = []; }
+      q('#rnSch').innerHTML = '<option value="">Choose a saved rule...</option>' + schemes.map((s) => '<option value="' + esc(s.id) + '">' + esc(s.name) + '</option>').join('');
+    };
+    loadSchemes();
+    q('#rnSch').addEventListener('change', () => {
+      const s = schemes.find((x) => x.id === q('#rnSch').value);
+      q('#rnDel').disabled = !s;
+      if (s) { q('#rnT').value = s.template || ''; q('#rnF').value = s.folderTemplate || ''; }
+    });
+    q('#rnSave').addEventListener('click', async () => {
+      const name = prompt('Name for this rule:'); if (!name) return;
+      try { const r = await api('/naming/schemes', { method: 'POST', body: { name, template: q('#rnT').value.trim(), folderTemplate: q('#rnF').value.trim() } }); if ((r.warnings || []).length) ok(r.warnings[0]); await loadSchemes(); q('#rnSch').value = r.scheme.id; q('#rnDel').disabled = false; } catch (e) { fail(e); }
+    });
+    q('#rnDel').addEventListener('click', async () => {
+      const id = q('#rnSch').value; if (!id || !confirm('Delete this saved rule? Files are not touched.')) return;
+      try { await api('/naming/schemes/' + id, { method: 'DELETE' }); await loadSchemes(); q('#rnDel').disabled = true; } catch (e) { fail(e); }
+    });
+    q('#rnChips').addEventListener('click', (e) => {
+      const t = e.target.closest('[data-tok]'); if (!t) return;
+      const input = q('#rnT'); const at = input.selectionStart == null ? input.value.length : input.selectionStart;
+      input.value = input.value.slice(0, at) + '{' + t.dataset.tok + '}' + input.value.slice(input.selectionEnd == null ? at : input.selectionEnd); input.focus();
+    });
+    const styleBody = () => ({ caseStyle: q('#rnCase').value, replaceSpaces: q('#rnSp').value, lowercaseExt: q('#rnExt').checked });
+    q('#rnPrev').addEventListener('click', async () => {
+      const out = q('#rnOut'); out.textContent = 'Working out names...';
       try {
-        const r = await api('/naming/preview', { method: 'POST', body: { ids, template: wrap.querySelector('#rnT').value.trim(), folderTemplate: wrap.querySelector('#rnF').value.trim(), useAI: wrap.querySelector('#rnAI').checked } });
+        await api('/settings', { method: 'PATCH', body: { naming: styleBody() } });
+        const r = await api('/naming/preview', { method: 'POST', body: { ids, template: q('#rnT').value.trim(), folderTemplate: q('#rnF').value.trim(), useAI: q('#rnAI').checked } });
         items = r.items.filter((i) => i.changed);
-        out.innerHTML = items.length ? items.slice(0, 200).map((i) => '<div style="padding:4px 0;border-bottom:1px solid var(--border);font-size:12px" dir="auto"><span style="color:var(--muted)">' + esc((i.fromFolder ? i.fromFolder + '/' : '') + i.from) + '</span><br><b>' + esc((i.toFolder ? i.toFolder + '/' : '') + i.to) + '</b>' + (i.note ? ' <span class="form-hint">' + esc(i.note) + '</span>' : '') + '</div>').join('') : 'Nothing would change.';
-        wrap.querySelector('#rnGo').disabled = !items.length;
+        const plan = items.length ? (await api('/naming/apply', { method: 'POST', body: { items, dryRun: true } })).plan : [];
+        const state1 = {}; plan.forEach((p) => { state1[p.id] = p; });
+        items = items.filter((i) => (state1[i.id] || {}).status === 'ok');
+        out.innerHTML = r.items.filter((i) => i.changed).slice(0, 200).map((i) => { const p = state1[i.id] || {}; const bad = p.status && p.status !== 'ok';
+          return '<div style="padding:4px 0;border-bottom:1px solid var(--border);font-size:12px" dir="auto"><span style="color:var(--muted)">' + esc((i.fromFolder ? i.fromFolder + '/' : '') + i.from) + '</span><br><b>' + esc((i.toFolder ? i.toFolder + '/' : '') + i.to) + '</b>' + (bad ? ' <span style="color:var(--danger,#c33)">will be skipped: ' + esc(p.reason || p.status) + '</span>' : '') + (i.note ? ' <span class="form-hint">' + esc(i.note) + '</span>' : '') + '</div>'; }).join('') || 'Nothing would change.';
+        q('#rnGo').disabled = !items.length;
       } catch (e) { out.textContent = e.message; }
     });
-    wrap.querySelector('#rnGo').addEventListener('click', async () => {
-      try { const r = await api('/naming/apply', { method: 'POST', body: { items } }); ok(r.renamed + ' renamed' + ((r.failed || []).length ? ', ' + r.failed.length + ' failed: ' + r.failed[0].error : '')); closeModal(); state.selected.clear(); loadDocs(); } catch (e) { fail(e); }
+    q('#rnGo').addEventListener('click', async () => {
+      if (!confirm('Rename ' + items.length + ' file' + (items.length === 1 ? '' : 's') + ' on disk? Existing files are never overwritten, and you can undo this.')) return;
+      try {
+        const r = await api('/naming/apply', { method: 'POST', body: { items, confirm: true } });
+        const msg = r.renamed + ' renamed' + ((r.skipped || []).length ? ', ' + r.skipped.length + ' skipped' : '') + ((r.failed || []).length ? ', ' + r.failed.length + ' failed: ' + r.failed[0].error : '');
+        state.selected.clear(); loadDocs();
+        if (r.batchId) {
+          q('#rnOut').innerHTML = '<div>' + esc(msg) + '</div>';
+          const undo = document.createElement('button'); undo.className = 'primary-btn'; undo.textContent = 'Undo this rename'; q('#rnOut').appendChild(undo);
+          q('#rnGo').disabled = true;
+          undo.addEventListener('click', async () => { try { const u = await api('/naming/undo', { method: 'POST', body: { batchId: r.batchId } }); ok(u.restored + ' restored' + ((u.left || []).length ? ', ' + u.left.length + ' left alone' : '')); closeModal(); loadDocs(); } catch (e) { fail(e); } });
+        } else { ok(msg); closeModal(); }
+      } catch (e) { fail(e); }
     });
   };
 
