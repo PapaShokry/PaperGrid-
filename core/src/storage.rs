@@ -166,7 +166,7 @@ impl Storage {
     pub fn purge_missing(&mut self)->R<Value>{
         let tx=self.conn.transaction()?;
         let ids:Vec<String>={
-            let mut stmt=tx.prepare("SELECT id FROM live_documents WHERE json_extract(json,'$.missing')=1")?;
+            let mut stmt=tx.prepare("SELECT id FROM live_documents WHERE json_extract(json,'$.missing')=1 AND COALESCE(json_extract(json,'$.trashed'),0)!=1")?;
             let mut mapped=stmt.query_map([],|r|r.get(0))?;
             let mut out=Vec::new();
             for row in &mut mapped { out.push(row?); }
@@ -430,7 +430,8 @@ impl Storage {
             let mut doc:Value=serde_json::from_str(&raw)?;
             // Root-set scans only mark files under this scan's roots as missing.
             let under=doc["path"].as_str().map(|p|roots.iter().any(|r|{let root=path_key(r);let p=path_key(Path::new(p));p==root||p.starts_with(&(root.trim_end_matches('/').to_string()+"/"))})).unwrap_or(false);
-            if under && doc["missing"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
+            // A document in the PaperGrid trash is not missing: its file moved on purpose and restore needs it.
+            if under && doc["missing"]!=true && doc["trashed"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
         }
         // Cached extracted text is valid only for unchanged, present inventory metadata.
         let stale:Vec<String>={
@@ -890,6 +891,33 @@ mod root_safety_tests {
         let doc=store.document(&id).unwrap();
         assert_ne!(doc["document"]["trashed"],serde_json::json!(true),"the tombstone no longer hides the re-added file");
         assert_ne!(doc["document"]["notes"],serde_json::json!("my note"));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod trash_survival_tests {
+    use super::*;
+    #[test]
+    fn a_trashed_document_is_not_marked_missing_by_a_scan_and_survives_purge_missing() {
+        let base=std::env::temp_dir().join(format!("pg-trashsurv-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),r#"{"version":1,"documents":[]}"#).unwrap();
+        let root=base.join("lib");fs::create_dir(&root).unwrap();fs::write(root.join("a.txt"),"alpha").unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&source).unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        let doc=store.search("",0,10).unwrap();
+        let id=doc["documents"][0]["document"]["id"].as_str().unwrap().to_string();
+        let rev=doc["documents"][0]["revision"].as_u64().unwrap();
+        let path=doc["documents"][0]["document"]["path"].as_str().unwrap().to_string();
+        // The file action moves the file away and records trashed=true while path still names the old place.
+        fs::remove_file(&path).unwrap();
+        store.relocate(&id,&serde_json::json!({"trashed":true,"trashPath":"x"}),rev).unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        assert_ne!(store.document(&id).unwrap()["document"]["missing"],serde_json::json!(true),"a scan must not flag a trashed file as missing");
+        assert_eq!(store.purge_missing().unwrap()["removed"],serde_json::json!(0));
+        assert!(store.document(&id).is_ok(),"the trashed record is still there to restore");
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
