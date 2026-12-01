@@ -54,21 +54,39 @@ fn now_iso() -> String {
 fn state_file(dir: &Path) -> PathBuf { dir.join("drive-auth.json") }
 
 #[cfg(windows)]
-fn ps(script: &str, input: &str) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-NonInteractive", "-Command", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_0000);
-    let mut child = c.spawn().map_err(|e| format!("cannot protect the Google sign-in: {}", e))?;
-    { let mut si = child.stdin.take().ok_or("no stdin")?; si.write_all(input.as_bytes()).map_err(|e| e.to_string())?; }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() { return Err("Windows could not protect the Google sign-in".into()); }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+mod dpapi {
+    use std::ffi::c_void;
+    #[repr(C)] struct Blob { cb: u32, pb: *mut u8 }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(pin: *const Blob, desc: *const u16, ent: *const Blob, res: *mut c_void, prompt: *mut c_void, flags: u32, pout: *mut Blob) -> i32;
+        fn CryptUnprotectData(pin: *const Blob, desc: *mut *mut u16, ent: *const Blob, res: *mut c_void, prompt: *mut c_void, flags: u32, pout: *mut Blob) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" { fn LocalFree(h: *mut c_void) -> *mut c_void; }
+    const UI_FORBIDDEN: u32 = 0x1;
+    fn run(data: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+        let input = Blob { cb: data.len() as u32, pb: data.as_ptr() as *mut u8 };
+        let mut out = Blob { cb: 0, pb: std::ptr::null_mut() };
+        let ok = unsafe {
+            if protect { CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), UI_FORBIDDEN, &mut out) }
+            else { CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), UI_FORBIDDEN, &mut out) }
+        };
+        if ok == 0 || out.pb.is_null() { return Err("Windows could not protect the Google sign-in".into()); }
+        let v = unsafe { std::slice::from_raw_parts(out.pb, out.cb as usize).to_vec() };
+        unsafe { LocalFree(out.pb as *mut c_void); }
+        Ok(v)
+    }
+    pub fn protect(secret: &str) -> Result<String, String> { Ok(run(secret.as_bytes(), true)?.iter().map(|b| format!("{:02x}", b)).collect()) }
+    pub fn unprotect(hex: &str) -> Result<String, String> {
+        let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+        String::from_utf8(run(&bytes, false)?).map_err(|_| "unreadable Google sign-in; connect Google Drive again".to_string())
+    }
 }
 
 fn protect(secret: &str) -> Result<String, String> {
     #[cfg(windows)]
-    { Ok(format!("dpapi:{}", ps("$s=[Console]::In.ReadToEnd().Trim(); ConvertTo-SecureString $s -AsPlainText -Force | ConvertFrom-SecureString", secret)?)) }
+    { Ok(format!("dpapi:{}", dpapi::protect(secret)?)) }
     #[cfg(not(windows))]
     { Ok(format!("plain:{}", secret)) }
 }
@@ -76,7 +94,7 @@ fn protect(secret: &str) -> Result<String, String> {
 fn unprotect(stored: &str) -> Result<String, String> {
     if let Some(rest) = stored.strip_prefix("dpapi:") {
         #[cfg(windows)]
-        { return ps("$s=[Console]::In.ReadToEnd().Trim(); $b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR((ConvertTo-SecureString $s)); [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)", rest); }
+        { return dpapi::unprotect(rest); }
         #[cfg(not(windows))]
         { let _ = rest; return Err("this sign-in was saved on Windows for another user or computer; connect Google Drive again".into()); }
     }
