@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');const assert=require('node:assert/strict');const fs=require('fs');const path=require('path');const os=require('os');const {spawnSync}=require('child_process');
 const bin=path.join(__dirname,'..','core','target','release',process.platform==='win32'?'pgcore.exe':'pgcore');
-const ok=(...args)=>{const r=spawnSync(bin,args,{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
+const ok=(...args)=>{const r=spawnSync(bin,args,{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
 test('native lifecycle preserves legacy identity, creates stable new IDs, stores distinct content versions and retains edits across scans',()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-lifecycle-'));
  try{
@@ -19,7 +19,7 @@ test('native lifecycle preserves legacy identity, creates stable new IDs, stores
   const b=path.join(root,'new.txt');fs.writeFileSync(b,'new');scan();
   const search=()=>ok('native-text-search','--data-dir',data,'--query','changed');
   assert.equal(search().hits.length,1);
-  const p=spawnSync(bin,['native-serve','--data-dir',data],{encoding:'utf8'});assert.notEqual(p.status,0);
+  const p=spawnSync(bin,['native-serve','--data-dir',data],{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });assert.notEqual(p.status,0);
   fs.unlinkSync(a);scan();assert.equal(get('legacy-a').document.missing,true);assert.equal(search().hits.length,0);
   fs.writeFileSync(a,'version two is changed');scan();assert.equal(get('legacy-a').document.missing,false);assert.equal(get('legacy-a').document.notes,'native note');
   const backup=path.join(base,'backup');ok('native-backup','--data-dir',data,'--backup',backup);const restored=path.join(base,'restored');ok('native-restore','--backup',backup,'--output',restored);

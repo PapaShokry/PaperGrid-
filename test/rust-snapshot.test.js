@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
-const run = (...args) => spawnSync(bin, args, { encoding: 'utf8' });
+const run = (...args) => spawnSync(bin, args, { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
 const success = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
 function allFiles(dir, rel = '', out = {}) {
   for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {

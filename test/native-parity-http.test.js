@@ -22,7 +22,7 @@ test('Native service serves settings, schema, the document query, CSV export and
         summary: '', notes: '', tags: [], docType: 'Contract', size: 20, mtime: 1767312000, versions: [], rootId: 'r1' }
     ] }));
     const data = path.join(base, 'native');
-    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8' });
+    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
     assert.equal(imported.status, 0, imported.stderr);
     const root = path.join(base, 'watched');
     fs.mkdirSync(root);
@@ -130,7 +130,7 @@ test('Native service renames, moves, trashes and restores a document on disk and
     fs.mkdirSync(legacy);
     fs.writeFileSync(path.join(legacy, 'db.json'), JSON.stringify({ version: 1, documents: [] }));
     const data = path.join(base, 'native');
-    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8' });
+    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
     assert.equal(imported.status, 0, imported.stderr);
     const root = path.join(base, 'watched');
     fs.mkdirSync(root);

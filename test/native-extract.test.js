@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');const assert=require('node:assert/strict');const fs=require('fs');const os=require('os');const path=require('path');const crypto=require('crypto');const {spawnSync}=require('child_process');
 const bin=path.join(__dirname,'..','core','target','release',process.platform==='win32'?'pgcore.exe':'pgcore');
-const run=(...args)=>spawnSync(bin,args,{encoding:'utf8'});
+const run=(...args)=>spawnSync(bin,args,{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
 const ok=(...args)=>{const r=run(...args);assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
 test('Rust extracts bounded UTF-8 and UTF-16 Arabic text, hashes it and rejects stale/binary/unsupported files',()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-extract-'));

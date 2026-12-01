@@ -5,7 +5,7 @@ test('native SQLite stdio MCP initializes, searches Arabic metadata, reads versi
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-native-mcp-'));
  try{
   const source=path.join(base,'legacy');fs.mkdirSync(source);fs.writeFileSync(path.join(source,'db.json'),JSON.stringify({version:1,documents:[{id:'a',name:'تقرير سنوي.txt',versions:[{n:1}]}]}));
-  const data=path.join(base,'native');const imported=spawnSync(bin,['native-import','--source',source,'--output',data],{encoding:'utf8'});assert.equal(imported.status,0,imported.stderr);
+  const data=path.join(base,'native');const imported=spawnSync(bin,['native-import','--source',source,'--output',data],{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });assert.equal(imported.status,0,imported.stderr);
   const messages=[
    {jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-03-26'}},
    {jsonrpc:'2.0',method:'notifications/initialized'},

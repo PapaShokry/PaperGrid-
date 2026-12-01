@@ -20,7 +20,7 @@ function fixture() {
   fs.writeFileSync(file, JSON.stringify(db));
   return { dir, db, file, before: fs.readFileSync(file) };
 }
-const cli = (f, args) => spawnSync(bin, [...args, '--data-dir', f.dir], { encoding: 'utf8' });
+const cli = (f, args) => spawnSync(bin, [...args, '--data-dir', f.dir], { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
 
 test('Rust reads legacy metadata without changing it; Arabic search and modelled cloud entries work', () => {
   const f = fixture();

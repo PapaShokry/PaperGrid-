@@ -16,7 +16,7 @@ test('Native service serves the bootstrap payload, the watched folders, a scan a
     fs.mkdirSync(legacy);
     fs.writeFileSync(path.join(legacy, 'db.json'), JSON.stringify({ version: 1, documents: [] }));
     const data = path.join(base, 'native');
-    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8' });
+    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
     assert.equal(imported.status, 0, imported.stderr);
     const root = path.join(base, 'watched');
     fs.mkdirSync(root);

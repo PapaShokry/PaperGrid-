@@ -6,7 +6,7 @@ const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
-const run = (...args) => spawnSync(bin, args, { encoding: 'utf8' });
+const run = (...args) => spawnSync(bin, args, { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
 const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
 test('Rust metadata edits are transactional, revision checked, audited and survive backup/restore', () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-edit-'));

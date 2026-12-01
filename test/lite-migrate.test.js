@@ -99,7 +99,7 @@ test('a damaged backup is rejected and never restored', async () => {
 
 test('--lite-prepare CLI works on a fresh data folder', () => {
   const d = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pglite2-')), 'x');
-  const p = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', 'main.js'), '--lite-prepare', '--data-dir', d], { encoding: 'utf8', timeout: 120000 });
+  const p = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', 'main.js'), '--lite-prepare', '--data-dir', d], { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
   assert.strictEqual(p.status, 0, p.stderr);
   assert.strictEqual(JSON.parse(p.stdout).status, 'fresh');
 });

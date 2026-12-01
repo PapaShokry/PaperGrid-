@@ -5,7 +5,7 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-native-http-'));let child;
  try{
   const legacy=path.join(base,'legacy');fs.mkdirSync(legacy);fs.writeFileSync(path.join(legacy,'db.json'),JSON.stringify({version:1,documents:[{id:'a',name:'تقرير.txt',notes:'old',versions:[{n:1}]}]}));
-  const data=path.join(base,'native');const imported=spawnSync(bin,['native-import','--source',legacy,'--output',data],{encoding:'utf8'});assert.equal(imported.status,0,imported.stderr);
+  const data=path.join(base,'native');const imported=spawnSync(bin,['native-import','--source',legacy,'--output',data],{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });assert.equal(imported.status,0,imported.stderr);
   const root=path.join(base,'watched');fs.mkdirSync(root);
   const token=crypto.randomBytes(32).toString('hex');const tokenFile=path.join(base,'token');fs.writeFileSync(tokenFile,token);
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};

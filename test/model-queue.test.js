@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');const assert=require('node:assert/strict');const fs=require('fs');const os=require('os');const path=require('path');const http=require('http');const {spawn,spawnSync}=require('child_process');
 const bin=path.join(__dirname,'..','core','target','release',process.platform==='win32'?'pgcore.exe':'pgcore');
-const ok=(...args)=>{const r=spawnSync(bin,args,{encoding:'utf8'});assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
+const ok=(...args)=>{const r=spawnSync(bin,args,{ encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });assert.equal(r.status,0,r.stderr);return JSON.parse(r.stdout);};
 test('model queue CLI runs OCR, summary and embedding jobs one at a time against a local provider',async()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-queue-'));
  let active=0,maxActive=0;const seen=[];
@@ -30,7 +30,7 @@ test('model queue CLI runs OCR, summary and embedding jobs one at a time against
  }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true});}
 });
 
-const runChild=(args,ms=60000)=>new Promise((res,rej)=>{const p=spawn(bin,args);let o='',e='';const t=setTimeout(()=>{p.kill('SIGKILL');rej(new Error('child timed out: '+args[0]));},ms);p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('error',err=>{clearTimeout(t);rej(err);});p.on('close',code=>{clearTimeout(t);res({code,o,e});});});
+const runChild=(args,ms=60000)=>new Promise((res,rej)=>{const p=spawn(bin,args,{timeout:120000,killSignal:'SIGKILL'});let o='',e='';const t=setTimeout(()=>{p.kill('SIGKILL');rej(new Error('child timed out: '+args[0]));},ms);p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('error',err=>{clearTimeout(t);rej(err);});p.on('close',code=>{clearTimeout(t);res({code,o,e});});});
 const okAsync=async(...args)=>{const r=await runChild(args);assert.equal(r.code,0,r.e);return JSON.parse(r.o);};
 test('queue results are applied to the native library through Storage and refused after the document changes',async()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-queue-apply-'));

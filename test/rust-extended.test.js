@@ -9,7 +9,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
-const run = (...args) => spawnSync(bin, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+const run = (...args) => spawnSync(bin, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120000, killSignal: 'SIGKILL' });
 const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); return r.stdout.trim() ? JSON.parse(r.stdout) : null; };
 const fail = (...args) => { const r = run(...args); assert.notEqual(r.status, 0, 'expected failure: ' + args.join(' ')); return r; };
 
@@ -175,7 +175,7 @@ test('Large library: 5,000-file scan and 5,000-document import stay fast and sma
       const t3 = Date.now();
       const status = ok('native-status', '--data-dir', data);
       console.log('native-status over 5000 docs: ' + (Date.now() - t3) + 'ms');
-      assert.equal(status.documents, N);
+      assert.equal(status.documents, 2 * N, 'imported documents plus scanned live documents');
       assert.ok(Date.now() - t3 < 30000, 'native-status too slow');
       // Extract 300 files, then time full-text search latency.
       const t4 = Date.now();
