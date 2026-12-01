@@ -227,6 +227,8 @@ fn valid_id(s: &str) -> bool { (6..=200).contains(&s.len()) && s.bytes().all(|b|
 
 fn set_status(dir: &Path, result: &Result<Value, E>) {
     let mut st = load_state(dir);
+    // Only a connected account has a state file: a failed attempt must not make the app look connected.
+    if st["refresh"].as_str().unwrap_or("").is_empty() { return; }
     match result {
         Ok(_) => { st["lastBackupAt"] = json!(now_iso()); st["lastError"] = Value::Null; }
         Err((_, m)) => { st["lastError"] = json!(short(m)); }
