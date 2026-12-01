@@ -17,10 +17,13 @@ fn reparse(m:&fs::Metadata)->bool{
 pub fn inventory(roots:&[PathBuf], excluded:&Path)->R<Vec<Value>>{
     let mut files=Vec::new();let mut dirs=HashSet::new();let mut seen=HashSet::new();
     let mut stack=Vec::new();
+    // Paths are built without the Windows extended prefix, so compare against the same spelling.
+    let excluded_shown=PathBuf::from(crate::storage::strip_extended(&excluded.to_string_lossy()));
+    let excluded=excluded_shown.as_path();
     for root in roots {
         let m=fs::symlink_metadata(root)?;
         if !m.is_dir() || m.file_type().is_symlink() || reparse(&m) || cloud(&m){return Err(err("scan root must be a local non-reparse directory"));}
-        let root=root.canonicalize()?;
+        let root=PathBuf::from(crate::storage::strip_extended(&root.canonicalize()?.to_string_lossy()));
         if root.starts_with(excluded){return Err(err("native data directory cannot be a scan root"));}
         stack.push(root);
     }

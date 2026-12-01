@@ -7,6 +7,15 @@ use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn error(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s).into() }
+/// Remove the Windows extended-length prefix (`\\?\` and `\\?\UNC\`) so a path is shown and stored
+/// the way a user writes it. Identity comparisons use `path_key`, which strips it as well.
+pub fn strip_extended(text:&str)->String {
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest)=>format!(r"\\{rest}"),
+        None=>text.strip_prefix(r"\\?\").or_else(||text.strip_prefix("//?/")).unwrap_or(text).to_string()
+    }
+}
+
 /// The one identity a file has, whatever path the caller or the OS handed us: resolved when the
 /// path exists, separators normalised, the Windows extended prefix removed and case folded there.
 pub fn path_key(path:&Path)->String {
@@ -18,7 +27,7 @@ pub fn path_key(path:&Path)->String {
 /// canonical root. Cheap enough for a 5,000-file walk.
 pub fn path_key_lexical(path:&Path)->String {
     let mut parts:Vec<String>=Vec::new();
-    for part in path.to_string_lossy().replace('\\',"/").split('/') {
+    for part in strip_extended(&path.to_string_lossy()).replace('\\',"/").split('/') {
         match part {
             "" | "." => {},
             ".." => { parts.pop(); },
@@ -66,7 +75,7 @@ impl Storage {
             std::env::current_dir().map(|cwd|cwd.join(path)).unwrap_or_else(|_|path.to_path_buf())
         };
         let text=resolved.to_string_lossy().to_string();
-        match text.strip_prefix(r"\\?\UNC\"){Some(rest)=>format!(r"\\{rest}"),None=>text.trim_start_matches(r"\\?\").to_string()}
+        strip_extended(&text)
     }
     pub fn add_root(&mut self,path:&Path,label:Option<&str>)->R<Value>{
         let canonical=path.canonicalize()?;if !canonical.is_dir(){return Err(error("root must be an existing directory"));}
@@ -239,7 +248,8 @@ impl Storage {
         if fs::read(source.join("db.json"))? != bytes { return Err(error("source changed during import; transaction rolled back")); }
         if let Some(roots)=db["roots"].as_array(){for root in roots{
             if let (Some(id),Some(path))=(root["id"].as_str(),root["path"].as_str()){
-                tx.execute("INSERT OR IGNORE INTO roots(id,path_key,json) VALUES (?1,?2,?3)",params![id,path_key(Path::new(path)),root.to_string()])?;
+                let mut shown=root.clone();shown["path"]=json!(strip_extended(path));
+                tx.execute("INSERT OR IGNORE INTO roots(id,path_key,json) VALUES (?1,?2,?3)",params![id,path_key(Path::new(path)),shown.to_string()])?;
             }
         }}
         tx.commit()?;
@@ -317,7 +327,7 @@ impl Storage {
         let mut present=std::collections::HashSet::new();
         let imported:Option<String>=tx.query_row("SELECT value FROM meta WHERE key='legacy_json'",[],|r|r.get(0)).ok();
         let imported:Value=imported.and_then(|raw|serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
-        let canonical_roots:Vec<PathBuf>=roots.iter().filter_map(|r|r.canonicalize().ok()).collect();
+        let canonical_roots:Vec<PathBuf>=roots.iter().filter_map(|r|r.canonicalize().ok()).map(|r|PathBuf::from(strip_extended(&r.to_string_lossy()))).collect();
         // Imported records that carry a relative path but no absolute one can still be the same
         // document as a scanned file: adopt them instead of creating a second record for it.
         let mut adoptable:std::collections::HashMap<(String,String),Vec<String>>=std::collections::HashMap::new();
@@ -787,6 +797,29 @@ mod library_ops_tests {
         assert_eq!(rebuilt["reindexed"],serde_json::json!(1));
         assert_eq!(store.text_search("invoice",10).unwrap()["hits"].as_array().unwrap().len(),1,"search still works after the rebuild");
         assert_eq!(store.text_search("amount 250",10).unwrap()["hits"].as_array().unwrap().len(),1);
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod extended_prefix_tests {
+    use super::*;
+    #[test]
+    fn extended_prefixes_are_stripped_for_display_and_identity_agrees() {
+        assert_eq!(strip_extended(r"\\?\C:\Users\a\watched"),r"C:\Users\a\watched");
+        assert_eq!(strip_extended(r"\\?\UNC\server\share\x"),r"\\server\share\x");
+        assert_eq!(strip_extended("//?/C:/a"),"C:/a");
+        assert_eq!(strip_extended("/plain/path"),"/plain/path");
+        assert_eq!(path_key_lexical(Path::new(r"\\?\C:\Users\a")),path_key_lexical(Path::new(r"C:\Users\a")));
+    }
+    #[test]
+    fn import_shows_a_prefixed_legacy_root_without_the_prefix() {
+        let base=std::env::temp_dir().join(format!("pg-prefix-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),serde_json::json!({"version":1,"roots":[{"id":"r1","path":r"\\?\C:\Users\a\watched"}],"documents":[]}).to_string()).unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&source).unwrap();
+        assert_eq!(store.roots().unwrap()[0]["path"],serde_json::json!(r"C:\Users\a\watched"));
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
