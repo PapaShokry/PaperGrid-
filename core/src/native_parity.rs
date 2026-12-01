@@ -160,7 +160,7 @@ impl Parity {
         // The UI asks whether a Drive secret is saved and whether the account is connected, and it
         // never receives the refresh token itself.
         let drive_secret = present["drive.clientSecret"].as_bool().unwrap_or(false);
-        let drive_connected = !settings["drive"]["refreshToken"].as_str().unwrap_or("").is_empty();
+        let drive_connected = !settings["drive"]["refreshToken"].as_str().unwrap_or("").is_empty() || self.dir.join("drive-auth.json").is_file();
         settings["drive"]["refreshToken"] = json!("");
         settings["drive"]["secretSet"] = json!(drive_secret);
         settings["drive"]["connected"] = json!(drive_connected);
@@ -251,6 +251,7 @@ impl Parity {
             else { Self::apply_top(&mut working, key, value)?; }
         }
         settings = working;
+        if patch["drive"]["disconnect"] == true { let _ = std::fs::remove_file(self.dir.join("drive-auth.json")); }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE parity_settings SET json = ?1, revision = revision + 1 WHERE id = 1", params![settings.to_string()])?;
         tx.commit()?;

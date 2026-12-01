@@ -42,8 +42,11 @@ test('native ops routes: local backup, restore, agent token, debug log and diagn
     const dl = await fetch(url + '/api/backup/download', { headers: { Authorization: 'Bearer ' + token } });
     assert.equal(dl.status, 200); assert.match(dl.headers.get('content-disposition'), /papergrid-backup-.*\.json\.gz/);
     assert.equal(JSON.parse(zlib.gunzipSync(Buffer.from(await dl.arrayBuffer()))).format, 'papergrid-backup');
-    // Drive is honestly unavailable
-    assert.equal((await j('POST', '/api/backup/drive')).status, 501);
+    // Drive: not connected yet, says so
+    assert.equal((await j('POST', '/api/backup/drive')).status, 400);
+    assert.equal((await j('POST', '/api/drive/auth-url')).status, 400);
+    // the sign-in redirect is open to the browser but only with a live one-time state
+    { const r = await fetch(url + '/api/drive/callback?code=x&state=nope'); assert.equal(r.status, 400); assert.match(await r.text(), /expired|already used/); }
     // agent access
     let st = (await j('GET', '/api/agent/status')).body; assert.equal(st.hasToken, false); assert.equal(st.enabled, false);
     assert.equal((await j('POST', '/api/agent/config', { enabled: true })).status, 400);

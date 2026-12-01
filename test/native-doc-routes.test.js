@@ -145,7 +145,7 @@ test('Native ops and model routes: backup roundtrip, agent and debug surfaces, p
     const refused = await fetch(url + '/api/backup/restore-local', { method: 'POST', headers: f.headers, body: JSON.stringify({ path: notBackup }) });
     assert.equal(refused.status, 400, 'a file that is not a PaperGrid backup is refused');
     assert.match((await refused.json()).error, /not a PaperGrid backup/i);
-    assert.equal((await fetch(url + '/api/drive/auth-url', { method: 'POST', headers: f.headers, body: '{}' })).status, 501, 'Drive backup says it is unavailable instead of failing silently');
+    assert.equal((await fetch(url + '/api/drive/auth-url', { method: 'POST', headers: f.headers, body: '{}' })).status, 400, 'Drive says the client id and secret are missing instead of failing silently');
 
     const agent = await (await fetch(url + '/api/agent/status', { headers: f.headers })).json();
     assert.equal(agent.hasToken, false, 'no token is reported before one is made');

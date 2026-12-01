@@ -258,6 +258,20 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let _=lib.log(ev,200);
             continue;
         }
+        // Google's redirect after sign-in is a plain browser navigation and cannot carry the service token: the one-time state is its credential.
+        if req.method()==&Method::Get && path=="/api/drive/callback" && host_ok && !origin {
+            let (code,html)=if allow_write{crate::native_drive::callback(lib.dir(),&params)}else{(403,"<!doctype html><meta charset=\"utf-8\"><p>Write access is disabled.".to_string())};
+            if code==200{hub.broadcast("drive",&json!({"connected":true}));}
+            let response=Response::from_string(html).with_status_code(StatusCode(code))
+                .with_header(Header::from_bytes("Content-Type","text/html; charset=utf-8").unwrap())
+                .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())
+                .with_header(Header::from_bytes("Referrer-Policy","no-referrer").unwrap())
+                .with_header(Header::from_bytes("X-Content-Type-Options","nosniff").unwrap())
+                .with_header(Header::from_bytes("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'").unwrap());
+            let _=req.respond(response);
+            let _=lib.log("drive-callback",code);
+            continue;
+        }
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}

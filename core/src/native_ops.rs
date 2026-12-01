@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub enum Out { Json(Value), Text(String, String), Bytes(String, Vec<u8>, Option<String>) }
 pub struct Ctx<'a> { pub lib: &'a mut Storage, pub parity: &'a mut Parity, pub roots: &'a [PathBuf], pub port: u16 }
 
-const BACKUP_LIMIT: usize = 300 * 1024 * 1024;
+pub(crate) const BACKUP_LIMIT: usize = 300 * 1024 * 1024;
 const FORMAT: &str = "papergrid-backup";
 
 pub fn is_ops_path(p: &str) -> bool {
@@ -131,20 +131,20 @@ fn new_token() -> Result<String, String> {
 }
 
 // ---------- backup bundle ----------
-fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
     e.write_all(data)?; e.finish()
 }
-fn gunzip_or_raw(buf: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn gunzip_or_raw(buf: &[u8]) -> std::io::Result<Vec<u8>> {
     if buf.len() > 2 && buf[0] == 0x1f && buf[1] == 0x8b {
         let mut out = Vec::new();
         flate2::read::GzDecoder::new(buf).take(BACKUP_LIMIT as u64 * 4).read_to_end(&mut out)?;
         Ok(out)
     } else { Ok(buf.to_vec()) }
 }
-fn file_name() -> String { format!("papergrid-backup-{}.json.gz", now_iso()[..19].replace(':', "-")) }
+pub(crate) fn file_name() -> String { format!("papergrid-backup-{}.json.gz", now_iso()[..19].replace(':', "-")) }
 
-fn build_bundle(c: &Ctx, include_text: bool) -> Result<Value, String> {
+pub(crate) fn build_bundle(c: &Ctx, include_text: bool) -> Result<Value, String> {
     let s = c.parity.settings().map_err(|e| e.to_string())?;
     let reg = c.parity.registries().map_err(|e| e.to_string())?;
     let fields = c.parity.fields().map_err(|e| e.to_string())?;
@@ -322,7 +322,7 @@ pub fn handle(c: &mut Ctx, method: &str, path: &str, q: &[(String, String)], bod
         }
         ("POST", "/api/backup/restore") => restore_buf(c, &dir, body, param("mode").unwrap_or("all")),
         ("POST", "/api/backup/drive") | ("GET", "/api/backup/drive/list") | ("POST", "/api/backup/restore-drive") | ("POST", "/api/drive/auth-url") =>
-            err(501, "Google Drive backup is not available in the native build yet. Use a local backup folder; Google Drive for desktop can sync that folder."),
+            crate::native_drive::handle(c, method, path, body).unwrap_or_else(|| err(404, "not found")),
         ("POST", "/api/pick-folder") => ok(json!({"path": Value::Null, "unsupported": true})),
         ("GET", "/api/agent/status") => ok(agent_status(&dir)),
         ("GET", "/api/agent/log") => ok(json!({"entries": read_audit(&dir, 200)})),
@@ -388,7 +388,7 @@ pub fn handle(c: &mut Ctx, method: &str, path: &str, q: &[(String, String)], bod
     }
 }
 
-fn restore_buf(c: &mut Ctx, dir: &Path, buf: &[u8], mode: &str) -> (u16, Out) {
+pub(crate) fn restore_buf(c: &mut Ctx, dir: &Path, buf: &[u8], mode: &str) -> (u16, Out) {
     let raw = match gunzip_or_raw(buf) { Ok(r) => r, Err(_) => return err(400, "That file is not a PaperGrid backup") };
     let bundle: Value = match serde_json::from_slice(&raw) { Ok(v) => v, Err(_) => return err(400, "That file is not a PaperGrid backup") };
     if bundle["format"] != FORMAT { return err(400, "That file is not a PaperGrid backup"); }
