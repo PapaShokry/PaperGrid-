@@ -166,10 +166,19 @@ impl Storage {
     pub fn purge_missing(&mut self)->R<Value>{
         let tx=self.conn.transaction()?;
         let ids:Vec<String>={
-            let mut stmt=tx.prepare("SELECT id FROM live_documents WHERE json_extract(json,'$.missing')=1 AND COALESCE(json_extract(json,'$.trashed'),0)!=1")?;
-            let mut mapped=stmt.query_map([],|r|r.get(0))?;
+            let mut stmt=tx.prepare("SELECT id,json,revision FROM live_documents WHERE json_extract(json,'$.missing')=1 AND COALESCE(json_extract(json,'$.trashed'),0)!=1")?;
+            let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+            drop(stmt);
             let mut out=Vec::new();
-            for row in &mut mapped { out.push(row?); }
+            for (id,raw,rev) in rows {
+                // Re-verify against the disk with the OS itself, so a path written in another form
+                // (separators, case, short names) can never get a present file forgotten.
+                let mut doc:Value=serde_json::from_str(&raw)?;
+                if doc["path"].as_str().map(|p|Path::new(p).exists()).unwrap_or(false) {
+                    doc["missing"]=json!(false);
+                    tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
+                } else { out.push(id); }
+            }
             out
         };
         let removed=ids.len() as u64;
@@ -431,7 +440,8 @@ impl Storage {
             // Root-set scans only mark files under this scan's roots as missing.
             let under=doc["path"].as_str().map(|p|roots.iter().any(|r|{let root=path_key(r);let p=path_key(Path::new(p));p==root||p.starts_with(&(root.trim_end_matches('/').to_string()+"/"))})).unwrap_or(false);
             // A document in the PaperGrid trash is not missing: its file moved on purpose and restore needs it.
-            if under && doc["missing"]!=true && doc["trashed"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
+            let on_disk=doc["path"].as_str().map(|p|Path::new(p).exists()).unwrap_or(false);
+            if under && !on_disk && doc["missing"]!=true && doc["trashed"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
         }
         // Cached extracted text is valid only for unchanged, present inventory metadata.
         let stale:Vec<String>={
@@ -918,6 +928,34 @@ mod trash_survival_tests {
         assert_ne!(store.document(&id).unwrap()["document"]["missing"],serde_json::json!(true),"a scan must not flag a trashed file as missing");
         assert_eq!(store.purge_missing().unwrap()["removed"],serde_json::json!(0));
         assert!(store.document(&id).is_ok(),"the trashed record is still there to restore");
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_present_file_is_never_forgotten_even_if_flagged_missing_under_another_path_form() {
+        let base=std::env::temp_dir().join(format!("pg-renamesurv-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),r#"{"version":1,"documents":[]}"#).unwrap();
+        let root=base.join("lib");fs::create_dir(&root).unwrap();fs::write(root.join("a.txt"),"alpha").unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&source).unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        let doc=store.search("",0,10).unwrap();
+        let id=doc["documents"][0]["document"]["id"].as_str().unwrap().to_string();
+        let rev=doc["documents"][0]["revision"].as_u64().unwrap();
+        fs::rename(root.join("a.txt"),root.join("B.txt")).unwrap();
+        // The record is relocated with an odd path form: backslashes and a different case in the folder.
+        let odd=format!("{}\\B.txt",root.to_string_lossy().to_uppercase());
+        let odd=if cfg!(windows){odd}else{root.join("B.txt").to_string_lossy().to_string()};
+        store.relocate(&id,&serde_json::json!({"path":odd,"name":"B.txt"}),rev).unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        // Force the worst case: flag it missing, as a path-form mismatch would.
+        let cur=store.document(&id).unwrap();
+        store.relocate(&id,&serde_json::json!({"missing":true,"path":cur["document"]["path"]}),cur["revision"].as_u64().unwrap()).unwrap();
+        let purged=store.purge_missing().unwrap();
+        assert_eq!(purged["removed"],serde_json::json!(0),"a file that exists is never purged");
+        assert!(store.document(&id).is_ok());
+        assert_ne!(store.document(&id).unwrap()["document"]["missing"],serde_json::json!(true));
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
