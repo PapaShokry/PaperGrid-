@@ -47,6 +47,10 @@ async function loadDocs() {
 function renderFilterbar() {
   const bar = $('#filterbar');
   const parts = [];
+  if (state.clip && state.clip.ids.length) {
+    parts.push('<span class="filter-chip clip-chip"><b>' + state.clip.ids.length + ' ' + (state.clip.mode === 'cut' ? 'cut' : 'copied') + '</b>' +
+      '<button data-paste title="Ctrl+V">Paste here</button><button data-clipclear title="Forget it">\u00d7</button></span>');
+  }
   if (state.selected.size) {
     parts.push('<span class="filter-chip" style="border-color:var(--accent);color:var(--accent-text);background:var(--accent-soft)"><b>' + state.selected.size + ' selected</b></span>');
     parts.push('<button class="filter-add" data-bulk="tag">Tag</button>');
@@ -54,6 +58,10 @@ function renderFilterbar() {
     parts.push('<button class="filter-add" data-bulk="type">Doc type</button>');
     parts.push('<button class="filter-add" data-bulk="ocr">Run OCR</button>');
     parts.push('<button class="filter-add" data-bulk="summarize">Summarise</button>');
+    parts.push('<button class="filter-add" data-bulk="cut" title="Ctrl+X">Cut</button>');
+    parts.push('<button class="filter-add" data-bulk="copy" title="Ctrl+C">Copy</button>');
+    parts.push('<button class="filter-add" data-bulk="moveto">Move to\u2026</button>');
+    parts.push('<button class="filter-add" data-bulk="copyto">Copy to\u2026</button>');
     parts.push('<button class="filter-add" data-bulk="rename">Rename by schema</button>');
     parts.push('<button class="filter-add" data-bulk="rules">Apply rules</button>');
     parts.push('<button class="filter-add" data-bulk="trash" style="color:var(--red)">Trash</button>');
@@ -208,7 +216,8 @@ function renderTable() {
       }
     }
     const selected = state.selected.has(doc.id);
-    rows.push('<tr data-id="' + doc.id + '" class="' + (selected ? 'selected' : '') + (doc.missing ? ' missing' : '') + '">' +
+    const isCut = state.clip && state.clip.mode === 'cut' && state.clip.ids.includes(doc.id);
+    rows.push('<tr data-id="' + doc.id + '" draggable="true" class="' + (selected ? 'selected' : '') + (doc.missing ? ' missing' : '') + (isCut ? ' is-cut' : '') + '">' +
       '<td class="col-check"><div class="cell-inner"><input type="checkbox" class="row-check" ' + (selected ? 'checked' : '') + '></div></td>' +
       fields.map((f) => '<td class="cell" data-field="' + esc(f.id) + '"><div class="cell-inner">' + cellHtml(doc, f) + '</div></td>').join('') +
       '</tr>');

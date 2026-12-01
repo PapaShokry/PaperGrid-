@@ -8,6 +8,8 @@ function bindChrome() {
   bindSearch();
   bindToolbar();
   bindKeyboard();
+  bindTransfers();
+  bindFolderTreeKeys();
 }
 
 /** Sidebar clicks: primary navigation, saved views, tags, correspondents, types and folders. */
@@ -53,9 +55,10 @@ function bindSidebarClicks() {
   $('#folderTree').addEventListener('click', (e) => {
     const caret = e.target.closest('[data-toggle]');
     if (caret) {
-      const set = state.folderOpen || (state.folderOpen = new Set());
+      const set = loadFolderOpen();
       const p = caret.dataset.toggle;
       if (set.has(p)) set.delete(p); else set.add(p);
+      saveFolderOpen();
       renderFolderTree();
       e.stopPropagation();
       return;
