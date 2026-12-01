@@ -15,6 +15,7 @@ mod native_query;
 mod native_boot;
 mod native_apps;
 mod native_webhooks;
+mod native_naming;
 mod native_system;
 mod native_docs;
 mod native_files;
