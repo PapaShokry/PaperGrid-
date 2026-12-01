@@ -692,6 +692,9 @@ mod tests{
   let (dir,_lib)=store();
   let inner=dir.join("work");std::fs::create_dir_all(inner.join("sub")).unwrap();
   let roots=vec![dir.clone(),inner.clone()];
+  // A file that exists resolves through its own canonical form; the missing-file cases below
+  // exercise the ancestor fallback.
+  std::fs::write(inner.join("sub").join("report.pdf"),"x").unwrap();
   let hit=root_of(&roots,inner.join("sub/report.pdf").to_str().unwrap()).expect("a root owns the file");
   assert_eq!(hit,inner,"the longest matching root wins");
   assert!(root_of(&roots,dir.join("elsewhere/report.pdf").to_str().unwrap()).is_some());

@@ -107,6 +107,75 @@ impl Storage {
         let (bytes,sha):(Vec<u8>,String)=self.conn.query_row("SELECT bytes,sha256 FROM content_versions WHERE id=?1 AND n=?2",params![id,n],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if digest(&bytes)!=sha{return Err(error("stored version hash mismatch"));}Ok(bytes)
     }
+    /// The extracted text of one document, when extraction has run for its file. Missing files,
+    /// documents never extracted and cloud placeholders all return None; a caller never gets an error.
+    pub fn read_text(&self,id:&str)->R<Option<String>>{
+        let Ok(doc)=self.document(id) else {return Ok(None)};
+        let Some(path)=doc["document"]["path"].as_str().filter(|p|!p.is_empty()) else {return Ok(None)};
+        let key=path_key_lexical(Path::new(path));
+        let raw:Option<String>=self.conn.query_row("SELECT json FROM extracted WHERE key=?1",[&key],|r|r.get(0)).ok();
+        Ok(raw.and_then(|raw|serde_json::from_str::<Value>(&raw).ok()).and_then(|j|j["text"].as_str().map(str::to_string)))
+    }
+    /// Forget every record whose file has left the watched folders, matching the old engine's
+    /// purge: live row, edits, versions, history and the leftover inventory, extraction and search
+    /// rows go; an imported record for the same document goes too, and the imported snapshot is
+    /// amended and re-digested so the integrity check reflects the purge the user asked for.
+    pub fn purge_missing(&mut self)->R<Value>{
+        let tx=self.conn.transaction()?;
+        let ids:Vec<String>={
+            let mut stmt=tx.prepare("SELECT id FROM live_documents WHERE json_extract(json,'$.missing')=1")?;
+            let mut mapped=stmt.query_map([],|r|r.get(0))?;
+            let mut out=Vec::new();
+            for row in &mut mapped { out.push(row?); }
+            out
+        };
+        let removed=ids.len() as u64;
+        let stale_inventory:u64=tx.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
+        for id in &ids {
+            tx.execute("DELETE FROM edit_history WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM edits WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM content_versions WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM live_documents WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM documents WHERE id=?1",[id])?;
+        }
+        tx.execute("DELETE FROM extracted WHERE key IN (SELECT key FROM inventory WHERE missing=1)",[])?;
+        tx.execute("DELETE FROM text_search WHERE key IN (SELECT key FROM inventory WHERE missing=1)",[])?;
+        tx.execute("DELETE FROM inventory WHERE missing=1",[])?;
+        let legacy:Option<String>=tx.query_row("SELECT value FROM meta WHERE key='legacy_json'",[],|r|r.get(0)).ok();
+        if let Some(raw)=legacy {
+            if let Ok(mut db)=serde_json::from_str::<Value>(&raw) {
+                if let Some(docs)=db["documents"].as_array_mut() {
+                    docs.retain(|d| !ids.contains(&d["id"].as_str().unwrap_or("").to_string()));
+                    let raw=db.to_string();
+                    tx.execute("UPDATE meta SET value=?1 WHERE key='legacy_json'",[&raw])?;
+                    tx.execute("UPDATE meta SET value=?1 WHERE key='source_sha256'",[digest(raw.as_bytes())])?;
+                }
+            }
+        }
+        tx.commit()?;
+        self.verify()?;
+        Ok(json!({"removed":removed,"inventoryRemoved":stale_inventory,"verified":true}))
+    }
+    /// Rebuild the full-text index from the extracted text already on disk. Cheap enough to run
+    /// after a repair: it never re-reads a source file.
+    pub fn rebuild_index(&mut self)->R<Value>{
+        let tx=self.conn.transaction()?;
+        tx.execute("DELETE FROM text_search",[])?;
+        let rows:Vec<(String,String,String)>={
+            let mut stmt=tx.prepare("SELECT e.key, json_extract(i.json,'$.path'), json_extract(e.json,'$.text') FROM extracted e JOIN inventory i ON i.key=e.key WHERE i.missing=0")?;
+            let mut mapped=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let mut out=Vec::new();
+            for row in &mut mapped { out.push(row?); }
+            out
+        };
+        for (key,path,text) in &rows {
+            tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![key,path,crate::norm::normalize(text)])?;
+        }
+        let reindexed=rows.len();
+        tx.commit()?;
+        self.verify()?;
+        Ok(json!({"reindexed":reindexed,"verified":true}))
+    }
     pub fn dir(&self)->&Path{&self.dir}
     pub fn relocate(&mut self,id:&str,meta:&Value,expected_revision:u64)->R<Value>{
         let current=self.document(id)?;
@@ -465,6 +534,11 @@ impl Storage {
                 "amount" => { if !value.is_number() && !value.is_null() { return Err(error("amount must be a number or null")); } },
                 "tags" => { if !value.as_array().map(|v| v.iter().all(Value::is_string)).unwrap_or(false) { return Err(error("tags must be an array of string IDs")); } },
                 "custom" => { if !value.is_object() { return Err(error("custom must be an object")); } },
+                // Reminder dates a user set on the document, and the ones they acknowledged.
+                "reminders" => { if !value.as_array().map(|v| v.iter().all(Value::is_string)).unwrap_or(false) { return Err(error("reminders must be an array of ISO date strings")); } },
+                "remindersAck" => { if !value.as_object().map(|o| o.values().all(Value::is_string)).unwrap_or(false) { return Err(error("remindersAck maps reminder keys to ISO date strings")); } },
+                // A suggestion the model queued for this document; accepting or dismissing clears it.
+                "suggest" => { if !value.is_object() && !value.is_null() { return Err(error("suggest must be an object or null")); } },
                 _ => return Err(error("field is not editable; file identity, content versions and paths are protected"))
             }
         }
@@ -632,6 +706,77 @@ mod adoption_tests {
         let status=store.status().unwrap();
         assert_eq!(status["documents"],serde_json::json!(1),"one document, not a duplicate");
         assert_eq!(status["unlinkedImported"],serde_json::json!(0));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod library_ops_tests {
+    use super::*;
+    fn seeded_library() -> (std::path::PathBuf,std::path::PathBuf,Storage,String) {
+        let base=std::env::temp_dir().join(format!("pg-libops-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let root=base.join("files");fs::create_dir(&root).unwrap();
+        fs::write(root.join("invoice.txt"),"invoice amount 250").unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),serde_json::json!({"version":1,
+            "roots":[{"id":"r1","path":root.to_string_lossy()}],
+            "documents":[{"id":"d1","name":"invoice.txt","path":root.join("invoice.txt").to_string_lossy(),"rootId":"r1","versions":[]}]}).to_string()).unwrap();
+        let data=base.join("native");let mut store=Storage::open(&data,true).unwrap();store.import(&source).unwrap();
+        let scanned=store.scan(&[root.clone()]).unwrap();
+        assert_eq!(scanned["added"],serde_json::json!(1));
+        (base,root,store,"d1".to_string())
+    }
+
+    #[test]
+    fn reminders_and_suggestions_are_editable_with_their_shapes_checked() {
+        let (base,_root,mut store,id)=seeded_library();
+        let doc=store.edit_current(&id,&serde_json::json!({"reminders":["2026-12-25"],"remindersAck":{"2026-12-25":"2026-12-20"},"suggest":{"docType":"Invoice"}})).unwrap();
+        assert_eq!(doc["document"]["reminders"],serde_json::json!(["2026-12-25"]));
+        assert_eq!(doc["document"]["suggest"]["docType"],serde_json::json!("Invoice"));
+        assert!(store.edit_current(&id,&serde_json::json!({"reminders":"soon"})).is_err());
+        assert!(store.edit_current(&id,&serde_json::json!({"remindersAck":["2026-12-25"]})).is_err());
+        assert!(store.edit_current(&id,&serde_json::json!({"suggest":"dismiss"})).is_err());
+        let doc=store.edit_current(&id,&serde_json::json!({"suggest":null})).unwrap();
+        assert_eq!(doc["document"]["suggest"],serde_json::json!(null),"dismissing clears the suggestion");
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn read_text_serves_only_what_extraction_stored() {
+        let (base,root,mut store,id)=seeded_library();
+        assert_eq!(store.read_text(&id).unwrap(),None,"nothing extracted yet");
+        store.extract(&root.join("invoice.txt")).unwrap();
+        assert_eq!(store.read_text(&id).unwrap().as_deref(),Some("invoice amount 250"));
+        assert_eq!(store.read_text("ghost").unwrap(),None,"an unknown id answers None, not an error");
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn purge_missing_forgets_left_files_and_rebuild_index_restores_search() {
+        let (base,root,mut store,id)=seeded_library();
+        store.extract(&root.join("invoice.txt")).unwrap();
+        fs::remove_file(root.join("invoice.txt")).unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        assert_eq!(store.document(&id).unwrap()["document"]["missing"],serde_json::json!(true));
+        let purged=store.purge_missing().unwrap();
+        assert_eq!(purged["removed"],serde_json::json!(1));
+        assert_eq!(purged["inventoryRemoved"],serde_json::json!(1));
+        assert!(store.document(&id).is_err(),"the left file's record is gone");
+        assert_eq!(store.inventory_list().unwrap()["total"],serde_json::json!(0));
+        assert_eq!(store.status().unwrap()["documents"],serde_json::json!(0));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn rebuild_index_recovers_full_text_search_from_the_stored_text() {
+        let (base,root,mut store,id)=seeded_library();
+        store.extract(&root.join("invoice.txt")).unwrap();
+        assert_eq!(store.text_search("invoice",10).unwrap()["hits"].as_array().unwrap().len(),1);
+        let rebuilt=store.rebuild_index().unwrap();
+        assert_eq!(rebuilt["reindexed"],serde_json::json!(1));
+        assert_eq!(store.text_search("invoice",10).unwrap()["hits"].as_array().unwrap().len(),1,"search still works after the rebuild");
+        assert_eq!(store.text_search("amount 250",10).unwrap()["hits"].as_array().unwrap().len(),1);
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
