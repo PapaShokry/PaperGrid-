@@ -2,7 +2,10 @@
 /** Document table, filters, sorting, cell editing and grouping. */
 
 // ---------------- data ----------------
+let loadSeq = 0;
 async function loadDocs() {
+  // A slower, older request must never overwrite the answer to what is typed now.
+  const seq = ++loadSeq;
   state.loading = true;
   renderStatus();
   const params = new URLSearchParams();
@@ -17,6 +20,7 @@ async function loadDocs() {
   state.renderCount = 80;
   try {
     const result = await api('/docs?' + params.toString());
+    if (seq !== loadSeq) return;
     state.docs = result.docs || [];
     state.total = result.total || 0;
     state.searchNote = result.note || null;
@@ -28,6 +32,7 @@ async function loadDocs() {
       if (fresh) state.openDoc = Object.assign({}, state.openDoc, fresh);
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     toast(err.message, 'error');
     state.docs = [];
     state.total = 0;
