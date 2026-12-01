@@ -30,6 +30,11 @@ const MAX_ATTEMPTS: u32 = 3;
 /// Longest the loop waits on one PDF during automatic extraction.
 const AUTO_PDF_WAIT_SECS: u64 = 15;
 
+/// Child-process limit for one automatic extraction (PAPERGRID_AUTO_EXTRACT_WAIT_SECS overrides it for tests).
+fn auto_wait_secs() -> u64 {
+    std::env::var("PAPERGRID_AUTO_EXTRACT_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(AUTO_PDF_WAIT_SECS).clamp(1, 120)
+}
+
 struct Item {
     path: String,
     size: u64,
@@ -81,11 +86,12 @@ pub struct Pending {
     /// path -> ((size, mtime), attempts): failures parked until the content changes again.
     attempts: HashMap<String, ((u64, u64), u32)>,
     last: Option<Instant>,
+    inflight: Option<(Item, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
 }
 
 impl Pending {
     pub fn new() -> Self {
-        Self { queue: VecDeque::new(), queued: HashSet::new(), attempts: HashMap::new(), last: None }
+        Self { queue: VecDeque::new(), queued: HashSet::new(), attempts: HashMap::new(), last: None, inflight: None }
     }
 
     /// Call after every successful scan. `files` is the scan's total file count, which feeds the
@@ -99,7 +105,7 @@ impl Pending {
             if self.queue.len() >= MAX_QUEUE {
                 break;
             }
-            if self.queued.contains(&item.path) {
+            if self.queued.contains(&item.path) || self.inflight.as_ref().map(|(i, _)| i.path == item.path).unwrap_or(false) {
                 continue;
             }
             let parked = self
@@ -115,22 +121,49 @@ impl Pending {
         }
     }
 
-    /// Extract at most one queued file, throttled to `MIN_INTERVAL` between files.
+    /// Advance extraction by at most one small step per loop pass. Plain text is read and committed
+    /// directly. PDF and Office files are parsed in a killable child process on a helper thread; the
+    /// loop only commits the finished result, so a bad file never blocks HTTP, the UI or the watcher.
     pub fn step(&mut self, lib: &mut crate::storage::Storage) {
+        if let Some((item, rx)) = self.inflight.take() {
+            match rx.try_recv() {
+                Ok(Ok(value)) => {
+                    crate::rich_extract::set_prepared(&item.path, value);
+                    let outcome = lib.extract(Path::new(&item.path));
+                    crate::rich_extract::clear_prepared();
+                    self.finish(lib, item, outcome.map(|_| ()));
+                }
+                Ok(Err(e)) => self.finish(lib, item, Err(e.into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.inflight = Some((item, rx)),
+                Err(_) => self.finish(lib, item, Err("extraction helper stopped".into())),
+            }
+            return;
+        }
         if self.queue.is_empty() || self.last.map(|t| t.elapsed() < MIN_INTERVAL).unwrap_or(false) {
             return;
         }
         let Some(item) = self.queue.pop_front() else { return };
         self.queued.remove(&item.path);
-        // Automatic extraction waits briefly on a PDF; a user-requested extract keeps the long limit.
-        crate::rich_extract::set_pdf_wait_secs(AUTO_PDF_WAIT_SECS);
+        let ext = Path::new(&item.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        let exe = std::env::current_exe().ok().filter(|e| e.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with("pgcore")).unwrap_or(false));
+        if let (true, Some(exe)) = (crate::rich_extract::supported(&ext), exe) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (path, secs) = (item.path.clone(), auto_wait_secs());
+            let spawned = std::thread::Builder::new().name("extract-child".into()).spawn(move || { let _ = tx.send(crate::rich_extract::extract_in_child(&exe, &path, secs).map_err(|e| e.to_string())); });
+            match spawned {
+                Ok(_) => self.inflight = Some((item, rx)),
+                Err(e) => self.finish(lib, item, Err(e.into())),
+            }
+            return;
+        }
         let outcome = lib.extract(Path::new(&item.path));
-        crate::rich_extract::set_pdf_wait_secs(90);
-        // Spacing is measured from the end of one extraction to the start of the next, so a slow
-        // file still leaves the loop quiet time before the next one begins.
+        self.finish(lib, item, outcome.map(|_| ()));
+    }
+
+    fn finish(&mut self, lib: &mut crate::storage::Storage, item: Item, outcome: Result<(), Box<dyn std::error::Error>>) {
         self.last = Some(Instant::now());
         match outcome {
-            Ok(_) => {
+            Ok(()) => {
                 self.attempts.remove(&item.path);
             }
             Err(e) => {
@@ -141,7 +174,9 @@ impl Pending {
                     *entry = ((item.size, item.mtime), 1);
                 }
                 // A timed-out file is parked at once: retrying would only start another runaway parse.
-                if e.to_string().contains("timed out") { if let Some(en) = self.attempts.get_mut(&item.path) { en.1 = MAX_ATTEMPTS; } }
+                if e.to_string().contains("timed out") {
+                    entry.1 = MAX_ATTEMPTS;
+                }
                 let _ = lib.log("extract-failed", 422);
                 eprintln!("Text extraction failed for {}: {e}", item.path);
             }
