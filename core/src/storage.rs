@@ -155,6 +155,9 @@ impl Storage {
         let missing:u64=tx.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
         // Merge inventory into live document identities, never rewriting the imported snapshot.
         let mut present=std::collections::HashSet::new();
+        let imported:Option<String>=tx.query_row("SELECT value FROM meta WHERE key='legacy_json'",[],|r|r.get(0)).ok();
+        let imported:Value=imported.and_then(|raw|serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
+        let canonical_roots:Vec<PathBuf>=roots.iter().filter_map(|r|r.canonicalize().ok()).collect();
         for file in &files {
             let path=file["path"].as_str().ok_or("missing inventory path")?;let key=path_key(Path::new(path));
             let existing=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)));
@@ -170,6 +173,18 @@ impl Storage {
             let before=doc.clone();
             for field in ["path","name","size","mtime","cloudOnly"] {doc[field]=file[field].clone();}
             doc["missing"]=json!(false);
+            let owning_root=canonical_roots.iter().filter(|r|Path::new(path).starts_with(r)).max_by_key(|r|r.components().count());
+            if let Some(root)=owning_root {
+                let root_key=path_key(&root);
+                let root_id=imported["roots"].as_array().and_then(|list|list.iter().find(|r|r["path"].as_str().map(|p|path_key(Path::new(p))==root_key).unwrap_or(false))).and_then(|r|r["id"].as_str()).map(str::to_string).unwrap_or_else(||format!("root_{:x}",Sha256::digest(root_key.as_bytes())));
+                doc["rootId"]=json!(root_id);
+                doc["relPath"]=json!(Path::new(path).strip_prefix(&root).unwrap_or(Path::new(path)).to_string_lossy().replace('\\',"/"));
+                doc["folder"]=json!(Path::new(doc["relPath"].as_str().unwrap_or("")).parent().map(|p|p.to_string_lossy().replace('\\',"/")).unwrap_or_default());
+            }
+            let ext=Path::new(path).extension().and_then(|s|s.to_str()).unwrap_or("").to_lowercase();
+            doc["ext"]=json!(ext);
+            let (kind,mime)=match ext.as_str(){"pdf"=>("pdf","application/pdf"),"docx"=>("word","application/vnd.openxmlformats-officedocument.wordprocessingml.document"),"xlsx"=>("sheet","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),"pptx"=>("slides","application/vnd.openxmlformats-officedocument.presentationml.presentation"),"png"=>("image","image/png"),"jpg"|"jpeg"=>("image","image/jpeg"),"txt"|"md"|"csv"|"json"|"xml"|"log"=>("text","text/plain"),_=>("other","application/octet-stream")};
+            doc["kind"]=json!(kind);doc["mime"]=json!(mime);
             let content_changed=before["size"]!=doc["size"]||before["mtime"]!=doc["mtime"]||before["cloudOnly"]!=doc["cloudOnly"];
             if content_changed {doc["sha256"]=Value::Null;doc["textLen"]=json!(0);doc["textSource"]=json!("pending");}
             let changed=before!=doc;
