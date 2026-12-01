@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
+const os = require('os');
+const path = require('path');
 const { skip, withUi, poll } = require('./helpers/ui-case');
 
 const AR_TEXT = '\u0647\u0630\u0627 \u062a\u0642\u0631\u064a\u0631 \u0627\u0644\u0645\u0628\u064a\u0639\u0627\u062a \u0627\u0644\u0633\u0646\u0648\u064a \u0644\u0634\u0631\u0643\u0629 \u0627\u0644\u0646\u0648\u0631 \u0648\u0641\u064a\u0647 \u0646\u0645\u0648 \u0643\u0628\u064a\u0631';
@@ -32,7 +34,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     assert.ok(await page.eval("Array.from(document.querySelectorAll('.doc-snippet')).some((s) => s.textContent.includes('<img'))"), 'literal <img shows as text');
     assert.equal(await page.eval('typeof window.__xss'), 'undefined');
     assert.ok(await page.eval("Array.from(document.querySelectorAll('.doc-snippet')).every((s) => !!s.querySelector('mark'))"));
-    await page.screenshot('/tmp/snippets-before-toggle.png');
+    await page.screenshot(path.join(os.tmpdir(), 'snippets-before-toggle.png'));
 
     // Arabic hit with dir=auto
     await search(page, '\u0644\u0634\u0631\u0643\u0629', 1);
@@ -40,7 +42,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     assert.match(await page.eval("document.querySelector('.doc-snippet mark').textContent"), /^\u0644\u0634\u0631\u0643[\u0629\u0647]$/, 'the hit is marked');
     assert.ok(await page.eval("/[\\u0600-\\u06ff]/.test(document.querySelector('.doc-snippet').textContent)"));
     assert.equal(await page.eval("getComputedStyle(document.querySelector('.doc-snippet')).unicodeBidi"), 'plaintext');
-    await page.screenshot('/tmp/snippets-ar.png');
+    await page.screenshot(path.join(os.tmpdir(), 'snippets-ar.png'));
 
     // Long text stays on one line with an ellipsis
     await search(page, 'Zebra', 1);
@@ -53,7 +55,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     await page.eval("document.getElementById('themeBtn').click()");
     await page.sleep(500);
     await search(page, 'Acme', 2);
-    await page.screenshot('/tmp/snippets-after-toggle.png');
+    await page.screenshot(path.join(os.tmpdir(), 'snippets-after-toggle.png'));
     await page.eval("document.getElementById('searchClear').click()");
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 4 && document.querySelectorAll('.doc-snippet').length === 0", 10000);
     assert.deepStrictEqual(page.errors, []);
