@@ -89,9 +89,10 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.equal(deleted.ok, true);
     assert.equal((await (await fetch(url + '/api/tokens', { headers })).json()).tokens.length, 0);
 
-    // Duplicates need content hashes, which extraction writes; scan alone groups nothing.
+    // Duplicates need content hashes, which extraction writes. The service now extracts in the background after a scan,
+    // so the hashes may or may not exist yet: the group count is 0 or 1, and settles at 1 once both files are hashed.
     let dups = await (await fetch(url + '/api/duplicates', { headers })).json();
-    assert.equal(dups.groups.length, 0, 'unhashed documents are skipped like the Node engine');
+    assert.ok(dups.groups.length <= 1);
     await stop();
     for (const f of ['alpha.txt', 'beta.txt']) {
       const ex = spawnSync(bin, ['native-extract', '--data-dir', data, '--path', path.join(watch, f)], { encoding: 'utf8' });
@@ -100,7 +101,11 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     running = await start();
     child = running.proc;
     url = running.url;
-    dups = await (await fetch(url + '/api/duplicates', { headers })).json();
+    for (let i = 0; i < 50; i++) {
+      dups = await (await fetch(url + '/api/duplicates', { headers })).json();
+      if (dups.groups.length === 1) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
     assert.equal(dups.groups.length, 1);
     assert.equal(dups.groups[0].reason, 'Same content in one folder under different names');
     assert.equal(dups.groups[0].files.filter((f) => f.keep).length, 1, 'exactly one keeper');
