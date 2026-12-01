@@ -390,7 +390,7 @@ test('HTTP service hardening: weak token files refused, unknown routes 404, meth
     // Trailing/leading whitespace in the stored token is trimmed, not required.
     child.kill();
     await new Promise((r) => child.once('exit', r));
-  } finally { if (child && !child.killed) child.kill(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+  } finally { await require('./helpers/stop').stopChild(child); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 // Minimal real Office/PDF fixtures (generated once, embedded so CI needs no tools).
@@ -504,5 +504,5 @@ test('Parity routes are served with auth, and CSV export neutralizes spreadsheet
       assert.ok(!/^"?[=+\-@]/.test(line), 'cell starts with a formula character: ' + line);
     }
     assert.ok(csv.includes('عادي.pdf'), 'Arabic stays readable');
-  } finally { if (child) child.kill(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+  } finally { await require('./helpers/stop').stopChild(child); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

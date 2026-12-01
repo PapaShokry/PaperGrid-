@@ -62,5 +62,5 @@ test('native ops routes: local backup, restore, agent token, debug log and diagn
     const diag = await (await fetch(url + '/api/debug/diagnostics', { headers: { Authorization: 'Bearer ' + token } })).text();
     assert.match(diag, /PaperGrid diagnostics/); assert.match(diag, /Documents: 1/); assert.match(diag, /== Errors and warnings/); assert.equal(diag.includes(token), false);
     assert.deepEqual((await j('POST', '/api/pick-folder')).body, { path: null, unsupported: true });
-  } finally { if (child) { child.kill(); } fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
+  } finally { await require('./helpers/stop').stopChild(child); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

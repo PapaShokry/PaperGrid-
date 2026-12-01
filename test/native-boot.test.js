@@ -96,7 +96,7 @@ test('Native service serves the bootstrap payload, the watched folders, a scan a
     assert.equal(page.total, 1, 'the scan reached the document query');
     assert.equal((await fetch(url + '/api/scan', { method: 'POST', headers, body: '{}' })).status, 202);
   } finally {
-    if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
-    fs.rmSync(base, { recursive: true, force: true });
+    await require('./helpers/stop').stopChild(child); child = null;
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
