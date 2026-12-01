@@ -64,9 +64,13 @@ fn decode(bytes:&[u8])->R<(String,&'static str)>{
     }
 }
 
+pub const IMAGE_EXTS:[&str;4]=["png","jpg","jpeg","webp"];
+
 pub fn extract(record:&Value)->R<Value>{
-    let (bytes,size,mtime,_ext)=read_guarded(record,&|e|["txt","md","csv","tsv","json","xml","html","htm","log"].contains(&e),25*1024*1024)?;
+    let (bytes,size,mtime,ext)=read_guarded(record,&|e|["txt","md","csv","tsv","json","xml","html","htm","log"].contains(&e)||IMAGE_EXTS.contains(&e),25*1024*1024)?;
     let sha=format!("{:x}",Sha256::digest(&bytes));
+    // An image has no text layer. Record its hash (so OCR can be pinned to this content) and say it needs OCR.
+    if IMAGE_EXTS.contains(&ext.as_str()){return Ok(json!({"sha256":sha,"text":"","source":"image","needsOcr":true,"size":size,"mtime":mtime}));}
     let (text,encoding)=decode(&bytes)?;
     Ok(json!({"sha256":sha,"text":text,"source":"native-text","encoding":encoding,"size":size,"mtime":mtime}))
 }
