@@ -9,7 +9,7 @@ pub fn write(dir:&Path,event:&str,code:u16)->std::io::Result<()> {
         for n in (1..3).rev(){let old=logs.join(format!("operations.{n}.jsonl"));if old.exists(){fs::rename(old,logs.join(format!("operations.{}.jsonl",n+1)))?;}}
         fs::rename(&file,logs.join("operations.1.jsonl"))?;
     }
-    let allowed=["service-start","health","status","documents","document","history","inventory","watch","text-search","mcp","metadata-edit","unknown-route","authentication-rejected","origin-rejected","rate-limited","method-rejected","scan","scan-failed"];
+    let allowed=["file-rollback","file-rollback-failed","service-start","health","status","documents","document","history","inventory","watch","text-search","mcp","metadata-edit","unknown-route","authentication-rejected","origin-rejected","rate-limited","method-rejected","scan","scan-failed"];
     let event=if allowed.contains(&event){event}else{"unknown-route"};
     let time=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     writeln!(OpenOptions::new().create(true).append(true).open(file)?,"{}",json!({"ts":time,"event":event,"status":code}))

@@ -278,6 +278,49 @@ mod tests {
         cleanup(&dir);
     }
 
+    fn library_with_store() -> (PathBuf, Parity, crate::storage::Storage) {
+        let dir = std::env::temp_dir().join(format!("pg-parity-secret-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("db.json"), json!({"version": 1, "documents": [
+            {"id": "a", "name": "عقد.docx", "relPath": "عقود/عقد.docx", "rootId": "r1", "ext": ".docx",
+             "kind": "doc", "size": 20, "mtime": 1767312000, "tags": [], "versions": []}
+        ]}).to_string()).unwrap();
+        let mut store = crate::storage::Storage::open(&dir, true).unwrap();
+        store.import(&source).unwrap();
+        let parity = Parity::open(&dir).unwrap();
+        (dir, parity, store)
+    }
+
+    #[test]
+    fn a_stored_api_key_never_leaves_through_settings_status_mcp_or_the_log() {
+        let (dir, mut parity, store) = library_with_store();
+        let secret = "sk-live-should-never-be-echoed";
+        let (status, saved) = call(&mut parity, "PATCH", "/api/settings", &format!(r#"{{"revision":1,"ai":{{"apiKey":"{secret}"}}}}"#));
+        assert_eq!(status, 200);
+        assert!(!saved.to_string().contains(secret), "the write reply must not echo the key");
+        assert_eq!(saved["secretsSet"]["ai.apiKey"], json!(true));
+        let (status, view) = call(&mut parity, "GET", "/api/settings", "");
+        assert_eq!(status, 200);
+        assert!(!view.to_string().contains(secret), "GET settings must not return the key");
+        assert_eq!(view["secretsSet"]["ai.apiKey"], json!(true), "the client still learns a key is set");
+        let status_view = store.status().unwrap();
+        assert!(!status_view.to_string().contains(secret), "the status route must not carry the key");
+        let mcp = crate::native_mcp::handle(&store, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"get_status","arguments":{}}})).expect("get_status answers");
+        assert!(!mcp.to_string().contains(secret), "MCP get_status must not carry the key");
+        let listed = crate::native_mcp::handle(&store, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert!(!listed.to_string().contains(secret), "the MCP tool list must not carry the key");
+        store.log("parity", 200).unwrap();
+        store.log(secret, 200).unwrap();
+        let logs = std::fs::read_dir(dir.join("native-logs")).unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect::<String>();
+        assert!(!logs.contains(secret), "no log line may contain the key, even as a label: {logs}");
+        assert!(logs.contains("unknown-route"), "an unrecognized label is collapsed, not written through");
+        cleanup(&dir);
+    }
+
     #[test]
     fn settings_routes_return_a_redacted_view_and_refuse_stale_writes() {
         let (dir, mut parity) = library();

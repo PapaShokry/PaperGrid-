@@ -34,12 +34,18 @@ fn apply_record_changes(lib:&mut crate::storage::Storage,path:&str,method:&str,b
         body.get("affected").and_then(Value::as_array).cloned().unwrap_or_default()
     } else { Vec::new() };
     if list.is_empty(){return;}
-    let (mut applied,mut conflicts)=(0u32,0u32);
-    for item in list {
-        let (Some(id),Some(revision),Some(patch))=(item["id"].as_str(),item["revision"].as_u64(),item.get("patch")) else {continue;};
+    // One request never touches more than 1000 records: a rule that matches a whole library must
+    // report what is left instead of holding the request open for minutes.
+    const CAP:usize=1000;
+    let (mut applied,mut conflicts,mut skipped)=(0u32,0u32,0u32);
+    let remaining=list.len().saturating_sub(CAP);
+    for item in list.into_iter().take(CAP) {
+        let (Some(id),Some(revision),Some(patch))=(item["id"].as_str(),item["revision"].as_u64(),item.get("patch")) else {skipped+=1;continue;};
         match lib.edit(id,patch,revision){Ok(_)=>applied+=1,Err(_)=>conflicts+=1}
     }
-    body["applied"]=json!(applied);body["conflicts"]=json!(conflicts);
+    body["applied"]=json!(applied);body["conflicts"]=json!(conflicts);body["skipped"]=json!(skipped);
+    body["remaining"]=json!(remaining);
+    if remaining>0 { body["truncated"]=json!(true); body["note"]=json!(format!("{remaining} more records were left for the next request")); }
 }
 
 /// The document metadata a relocation may store, taken from a file action's result.
@@ -50,8 +56,9 @@ fn relocation_meta(file:&Value)->Value{
 }
 
 fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
-    let target=std::path::PathBuf::from(path);
-    roots.iter().filter(|root|target.starts_with(root)).max_by_key(|root|root.as_os_str().len()).cloned()
+    let clean=|p:&Path|{let resolved=p.canonicalize().unwrap_or_else(|_|p.to_path_buf());let text=resolved.to_string_lossy().replace('\\',"/");let text=text.trim_start_matches("//?/");if cfg!(windows){text.to_lowercase()}else{text.to_string()}};
+    let target=clean(Path::new(path));
+    roots.iter().filter(|root|{let r=clean(root);target==r||target.starts_with(&(r.trim_end_matches('/').to_string()+"/"))}).max_by_key(|root|root.as_os_str().len()).cloned()
 }
 
 /// Rename, move, trash, restore and reveal one document: the disk action happens first, and the
@@ -73,8 +80,8 @@ fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&s
             match lib.relocate(id,&meta,revision){
                 Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"],"file":result["file"]})),
                 Err(e)=>{
-                    let _=crate::native_files::rename(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&name);
-                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                    let undo=crate::native_files::rename(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&name);
+                    rollback_reply(lib,e.to_string(),undo.map(|_|()))
                 }
             }
         }
@@ -86,8 +93,8 @@ fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&s
                 Err(e)=>{
                     let back=doc["relPath"].as_str().unwrap_or("").replace('\\',"/");
                     let back=back.rsplit_once('/').map(|(dir,_)|dir.to_string()).unwrap_or_default();
-                    let _=crate::native_files::move_to(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&back,Some(&name));
-                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                    let undo=crate::native_files::move_to(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&back,Some(&name));
+                    rollback_reply(lib,e.to_string(),undo.map(|_|()))
                 }
             }
         }
@@ -97,8 +104,8 @@ fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&s
             match lib.relocate(id,&meta,revision){
                 Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"]})),
                 Err(e)=>{
-                    let _=crate::native_files::restore(std::path::Path::new(result["trashPath"].as_str().unwrap_or("")),&root,&file);
-                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                    let undo=crate::native_files::restore(std::path::Path::new(result["trashPath"].as_str().unwrap_or("")),&root,&file);
+                    rollback_reply(lib,e.to_string(),undo.map(|_|()))
                 }
             }
         }
@@ -114,6 +121,13 @@ fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&s
             }
         }
         _=>(404,json!({"error":"unknown document action"}))
+    }
+}
+
+fn rollback_reply(lib:&crate::storage::Storage,reason:String,undo:Result<(),Box<dyn std::error::Error>>)->(u16,Value){
+    match undo {
+        Ok(())=>{let _=lib.log("file-rollback",409);(409,json!({"error":format!("record update failed; the file action was undone: {reason}"),"rollbackOk":true}))},
+        Err(_)=>{let _=lib.log("file-rollback-failed",500);(500,json!({"error":format!("record update AND file rollback failed; check the source and destination before retrying: {reason}"),"rollbackOk":false}))}
     }
 }
 
@@ -192,6 +206,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}
+        else if matches!(req.method(),&Method::Post|&Method::Patch) && req.body_length().is_none(){(411,json!({"error":"Content-Length required"}))}
         else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
         else if req.method()==&Method::Get && path=="/api/bootstrap" {
             event="bootstrap";
@@ -350,4 +365,47 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         let _=req.respond(response);
         if let Err(e)=lib.log(event,code){eprintln!("Operational logging unavailable: {e}");}
     }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ use serde_json::json;
+ fn store()->(std::path::PathBuf,crate::storage::Storage){
+  let dir=std::env::temp_dir().join(format!("pg-service-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+  let lib=crate::storage::Storage::open(&dir,true).unwrap();(dir,lib)
+ }
+
+ #[test]
+ fn a_bulk_edit_is_capped_and_reports_the_remainder(){
+  let (dir,mut lib)=store();
+  let items=(0..1500).map(|n|json!({"id":format!("missing-{n}"),"revision":1,"patch":{"notes":"x"}})).collect::<Vec<_>>();
+  let mut body=json!({"affected":items});
+  apply_record_changes(&mut lib,"/api/rules","PATCH",&mut body);
+  assert_eq!(body["applied"],json!(0));
+  assert_eq!(body["conflicts"],json!(1000),"at most a thousand records are touched in one request");
+  assert_eq!(body["remaining"],json!(500));
+  assert_eq!(body["truncated"],json!(true));
+  let mut small=json!({"affected":[{"id":"a","revision":1,"patch":{}},{"name":"no id"}]});
+  apply_record_changes(&mut lib,"/api/rules","PATCH",&mut small);
+  assert_eq!(small["skipped"],json!(1),"an item without id, revision or patch is counted, not silently dropped");
+  assert_eq!(small["remaining"],json!(0));
+  assert!(small.get("truncated").is_none());
+  let _=std::fs::remove_dir_all(dir);
+ }
+
+ #[test]
+ fn a_path_belongs_to_the_longest_matching_root_under_any_separator(){
+  let (dir,_lib)=store();
+  let inner=dir.join("work");std::fs::create_dir_all(inner.join("sub")).unwrap();
+  let roots=vec![dir.clone(),inner.clone()];
+  let hit=root_of(&roots,inner.join("sub/report.pdf").to_str().unwrap()).expect("a root owns the file");
+  assert_eq!(hit,inner,"the longest matching root wins");
+  assert!(root_of(&roots,dir.join("elsewhere/report.pdf").to_str().unwrap()).is_some());
+  assert!(root_of(&roots,"/tmp/not-a-watched-folder/report.pdf").is_none());
+  assert!(root_of(&roots,dir.to_str().unwrap()).is_some(),"the root folder itself belongs to its root");
+  let extended=format!("//?/{}",inner.join("sub/a.pdf").to_str().unwrap());
+  assert_eq!(root_of(&roots,&extended),Some(inner.clone()),"an extended-length path resolves to the same root");
+  let _=std::fs::remove_dir_all(dir);
+ }
 }
