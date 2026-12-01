@@ -19,7 +19,7 @@ test('prefix words and the Arabic article match in /api/docs and in the MCP sear
     const run = (...a) => { const r = spawnSync(bin, a, { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' }); assert.equal(r.status, 0, r.stderr); return r; };
     run('native-import', '--source', legacy, '--output', data);
     const root = path.join(base, 'files'); fs.mkdirSync(root);
-    fs.writeFileSync(path.join(root, 'a.txt'), 'فاتورة الكهرباء لشهر مارس');
+    fs.writeFileSync(path.join(root, 'zebraquux.txt'), 'فاتورة الكهرباء لشهر مارس');
     fs.writeFileSync(path.join(root, 'b.txt'), 'The quarterly Acmecorp contract.');
     fs.writeFileSync(path.join(root, 'c.txt'), 'Nothing relevant.');
     run('native-scan', '--data-dir', data, '--root', root);
@@ -42,7 +42,7 @@ test('prefix words and the Arabic article match in /api/docs and in the MCP sear
     assert.equal(mcp('كهرباء').total, 1, 'a word without the article finds the word with it');
     assert.equal(mcp('acmec').documents[0].snippet.includes('[Acmec]orp'), true, 'English prefix keeps the original case');
     assert.equal(mcp('nonexistentword').total, 0);
-    const meta = mcp('a.txt');
+    const meta = mcp('zebraquux');
     assert.equal(meta.total, 1, 'name matches still work');
 
     const token = crypto.randomBytes(32).toString('hex');
