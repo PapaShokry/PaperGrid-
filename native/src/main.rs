@@ -1,6 +1,7 @@
 // PaperGrid native: a WebView2 window over the embedded Rust core. No Node at runtime.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod assets;
+mod instance;
 mod migrate;
 mod pick;
 mod service;
@@ -43,13 +44,25 @@ fn selftest(root: &Path, legacy: &Path) -> Result<serde_json::Value, String> {
         Ok(serde_json::json!({"ok": true, "native": VERSION, "migration": mig, "health": String::from_utf8_lossy(&h.body), "uiAssets": assets::ASSETS.len()}))
     })();
     svc.stop();
-    res
+    let mut v = res?;
+    // One window, one watcher: the guard answers the old app's probe, refuses a second window and clears its markers.
+    let guard = instance::Guard::acquire(root, legacy)?;
+    if !instance::probe(guard.port)?.contains("\"ok\":true") { return Err("the old app's health probe did not answer ok".into()); }
+    if instance::Guard::acquire(root, legacy).is_ok() { return Err("a second native window was allowed to start".into()); }
+    let port = guard.port;
+    drop(guard);
+    if root.join("native.lock").exists() { return Err("the native lock was left behind".into()); }
+    if legacy.join("native.lock").exists() || legacy.join("server.json").exists() { return Err("the old app's markers were left behind".into()); }
+    if instance::probe(port).map(|t| t.contains("\"ok\":true")).unwrap_or(false) { return Err("the health endpoint outlived the window".into()); }
+    v["watcher"] = serde_json::json!({"healthProbe": true, "secondRefused": true, "markersCleared": true});
+    Ok(v)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let root = arg_value(&args, "--native-dir").map(PathBuf::from).unwrap_or_else(|| local_app_data().join("PaperGrid-Native"));
     let legacy = arg_value(&args, "--legacy-dir").map(PathBuf::from).unwrap_or_else(|| local_app_data().join("PaperGrid"));
+    if let Some(msg) = instance::already_open(&root) { fail(&root, &msg); }
     if args.iter().any(|a| a == "--rollback") {
         match migrate::rollback(&root) { Ok(v) => { let _ = fs::write(root.join("native-rollback.json"), v.to_string()); return; } Err(e) => fail(&root, &e) }
     }
@@ -59,12 +72,26 @@ fn main() {
             Err(e) => fail(&root, &format!("selftest failed: {}", e)),
         }
     }
+    // Test hook: hold the window's locks and health endpoint for a few seconds, so a proof run can check that a second
+    // window is refused and that the old app attaches instead of starting a second watcher.
+    if let Some(secs) = arg_value(&args, "--instance") {
+        let secs: u64 = secs.parse().unwrap_or(5);
+        let guard = match instance::Guard::acquire(&root, &legacy) { Ok(g) => g, Err(e) => fail(&root, &e) };
+        let info = serde_json::json!({"ok": true, "port": guard.port, "pid": std::process::id(), "legacy": legacy.to_string_lossy()});
+        let _ = fs::write(root.join("instance.json"), info.to_string());
+        { use std::io::Write as _; let _ = writeln!(std::io::stdout(), "{}", info); }
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        drop(guard);
+        return;
+    }
     let exe = service::extract_core(&root).unwrap_or_else(|e| fail(&root, &e));
     if let Err(e) = migrate::ensure(&exe, &legacy, &root) { fail(&root, &e); }
     let roots: Vec<PathBuf> = args.iter().enumerate().filter(|(i, a)| a.as_str() == "--root" && i + 1 < args.len()).map(|(i, _)| PathBuf::from(&args[i + 1])).collect();
     let svc = service::start(&exe, &migrate::library_dir(&root), &root, &roots).unwrap_or_else(|e| fail(&root, &e));
+    // One window, one watcher, and the old 1.7.x app hands off to this one instead of starting a second watcher.
+    let guard = instance::Guard::acquire(&root, &legacy).unwrap_or_else(|e| fail(&root, &e));
     #[cfg(windows)]
-    gui::run(svc, &root);
+    { let _ = &guard; gui::run(svc, &root); }
     #[cfg(not(windows))]
-    { let _ = svc; fail(&root, "the window is Windows only"); }
+    { let _ = (&svc, &guard); fail(&root, "the window is Windows only"); }
 }

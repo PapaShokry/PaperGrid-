@@ -21,7 +21,7 @@ fn core(exe: &Path, args: &[&std::ffi::OsStr]) -> Result<Value, String> {
 
 fn os(s: &str) -> &std::ffi::OsStr { std::ffi::OsStr::new(s) }
 
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     if cfg!(windows) {
         let mut c = Command::new("tasklist");
         c.args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"]);
@@ -56,6 +56,65 @@ fn check_markers(legacy: &Path) -> Result<(), String> {
 
 pub fn library_dir(root: &Path) -> PathBuf { root.join("library") }
 
+/// The names the core's snapshot leaves out of a library copy. The backup copy skips the same ones.
+const SKIP_TOP: &[&str] = &["backups", "server.json", "lite.lock", "lite-migrated.json", "lite-restore-trash", "native.lock", "lite", "lite-webview"];
+
+/// True for an entry a snapshot cannot take: an online-only OneDrive/Dropbox placeholder (reading it downloads
+/// it) or a reparse point / link (the snapshot never follows one).
+fn unsnapshottable_entry(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        match fs::symlink_metadata(path) {
+            Ok(m) => m.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+    }
+}
+
+fn walk_left_out(src: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let dir = if rel.is_empty() { src.to_path_buf() } else { src.join(rel) };
+    for e in fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))? {
+        let e = e.map_err(|x| x.to_string())?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if rel.is_empty() && SKIP_TOP.contains(&name.as_str()) { continue; }
+        let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
+        let path = e.path();
+        if unsnapshottable_entry(&path) { out.push(r); continue; }
+        if path.is_dir() { walk_left_out(src, &r, out)?; }
+    }
+    Ok(())
+}
+
+/// Copy the old library for the backup source, skipping the engine markers and everything a snapshot cannot take.
+fn copy_for_backup(src: &Path, dst: &Path, rel: &str, left_out: &mut Vec<String>) -> Result<(), String> {
+    let dir = if rel.is_empty() { src.to_path_buf() } else { src.join(rel) };
+    for e in fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))? {
+        let e = e.map_err(|x| x.to_string())?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if rel.is_empty() && SKIP_TOP.contains(&name.as_str()) { continue; }
+        let r = if rel.is_empty() { name } else { format!("{}/{}", rel, name) };
+        let path = e.path();
+        let target = dst.join(&r);
+        if unsnapshottable_entry(&path) { left_out.push(r); continue; }
+        let md = fs::symlink_metadata(&path).map_err(|x| x.to_string())?;
+        if md.is_dir() {
+            fs::create_dir_all(&target).map_err(|x| format!("cannot create {}: {}", target.display(), x))?;
+            copy_for_backup(src, dst, &r, left_out)?;
+        } else if md.is_file() {
+            if let Some(p) = target.parent() { fs::create_dir_all(p).map_err(|x| x.to_string())?; }
+            fs::copy(&path, &target).map_err(|x| format!("cannot copy {}: {}", r, x))?;
+        } else {
+            left_out.push(r);
+        }
+    }
+    Ok(())
+}
+
 /// Make sure root/library is a verified native store. Returns a small report, also written to root/migration.json.
 /// Steps: refuse if the old engine is running, snapshot the old folder and verify it, import into library.tmp,
 /// verify it, then rename into place. Any failure removes library.tmp and leaves everything else as it was.
@@ -76,11 +135,30 @@ pub fn ensure(exe: &Path, legacy: &Path, root: &Path) -> Result<Value, String> {
         check_markers(legacy)?;
         let b = root.join("backups").join(format!("pre-migration-{}", stamp()));
         fs::create_dir_all(b.parent().unwrap()).map_err(|e| e.to_string())?;
-        let made = core(exe, &[os("snapshot-create"), os("--source"), legacy.as_os_str(), os("--output"), b.as_os_str()]).map_err(|e| format!("backup of the old library failed, nothing was changed: {}", e))?;
-        core(exe, &[os("snapshot-verify"), os("--backup"), b.as_os_str()]).map_err(|e| format!("backup verification failed, nothing was changed: {}", e))?;
+        // Online-only placeholders and links cannot be read without downloading or following them, and the core's
+        // snapshot refuses both, so the backup is taken from a filtered copy when the old library has any. Nothing
+        // is downloaded and the old folder is not written.
+        let mut left_out: Vec<String> = Vec::new();
+        walk_left_out(legacy, "", &mut left_out).map_err(|e| format!("cannot read the old library, nothing was changed: {}", e))?;
+        if left_out.iter().any(|p| p == "db.json") {
+            return Err("the old library's db.json is online-only in OneDrive. Open it, or mark the folder as always kept on this device, then start again. Nothing was changed.".into());
+        }
+        let staging = if left_out.is_empty() { None } else { Some(root.join(format!("backup-source-{}", stamp()))) };
+        if let Some(s) = &staging {
+            let mut again = Vec::new();
+            copy_for_backup(legacy, s, "", &mut again).map_err(|e| format!("cannot read the old library for the backup, nothing was changed: {}", e))?;
+        }
+        let snap_source = staging.clone().unwrap_or_else(|| legacy.to_path_buf());
+        let made = (|| -> Result<Value, String> {
+            let made = core(exe, &[os("snapshot-create"), os("--source"), snap_source.as_os_str(), os("--output"), b.as_os_str()]).map_err(|e| format!("backup of the old library failed, nothing was changed: {}", e))?;
+            core(exe, &[os("snapshot-verify"), os("--backup"), b.as_os_str()]).map_err(|e| format!("backup verification failed, nothing was changed: {}", e))?;
+            Ok(made)
+        })();
+        if let Some(s) = &staging { let _ = fs::remove_dir_all(s); }
+        let made = made?;
         // The old app may have started while the snapshot ran: look again before importing.
         check_markers(legacy).map_err(|e| format!("{} The backup at {} is kept.", e, b.display()))?;
-        backup = json!({"path": b.to_string_lossy(), "snapshot": made});
+        backup = json!({"path": b.to_string_lossy(), "snapshot": made, "leftOut": left_out});
         source = legacy.to_path_buf();
     } else {
         let d = root.join("fresh-source.tmp");
