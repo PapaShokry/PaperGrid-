@@ -60,9 +60,8 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
   });
 });
 
-// Known gap: snippets come from the normalized search index, so the line shows lowercased English and folded Arabic
-// (the taa marbuta turns into ha) instead of the document's own spelling. todo: reports without failing CI.
-test('Rust UI: snippets show the document text as written, not the normalized index text', { skip, todo: 'snippet is built from normalized text (lowercase, Arabic folding)' }, async () => {
+// Snippets show the document's own spelling, not the normalized index text.
+test('Rust UI: snippets show the document text as written, not the normalized index text', { skip }, async () => {
   const files = { 'report.txt': 'The quarterly Acme report shows steady growth.', 'arabic.txt': AR_TEXT };
   await withUi({ files }, async (ui, page) => {
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 2", 15000);
