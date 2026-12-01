@@ -6,7 +6,15 @@ A local document manager for Windows that looks and works like an Airtable table
 
 ![PaperGrid](docs/screenshot.png)
 
-Indexing, search, storage and the local API all run on your own computer. Two optional features send data out, and only when you turn them on: **AI summaries** send a document's extracted text to the OpenAI-compatible endpoint you configure, and **OCR API** sends page images to the endpoint you configure. Local engines (Windows OCR, Tesseract, a local Ollama or LM Studio server) send nothing. Leave those settings empty and the app never talks to the network.
+Indexing, search, storage and the local API all run on your own computer. Nothing leaves it unless you turn a feature on and give it a destination:
+
+- **AI summaries, vision OCR and embeddings** send a document's extracted text or page images to the OpenAI-compatible endpoint you configure. A local Ollama or LM Studio server on this PC sends nothing off the machine; pointing the Ollama host at another computer sends the text there.
+- **OCR API** sends page images to the endpoint you configure. Windows OCR and Tesseract stay local.
+- **Google Drive backup** (optional, you sign in to Google) uploads a library backup to your own Drive, using the `drive.file` scope, so the app only sees files it created.
+- **Webhooks** (optional) post document events, signed, to the URLs you add. Local and private addresses and redirects are refused unless you allow them.
+- **Remote MCP** (optional, off by default, read-only, token protected) lets another computer read the library. It is plain HTTP, so keep it off, or use the local stdio MCP, or reach it only through a VPN or SSH tunnel.
+
+Leave those settings empty and the app never talks to the network.
 
 ## What it does
 
@@ -24,17 +32,22 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the code layout and rules, 
 
 ## Run it
 
-**Desktop app (recommended).** Download `PaperGrid-Setup-1.3.0.exe` from the release page and run it. It installs PaperGrid like any Windows program: Start menu and desktop shortcuts, its own window and taskbar icon, no browser tab and no console window. Closing the window keeps PaperGrid running in the system tray so watched folders stay indexed. Right-click the tray icon to start it with Windows or to quit. `PaperGrid-Portable-1.3.0.exe` is the same app with no install.
+**Rust standalone preview (`1.8.0-preview.2`, this branch).** From the [preview.2 release](https://github.com/PapaShokry/PaperGrid-/releases/tag/v1.8.0-preview.2) download one of:
 
-The installer is not code-signed, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
+- `PaperGrid-Setup-Rust-1.8.0-preview.2.exe`: per-user installer, installs to `%LOCALAPPDATA%\Programs\PaperGrid Native`, Start menu shortcut, no admin rights.
+- `PaperGrid-Portable-Rust-1.8.0-preview.2.exe`: one file, no install. Run it from any folder.
 
-**Server build.** `PaperGrid.exe` (the small single file) runs the same app as a console program and opens it in your browser. Leave its console window open while you work.
+It is the whole app in Rust: native window, Rust service and a stdio MCP. No Node, no Electron, no browser tab. It is a **preview**: it has had no testing on a real Windows PC or a real library yet, and it has no auto-update. It installs **side by side** with the 1.7.x app and does not replace it.
 
-1. Open PaperGrid, click **Scan folders** (or **Add a folder**) and pick the folder you want indexed.
+**Your data.** The preview keeps its own data in `%LOCALAPPDATA%\PaperGrid-Native`. The 1.7.x folder `%LOCALAPPDATA%\PaperGrid` is left as it is. On first start the preview finds an existing 1.7.x library there, takes a verified backup into its own folder, then imports a copy. The old folder is only read (the one exception: a stale lock marker left by a crashed old app is renamed). Close the 1.7.x app before the first start of the preview. Do not delete either folder to "start over": the 1.7.x folder holds your library, version history and settings.
 
-The database lives in `%LOCALAPPDATA%\PaperGrid` (the desktop app and the server build share it). Extracted text is stored as one file per document, so the table stays fast. Delete that folder to start over.
+The installer and the exe are not code-signed, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**.
 
-Command line switches (server build): `--port 9000`, `--data-dir D:\PaperGrid`, `--no-open`, `--selftest`, `--version`, `--help`.
+1. Open PaperGrid, click **Add a folder** and pick the folder you want indexed.
+
+Watched folders are indexed in the background, and text from PDF, Office and text files is extracted after each scan so search can find words inside documents.
+
+**Stable 1.7.x (branch `main`).** The Electron app with auto-update. Use its own releases and installers; nothing on this page about the preview applies to it.
 
 ## OCR setup
 
@@ -170,7 +183,7 @@ PaperGrid is now a real desktop program: an installer, its own window, a tray ic
 
 - Scanned PDFs need an OCR engine; without one they are indexed with no text and marked *OCR pending*.
 - Very large files are skipped for text extraction above the 25 MB limit (configurable).
-- The app listens on `127.0.0.1` only. There is no login, so do not expose the port to a network.
+- The app listens on `127.0.0.1` only, with a token for the API. The optional remote MCP is the one exception, and it is off by default (see the network summary at the top).
 - Trash keeps files inside the PaperGrid data folder; restoring puts them back where they came from.
 
 ## License
