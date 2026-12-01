@@ -206,7 +206,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
             pending=None;last_reconcile=std::time::Instant::now();
         }
-        if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib);} }
+        if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib,parity.as_mut());} }
         let mut req=match server.recv_timeout(std::time::Duration::from_millis(100)){Ok(Some(req))=>req,Ok(None)=>continue,Err(e)=>{eprintln!("HTTP accept failed: {e}");std::thread::sleep(std::time::Duration::from_millis(100));continue;}};
         let auth=req.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str()).unwrap_or("");
         let host=req.headers().iter().find(|h|h.field.equiv("Host")).map(|h|h.value.as_str()).unwrap_or("");

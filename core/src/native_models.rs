@@ -151,8 +151,8 @@ impl Models {
     pub fn shutdown(&self) { self.stop.store(true, Ordering::Relaxed); }
 
     /// Called from the service loop: applies finished jobs to the library and reports batch progress.
-    pub fn pump(&mut self, lib: &mut Storage) {
-        if let Ok(v) = model_apply::apply_done(&self.q, lib) { if v["applied"].as_u64().unwrap_or(0) + v["refused"].as_u64().unwrap_or(0) > 0 { self.hub.broadcast("library.changed", &json!({"models": true})); } }
+    pub fn pump(&mut self, lib: &mut Storage, parity: Option<&mut crate::native_parity::Parity>) {
+        if let Ok(v) = model_apply::apply_done_with(&self.q, lib, parity) { if v["applied"].as_u64().unwrap_or(0) + v["refused"].as_u64().unwrap_or(0) > 0 { self.hub.broadcast("library.changed", &json!({"models": true})); } }
         let mut finished = Vec::new();
         for (i, b) in self.batches.iter_mut().enumerate() {
             let (mut done, mut failed) = (0u64, 0u64);
