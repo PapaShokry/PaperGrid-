@@ -31,7 +31,7 @@ test('Rust inventory deduplicates overlapping roots, catches changes and deletio
     const restored=path.join(base,'restored');ok('native-restore','--backup',backup,'--output',restored);
     assert.deepEqual(ok('native-inventory','--data-dir',restored),before);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(source,'db.json'))),{version:1,documents:[]});
-  } finally {fs.rmSync(base,{recursive:true,force:true});}
+  } finally {fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });
 
 test('Rust OS watcher catches a new file and excludes a second native owner', async () => {
@@ -56,6 +56,6 @@ test('Rust OS watcher catches a new file and excludes a second native owner', as
     assert.equal(ok('native-inventory','--data-dir',data).total,1);
   } finally {
     if(child && child.exitCode===null){const exit=new Promise(r=>child.once('exit',r));child.kill();await exit;}
-    fs.rmSync(base,{recursive:true,force:true});
+    fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});
   }
 });

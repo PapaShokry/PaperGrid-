@@ -121,6 +121,6 @@ test('native service model routes: providers, Ollama, tests, queue-backed summar
   } finally {
     if (child) { const ended = new Promise((r) => child.once('exit', r)); child.kill(); await Promise.race([ended, sleep(3000)]); }
     if (server) { server.closeAllConnections && server.closeAllConnections(); server.close(); }
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

@@ -84,6 +84,6 @@ test('native core stays fast at 5,000-file scale', { timeout: 600000 }, () => {
 
     console.log('native-perf timings (ms):', JSON.stringify(timings));
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

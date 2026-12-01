@@ -49,6 +49,6 @@ test('Rust snapshots all library data files, verifies every byte, restores only 
     // Directory junctions are available without elevated symlink privileges on Windows.
     fs.symlinkSync(path.join(source, 'text'), link, process.platform === 'win32' ? 'junction' : 'dir');
     assert.notEqual(run('snapshot-create', '--source', source, '--output', path.join(base, 'links-refused')).status, 0);
-    fs.rmSync(link, { recursive: true, force: true });
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+    fs.rmSync(link, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

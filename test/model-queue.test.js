@@ -27,7 +27,7 @@ test('model queue CLI runs OCR, summary and embedding jobs one at a time against
   assert.equal(ok('queue-job','--data-dir',data,'--id',String(a)).result.text,'نص من الصورة');
   assert.equal(ok('queue-job','--data-dir',data,'--id',String(b)).result.summary,'ملخص');
   assert.deepEqual(ok('queue-job','--data-dir',data,'--id',String(c)).result.vector,[1,2,3]);
- }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true});}
+ }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });
 
 const runChild=(args,ms=60000)=>new Promise((res,rej)=>{const p=spawn(bin,args,{timeout:120000,killSignal:'SIGKILL'});let o='',e='';const t=setTimeout(()=>{p.kill('SIGKILL');rej(new Error('child timed out: '+args[0]));},ms);p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('error',err=>{clearTimeout(t);rej(err);});p.on('close',code=>{clearTimeout(t);res({code,o,e});});});
@@ -56,5 +56,5 @@ test('queue results are applied to the native library through Storage and refuse
   ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','summary','--text-file',txt);
   await okAsync('queue-pump','--data-dir',data,'--providers',cfg);
   assert.equal(ok('native-get','--data-dir',data,'--id','doc-1').document.summary,'ملخص التقرير');
- }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true});}
+ }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });

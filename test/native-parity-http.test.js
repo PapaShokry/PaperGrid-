@@ -118,7 +118,7 @@ test('Native service serves settings, schema, the document query, CSV export and
   } finally {
     // A failed assertion must never leave the service running and the test hanging.
     if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -177,6 +177,6 @@ test('Native service renames, moves, trashes and restores a document on disk and
     assert.equal(escape.status, 409, 'a name that escapes the folder is refused');
   } finally {
     if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

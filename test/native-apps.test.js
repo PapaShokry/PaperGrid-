@@ -180,6 +180,6 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.equal(gone.ok, true);
   } finally {
     if (child) child.kill('SIGKILL');
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

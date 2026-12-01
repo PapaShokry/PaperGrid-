@@ -46,5 +46,5 @@ test('Rust SQLite imports metadata into a separate store, verifies backup and re
     fs.writeFileSync(path.join(source, 'server.json'), '{}');
     assert.notEqual(run('native-import', '--source', source, '--output', path.join(base, 'blocked')).status, 0);
     assert.equal(fs.readFileSync(path.join(source, 'db.json'), 'utf8'), raw);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

@@ -43,5 +43,5 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   const log=fs.readFileSync(path.join(data,'native-logs','operations.jsonl'),'utf8');
   assert.ok(log.includes('metadata-edit'));assert.ok(log.includes('rate-limited'));
   assert.equal(log.includes(token),false);assert.equal(log.includes('native edit'),false);assert.equal(log.includes(root),false);
- }finally{if(child && child.exitCode===null){const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;}fs.rmSync(base,{recursive:true,force:true});}
+ }finally{if(child && child.exitCode===null){const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;}fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });

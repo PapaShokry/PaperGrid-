@@ -38,5 +38,5 @@ test('Rust metadata edits are transactional, revision checked, audited and survi
     assert.equal(fs.readFileSync(path.join(source, 'db.json'), 'utf8'), raw);
     const exported = path.join(base, 'original.json'); ok('native-export-snapshot', '--data-dir', restored, '--output', exported);
     assert.equal(fs.readFileSync(exported, 'utf8'), raw, 'original snapshot remains immutable after edits');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

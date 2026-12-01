@@ -125,6 +125,6 @@ test('Native document routes: one document, edits with registry creation, bulk e
     assert.ok(history.history.length >= 2, 'scan and edits were recorded');
   } finally {
     if (child) child.kill('SIGKILL');
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

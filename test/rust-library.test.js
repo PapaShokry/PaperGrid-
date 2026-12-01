@@ -37,7 +37,7 @@ test('Rust reads legacy metadata without changing it; Arabic search and modelled
       assert.notEqual(cli(f, ['library-status']).status, 0);
       assert.deepEqual(fs.readFileSync(f.file), bytes);
     }
-  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('independent Rust HTTP service requires auth, rejects writes and browser origins, preserves metadata', async () => {
@@ -71,6 +71,6 @@ test('independent Rust HTTP service requires auth, rejects writes and browser or
     assert.deepEqual(fs.readdirSync(f.dir).sort(), ['access-token', 'db.json']);
   } finally {
     if (p.exitCode === null) { const ended = new Promise(r => p.once('exit', r)); p.kill(); await ended; }
-    fs.rmSync(f.dir, { recursive: true, force: true });
+    fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

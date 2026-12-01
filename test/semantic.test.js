@@ -120,8 +120,8 @@ test('vision OCR, transcript, summary, semantic search and ask work end to end',
   } finally {
     await new Promise((r) => server.close(r));
     mock.close();
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -136,6 +136,6 @@ test('semantic search falls back to keywords with a note when embeddings are off
     assert.match(res.note, /Semantic search is off/);
   } finally {
     await new Promise((r) => server.close(r));
-    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

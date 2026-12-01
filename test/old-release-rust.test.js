@@ -81,6 +81,6 @@ test('Windows actual v1.7.5 executable library survives Rust snapshot, restore a
     assert.deepEqual(fs.readFileSync(path.join(data, 'db.json')), original, 'legacy source is unchanged');
   } finally {
     if (child && child.exitCode === null) { const exit = new Promise(r => child.once('exit', r)); child.kill(); await exit; }
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

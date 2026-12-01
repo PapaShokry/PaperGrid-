@@ -110,7 +110,7 @@ test('Native document routes: get, patch, bulk, versions, history and version fi
     assert.equal((await get('a')).notes, 'ملاحظة من الواجهة', 'a malformed body changes nothing');
   } finally {
     if (service) await service.stop();
-    fs.rmSync(f.base, { recursive: true, force: true });
+    fs.rmSync(f.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -191,6 +191,6 @@ test('Native ops and model routes: backup roundtrip, agent and debug surfaces, p
     assert.equal((await fetch(readOnly + '/api/debug/diagnostics', { headers: f.headers })).status, 200, 'diagnostics stay readable');
   } finally {
     if (service) await service.stop();
-    fs.rmSync(f.base, { recursive: true, force: true });
+    fs.rmSync(f.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

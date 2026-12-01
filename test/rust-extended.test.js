@@ -84,7 +84,7 @@ test('Arabic full-text search matches across diacritics, alef/ya/ta-marbuta fold
     ok('native-extract', '--data-dir', data, '--path', path.join(root, 'مستشفى.txt'));
     hits = ok('native-text-search', '--data-dir', data, '--query', 'مستشفي').hits;
     assert.ok(hits.some((h) => h.path.endsWith('مستشفى.txt')), 'alef-maqsura matches ya query');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('FTS queries are literal: operators, quotes, column selectors and huge inputs cannot break or widen search', () => {
@@ -122,7 +122,7 @@ test('FTS queries are literal: operators, quotes, column selectors and huge inpu
     const huge = run('native-text-search', '--data-dir', data, '--query-file', queryFile);
     assert.equal(huge.status, 0, 'huge query: ' + huge.stderr);
     assert.deepEqual(JSON.parse(huge.stdout).hits, []);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Large library: 5,000-file scan and 5,000-document import stay fast and small in memory', () => {
@@ -198,7 +198,7 @@ test('Large library: 5,000-file scan and 5,000-document import stay fast and sma
       assert.equal(inv.total, N);
       assert.ok(inv.files.length <= 1000);
     })();
-  } catch (e) { fs.rmSync(base, { recursive: true, force: true }); throw e; }
+  } catch (e) { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); throw e; }
 });
 
 test('Edit failure cases: protected fields, bad types, conflicts, oversized and malformed patches are all refused cleanly', () => {
@@ -250,7 +250,7 @@ test('Edit failure cases: protected fields, bad types, conflicts, oversized and 
     assert.notEqual(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', '2', '--patch-file', big).status, 0, 'oversized patch refused');
     // Non-numeric revision argument fails cleanly.
     assert.notEqual(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', 'abc', '--patch-file', patch({ notes: 'x' })).status, 0);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Extraction failure cases: size cap, NUL bytes, odd UTF-16, deleted source, path outside inventory', () => {
@@ -290,7 +290,7 @@ test('Extraction failure cases: size cap, NUL bytes, odd UTF-16, deleted source,
     const inv = ok('native-inventory', '--data-dir', data);
     const missingGone = inv.files.find((f) => f.path === gone);
     assert.ok(!missingGone || missingGone.missing === true, 'deleted file is absent or flagged missing');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Scan failure cases: missing root, file root, data dir as root, symlinked files skipped', () => {
@@ -315,7 +315,7 @@ test('Scan failure cases: missing root, file root, data dir as root, symlinked f
     fs.writeFileSync(path.join(sub, 'inner.txt'), 'inner');
     const overlap = ok('native-scan', '--data-dir', data, '--root', root, '--root', sub);
     assert.equal(overlap.files, 2, 'overlapping roots deduplicated');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Store integrity: corrupted database fails loudly, lock excludes a second owner, noise files are skipped', () => {
@@ -328,7 +328,7 @@ test('Store integrity: corrupted database fails loudly, lock excludes a second o
     fail('native-get', '--data-dir', data, '--id', 'a');
     fail('native-backup', '--data-dir', data, '--backup', path.join(base, 'b1'));
     // Restore a fresh library for the lock test.
-    fs.rmSync(data, { recursive: true, force: true });
+    fs.rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     const data2 = makeLibrary(base, [{ id: 'a', name: 'x', versions: [] }]);
     const root = path.join(base, 'docs');
     fs.mkdirSync(root);
@@ -355,7 +355,7 @@ test('Store integrity: corrupted database fails loudly, lock excludes a second o
         fail('native-scan', '--data-dir', data2, '--root', root);
       })().finally(() => { child.kill(); });
     } catch (e) { child.kill(); throw e; }
-  } finally { setTimeout(() => fs.rmSync(base, { recursive: true, force: true }), 500); }
+  } finally { setTimeout(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }), 500); }
 });
 
 test('HTTP service hardening: weak token files refused, unknown routes 404, methods checked, concurrent readers served', async () => {
@@ -390,7 +390,7 @@ test('HTTP service hardening: weak token files refused, unknown routes 404, meth
     // Trailing/leading whitespace in the stored token is trimmed, not required.
     child.kill();
     await new Promise((r) => child.once('exit', r));
-  } finally { if (child && !child.killed) child.kill(); fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { if (child && !child.killed) child.kill(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 // Minimal real Office/PDF fixtures (generated once, embedded so CI needs no tools).
@@ -425,7 +425,7 @@ test('Rich extraction extras: full-validity fixtures, OCR flag, garbage refused 
     assert.ok(hits.some((h) => h.path.endsWith(FIXTURES.docx.name)), 'Arabic-Indic digits matched by ASCII query');
     // Refused garbage never lands in the search index.
     assert.equal(ok('native-text-search', '--data-dir', data, '--query', 'garbage zip').hits.length, 0);
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Content-version lifecycle: scan merge and extraction bump revisions once, rescans stay stable', () => {
@@ -473,7 +473,7 @@ test('Content-version lifecycle: scan merge and extraction bump revisions once, 
     const hist = ok('native-history', '--data-dir', data, '--id', 'a').history;
     assert.ok(hist.length >= 1, 'edit recorded');
     assert.equal(hist[0].after.notes, 'reviewed');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
 test('Parity routes are served with auth, and CSV export neutralizes spreadsheet formulas', async () => {
@@ -504,5 +504,5 @@ test('Parity routes are served with auth, and CSV export neutralizes spreadsheet
       assert.ok(!/^"?[=+\-@]/.test(line), 'cell starts with a formula character: ' + line);
     }
     assert.ok(csv.includes('عادي.pdf'), 'Arabic stays readable');
-  } finally { if (child) child.kill(); fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { if (child) child.kill(); fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

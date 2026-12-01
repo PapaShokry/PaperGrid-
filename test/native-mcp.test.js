@@ -24,5 +24,5 @@ test('native SQLite stdio MCP initializes, searches Arabic metadata, reads versi
   assert.equal(JSON.parse(replies[3].result.content[0].text).document.versions.length,1);
   assert.equal(replies[4].error.code,-32602);assert.equal(JSON.parse(replies[5].result.content[0].text).engine,'rust');assert.equal(replies[6].error.code,-32700);
   const large=spawnSync(bin,['native-mcp','--data-dir',data],{input:'x'.repeat(1024*1024+1)+'\n',encoding:'utf8',timeout:10000});assert.equal(large.status,0);assert.equal(JSON.parse(large.stdout).error.code,-32600);
- }finally{fs.rmSync(base,{recursive:true,force:true});}
+ }finally{fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });

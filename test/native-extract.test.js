@@ -33,5 +33,5 @@ test('Rust extracts bounded UTF-8 and UTF-16 Arabic text, hashes it and rejects 
   assert.equal(extract(a).text,'changed bytes after inventory');
   fs.unlinkSync(b);ok('native-scan','--data-dir',data,'--root',root);assert.equal(search('تقرير').hits.length,0,'missing source text excluded');
 
- }finally{fs.rmSync(base,{recursive:true,force:true});}
+ }finally{fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });

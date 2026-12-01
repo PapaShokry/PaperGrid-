@@ -142,6 +142,6 @@ test('native extract indexes real Arabic docx/xlsx/pptx and text PDF through the
     assert.equal(search('Lease agreement').length, 1, 'mixed English in Arabic docx found');
     assert.equal(search('صفحة').length, 1, 'docx footer indexed');
   } finally {
-    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

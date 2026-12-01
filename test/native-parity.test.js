@@ -136,5 +136,5 @@ test('Native settings, registries, fields, views, rules and file actions work on
     fails('files-restore', '--trash-path', trashed.trashPath, '--root', root, '--dest', path.join(base, 'outside-restore.pdf'));
 
     assert.equal(fs.readFileSync(path.join(source, 'db.json'), 'utf8'), raw, 'the imported snapshot is never rewritten');
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });

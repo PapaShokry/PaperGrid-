@@ -25,5 +25,5 @@ test('native lifecycle preserves legacy identity, creates stable new IDs, stores
   const backup=path.join(base,'backup');ok('native-backup','--data-dir',data,'--backup',backup);const restored=path.join(base,'restored');ok('native-restore','--backup',backup,'--output',restored);
   const out=path.join(base,'restored-version');ok('native-export-version','--data-dir',restored,'--id','legacy-a','--version','3','--output',out);assert.equal(fs.readFileSync(out,'utf8'),'version two is changed');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(legacy,'db.json'))),original);
- }finally{fs.rmSync(base,{recursive:true,force:true});}
+ }finally{fs.rmSync(base,{recursive:true,force:true,maxRetries:10,retryDelay:200});}
 });
