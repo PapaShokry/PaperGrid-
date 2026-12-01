@@ -40,7 +40,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     assert.match(await page.eval("document.querySelector('.doc-snippet mark').textContent"), /^\u0644\u0634\u0631\u0643[\u0629\u0647]$/, 'the hit is marked');
     assert.ok(await page.eval("/[\\u0600-\\u06ff]/.test(document.querySelector('.doc-snippet').textContent)"));
     assert.equal(await page.eval("getComputedStyle(document.querySelector('.doc-snippet')).unicodeBidi"), 'plaintext');
-    await page.screenshot('/tmp/snippets-ar.png');
+    await page.screenshot(require('path').join(require('os').tmpdir(), 'snippets-ar.png'));
 
     // Long text stays on one line with an ellipsis
     await search(page, 'Zebra', 1);
@@ -53,7 +53,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     await page.eval("document.getElementById('themeBtn').click()");
     await page.sleep(500);
     await search(page, 'Acme', 2);
-    await page.screenshot('/tmp/snippets-after-toggle.png');
+    await page.screenshot(require('path').join(require('os').tmpdir(), 'snippets-after-toggle.png'));
     await page.eval("document.getElementById('searchClear').click()");
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 4 && document.querySelectorAll('.doc-snippet').length === 0", 10000);
     assert.deepStrictEqual(page.errors, []);
