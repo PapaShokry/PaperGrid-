@@ -49,9 +49,8 @@ test('Rust UI first screen: scan a folder, see docs, edit tags, search, open set
   });
 });
 
-// Background extraction now fills text (textSource native-text) and /api/text-search finds it, but the UI's search box
-// calls /api/docs?q=, which only matches metadata. todo: reports without failing CI until docs?q= includes extracted text.
-test('Rust UI: a scanned text file becomes searchable by its content', { skip, todo: '/api/docs?q= does not search extracted text' }, async () => {
+// Background extraction fills text after a scan and the search box finds it.
+test('Rust UI: a scanned text file becomes searchable by its content', { skip }, async () => {
   await withUi({ files: { 'invoice.txt': 'Invoice 42 for the Acme project' } }, async (ui, page) => {
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 1", 15000);
     const extracted = await poll(async () => (await ui.api('api/text-search?q=Acme')).json.hits.length === 1, 20000);
