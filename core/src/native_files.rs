@@ -148,24 +148,101 @@ pub fn rename(root: &Path, current: &Path, new_name: &str) -> R<Value> {
     Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
 }
 
-/// Move a file to another folder inside the same watched root, optionally renaming it.
-pub fn move_to(root: &Path, current: &Path, rel_folder: &str, new_name: Option<&str>) -> R<Value> {
-    let real = inside_root(root, current)?;
-    let canonical_root = root.canonicalize()?;
+/// "report.pdf" -> "report (2).pdf", "report (3).pdf", ... the first name that is free in `dir`.
+fn unique_target(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = match name.rfind('.') { Some(i) if i > 0 => (&name[..i], &name[i..]), _ => (name, "") };
+    for n in 2..10000 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if fs::symlink_metadata(&candidate).is_err() { return candidate; }
+    }
+    dir.join(format!("{stem} (copy){ext}"))
+}
+
+/// Where a move or copy lands: the canonical root, the target folder (not created) and the file name.
+fn destination(root: &Path, real: &Path, rel_folder: &str, new_name: Option<&str>) -> R<(PathBuf, PathBuf, String)> {
+    let canonical_root = root.canonicalize().map_err(|_| error("the watched folder is not reachable"))?;
     let folder = rel_folder.replace('\\', "/");
     let folder = folder.trim_matches('/');
     if folder.split('/').any(|part| part == "..") { return Err(error("the target folder is outside the watched folder")); }
     let dir = if folder.is_empty() { canonical_root.clone() } else { canonical_root.join(folder) };
-    let name = match new_name { Some(n) => safe_name(n).ok_or_else(|| error("that file name cannot be used"))?, None => real.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| error("the file has no name"))? };
-    let target = dir.join(&name);
+    let name = match new_name {
+        Some(n) => safe_name(n).ok_or_else(|| error("that file name cannot be used"))?,
+        None => real.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| error("the file has no name"))?,
+    };
+    Ok((canonical_root, dir, name))
+}
+
+/// Move a file to another folder inside the same watched root, optionally renaming it.
+pub fn move_to(root: &Path, current: &Path, rel_folder: &str, new_name: Option<&str>) -> R<Value> {
+    move_to_opts(root, current, rel_folder, new_name, false)
+}
+
+/// Like `move_to`; with `keep_both` a name that is taken gets a " (2)" suffix instead of an error.
+pub fn move_to_opts(root: &Path, current: &Path, rel_folder: &str, new_name: Option<&str>, keep_both: bool) -> R<Value> {
+    let real = inside_root(root, current)?;
+    let (canonical_root, dir, name) = destination(root, &real, rel_folder, new_name)?;
+    let mut target = dir.join(&name);
     if target == real { return Ok(json!({"changed": false, "file": describe(&canonical_root, &real)})); }
     if target.starts_with(&real) { return Err(error("cannot move a folder into itself")); }
     fs::create_dir_all(&dir)?;
     let inside = dir.canonicalize()?;
     if !inside.starts_with(&canonical_root) { return Err(error("the target folder is outside the watched folder")); }
+    if keep_both && fs::symlink_metadata(&target).is_ok() { target = unique_target(&dir, &name); }
     free_target(&target)?;
     move_file(&real, &target)?;
     Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
+}
+
+/// Copy a file into another folder of the same watched root. Never overwrites: a taken name is an
+/// error, or gets a " (2)" suffix with `keep_both`. The copy is checked against the original by hash.
+pub fn copy_to(root: &Path, current: &Path, rel_folder: &str, new_name: Option<&str>, keep_both: bool) -> R<Value> {
+    let real = inside_root(root, current)?;
+    if !real.is_file() { return Err(error("only files can be copied")); }
+    let (canonical_root, dir, name) = destination(root, &real, rel_folder, new_name)?;
+    fs::create_dir_all(&dir)?;
+    let inside = dir.canonicalize()?;
+    if !inside.starts_with(&canonical_root) { return Err(error("the target folder is outside the watched folder")); }
+    let mut target = dir.join(&name);
+    if keep_both && fs::symlink_metadata(&target).is_ok() { target = unique_target(&dir, &name); }
+    free_target(&target)?;
+    let before = sha256_file(&real)?;
+    {
+        let mut source = fs::File::open(&real)?;
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&target)
+            .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { error("a file already exists at that path") } else { e.into() })?;
+        std::io::copy(&mut source, &mut out)?;
+        out.sync_all()?;
+    }
+    if sha256_file(&target)? != before {
+        let _ = fs::remove_file(&target);
+        return Err(error("the copy did not match the original; the original is untouched"));
+    }
+    Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
+}
+
+/// Dry run for move and copy: reports where the file would land and whether the name is taken.
+/// Touches nothing, not even the target folder.
+pub fn plan_transfer(root: &Path, current: &Path, rel_folder: &str, new_name: Option<&str>, keep_both: bool) -> R<Value> {
+    let real = inside_root(root, current)?;
+    let (canonical_root, dir, name) = destination(root, &real, rel_folder, new_name)?;
+    let wanted = dir.join(&name);
+    let same = wanted == real;
+    let exists = !same && fs::symlink_metadata(&wanted).is_ok();
+    let target = if exists && keep_both { unique_target(&dir, &name) } else { wanted };
+    let info = describe(&canonical_root, &target);
+    Ok(json!({"dryRun": true, "relPath": info["relPath"], "name": info["name"], "exists": exists,
+        "willRename": exists && keep_both, "sameFile": same}))
+}
+
+/// Request-level wrapper for the HTTP route: `body` carries folder, name, onConflict and dryRun.
+pub fn transfer_action(action: &str, root: &Path, file: &Path, body: &Value) -> (u16, Value) {
+    let folder = body["folder"].as_str().unwrap_or("");
+    let name = body["name"].as_str();
+    let keep = body["onConflict"].as_str() == Some("rename");
+    let result = if body["dryRun"] == true { plan_transfer(root, file, folder, name, keep) }
+        else if action == "copy" { copy_to(root, file, folder, name, keep) }
+        else { move_to_opts(root, file, folder, name, keep) };
+    match result { Ok(v) => (200, v), Err(e) => (409, json!({"error": e.to_string()})) }
 }
 
 fn trash_dir(data_dir: &Path) -> R<PathBuf> {
@@ -223,6 +300,7 @@ pub fn run(args: &[String]) -> R<Value> {
     let need = |name: &str| flag(name).ok_or_else(|| error(&format!("{name} required")));
     match args[0].as_str() {
         "files-rename" => rename(Path::new(&need("--root")?), Path::new(&need("--path")?), &need("--name")?),
+        "files-copy" => copy_to(Path::new(&need("--root")?), Path::new(&need("--path")?), &flag("--folder").unwrap_or_default(), flag("--name").as_deref(), args.iter().any(|a| a == "--keep-both")),
         "files-move" => move_to(Path::new(&need("--root")?), Path::new(&need("--path")?), &flag("--folder").unwrap_or_default(), flag("--name").as_deref()),
         "files-trash" => trash(Path::new(&need("--data-dir")?), Path::new(&need("--root")?), Path::new(&need("--path")?), &need("--id")?, &need("--name")?),
         "files-restore" => restore(Path::new(&need("--trash-path")?), Path::new(&need("--root")?), Path::new(&need("--dest")?)),
@@ -303,6 +381,48 @@ mod tests {
         let out = move_to(&root, &root.join("فواتير/2026/فاتورة.pdf"), "", Some("نهائي.pdf")).unwrap();
         assert_eq!(out["file"]["name"], json!("نهائي.pdf"));
         assert_eq!(out["file"]["relPath"], json!("نهائي.pdf"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_never_overwrites_and_keep_both_names_the_copy() {
+        let dir = workspace();
+        let root = dir.join("root");
+        let file = root.join("فاتورة.pdf");
+        let out = copy_to(&root, &file, "فواتير", None, false).unwrap();
+        assert_eq!(out["file"]["relPath"], json!("فواتير/فاتورة.pdf"));
+        assert!(file.is_file() && root.join("فواتير/فاتورة.pdf").is_file(), "copy leaves the original");
+        assert!(copy_to(&root, &file, "فواتير", None, false).is_err(), "taken name is an error");
+        assert_eq!(fs::read(root.join("فواتير/فاتورة.pdf")).unwrap(), b"one");
+        let out = copy_to(&root, &file, "فواتير", None, true).unwrap();
+        assert_eq!(out["file"]["name"], json!("فاتورة (2).pdf"));
+        let out = copy_to(&root, &file, "", None, true).unwrap();
+        assert_eq!(out["file"]["name"], json!("فاتورة (2).pdf"), "copy next to itself becomes (2)");
+        assert!(copy_to(&root, &file, "../x", None, true).is_err());
+        assert!(copy_to(&root, &root.join("فواتير"), "", None, true).is_err(), "folders are not copied");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn move_with_keep_both_and_dry_run_touch_nothing_unexpected() {
+        let dir = workspace();
+        let root = dir.join("root");
+        let file = root.join("فاتورة.pdf");
+        fs::write(root.join("فواتير/فاتورة.pdf"), b"other").unwrap();
+        assert!(move_to(&root, &file, "فواتير", None).is_err(), "default move refuses to overwrite");
+        let plan = plan_transfer(&root, &file, "فواتير", None, false).unwrap();
+        assert_eq!(plan["exists"], json!(true));
+        assert_eq!(plan["willRename"], json!(false));
+        let plan = plan_transfer(&root, &file, "فواتير", None, true).unwrap();
+        assert_eq!(plan["relPath"], json!("فواتير/فاتورة (2).pdf"));
+        let plan = plan_transfer(&root, &file, "جديد/2026", None, false).unwrap();
+        assert_eq!(plan["exists"], json!(false));
+        assert!(!root.join("جديد").exists(), "a dry run creates no folders");
+        assert!(file.is_file(), "a dry run moves nothing");
+        let out = move_to_opts(&root, &file, "فواتير", None, true).unwrap();
+        assert_eq!(out["file"]["name"], json!("فاتورة (2).pdf"));
+        assert!(!file.exists());
+        assert_eq!(fs::read(root.join("فواتير/فاتورة.pdf")).unwrap(), b"other", "the existing file is untouched");
         let _ = fs::remove_dir_all(dir);
     }
 
