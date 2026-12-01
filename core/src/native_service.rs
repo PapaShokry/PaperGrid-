@@ -63,7 +63,26 @@ fn relocation_meta(file:&Value)->Value{
 }
 
 fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
-    let clean=|p:&Path|{let resolved=p.canonicalize().unwrap_or_else(|_|p.to_path_buf());let text=resolved.to_string_lossy().replace('\\',"/");let text=text.trim_start_matches("//?/");if cfg!(windows){text.to_lowercase()}else{text.to_string()}};
+    // Canonicalize the deepest ancestor that exists, then re-attach the missing tail. A caller can
+    // hand us a file that is not on disk yet (a rename target, a deleted file), and its path must
+    // still land under the same root as the one that exists.
+    let clean=|p:&Path|{
+        let stripped=p.to_string_lossy().replace('\\',"/");
+        let stripped=stripped.trim_start_matches("//?/");
+        let mut probe=std::path::PathBuf::from(stripped);
+        let mut tail:Vec<String>=Vec::new();
+        let base=loop {
+            if let Ok(resolved)=probe.canonicalize(){break resolved;}
+            let Some(name)=probe.file_name().map(|n|n.to_string_lossy().to_string()) else {break probe.to_path_buf()};
+            tail.push(name);
+            if !probe.pop(){break probe.to_path_buf();}
+        };
+        let text=base.to_string_lossy().replace('\\',"/");
+        let text=text.trim_start_matches("//?/");
+        let mut text=text.trim_end_matches('/').to_string();
+        for t in tail.iter().rev(){text.push('/');text.push_str(t);}
+        if cfg!(windows){text.to_lowercase()}else{text}
+    };
     let target=clean(Path::new(path));
     roots.iter().filter(|root|{let r=clean(root);target==r||target.starts_with(&(r.trim_end_matches('/').to_string()+"/"))}).max_by_key(|root|root.as_os_str().len()).cloned()
 }
