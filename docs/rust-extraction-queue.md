@@ -36,4 +36,10 @@ One model call runs at a time across the whole service, including the Settings t
 
 OCR of a PDF takes one image per page. JPEG (DCTDecode) streams go to the model unchanged. Flate-compressed 1, 2, 4 and 8 bit gray and 8 bit RGB images (including ICC gray/RGB and image masks, with or without PNG predictors) are wrapped as PNG without decoding pixels. CCITT, JBIG2, JPEG 2000, LZW, run-length, indexed, CMYK, 16 bit and TIFF-predictor images fail the job with an error that names the format and the page, and no model call is made. Pages with only vector text or drawings still cannot be rendered to an image natively.
 
-Ask splits each candidate document into 1200 character chunks with 200 characters of overlap and sends the chunks that share the most question terms (Arabic spelling variants folded as in search). Embeddings are still stored per document; per-chunk vectors need a storage table owned by the core agent.
+Ask splits each candidate document into 1200 character chunks with 200 characters of overlap and sends the chunks that share the most question terms (Arabic spelling variants folded as in search).
+
+## Per-chunk embeddings
+
+Embedding jobs now chunk the extracted text (same 1200/200 layout, at most 200 chunks per document) and embed each chunk. The job result carries the per-chunk vectors and their character offsets plus the mean vector; the queue applies them through `Storage::apply_chunk_embeddings` (hash-checked, atomic per document) and still stores the mean as the whole-document embedding via `apply_model_result`.
+
+Ask ranks chunks, not whole documents, for every document that has chunk rows: it reads the current chunk vectors (same current-hash, not-missing, not-trashed filter as `Storage::chunk_search`), takes up to two chunks per document, and slices the chunk text from the stored character offsets. Documents without chunk rows still match by their whole-document embedding, so older libraries keep working until they are re-embedded. Batch embed eligibility reads `embedding_chunks`, so a document whose chunks are stale is re-queued.

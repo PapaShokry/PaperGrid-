@@ -74,23 +74,10 @@ fn doc_text(c: &Connection, id: &str) -> Option<String> {
     let raw: String = c.query_row("SELECT e.json FROM live_documents d JOIN extracted e ON e.key=d.path_key WHERE d.id=?1", [id], |r| r.get(0)).ok()?;
     serde_json::from_str::<Value>(&raw).ok()?["text"].as_str().map(|s| s.to_string())
 }
-/// Splits text into overlapping chunks on character boundaries, preferring to break at whitespace.
+/// Splits text into the same overlapping chunks the embedding jobs use.
 pub(crate) fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= size { return if text.trim().is_empty() { vec![] } else { vec![text.trim().to_string()] }; }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let mut end = (start + size).min(chars.len());
-        if end < chars.len() {
-            if let Some(back) = chars[start + size / 2..end].iter().rposition(|c| c.is_whitespace()) { end = start + size / 2 + back + 1; }
-        }
-        let piece: String = chars[start..end].iter().collect();
-        if !piece.trim().is_empty() { out.push(piece.trim().to_string()); }
-        if end >= chars.len() { break; }
-        start = end.saturating_sub(overlap).max(start + 1);
-    }
-    out
+    model_queue::chunk_spans(text, size, overlap).into_iter().map(|(a, b)| chars[a..b].iter().collect::<String>().trim().to_string()).collect()
 }
 
 /// The `n` chunks of a document that share the most distinct question terms (Arabic spelling variants are
@@ -443,7 +430,8 @@ impl Models {
         let c = ro(&self.dir)?;
         let mut stmt = c.prepare("SELECT d.id,d.json,e.json FROM live_documents d LEFT JOIN extracted e ON e.key=d.path_key ORDER BY d.id")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
-        let embedded: HashMap<String, String> = c.prepare("SELECT id,sha256 FROM embeddings").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()).unwrap_or_default();
+        // A document is embedded when it has chunk vectors for its current content hash.
+        let embedded: HashMap<String, String> = c.prepare("SELECT DISTINCT id,sha256 FROM embedding_chunks").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()).unwrap_or_default();
         let (model_kind, label) = match kind { "ocr" => ("ocr", "Running OCR"), "summary" => ("summary", "Writing AI summaries"), "embed" => ("embedding", "Building the semantic index"), _ => ("enrich", "Filling metadata with AI") };
         let mut jobs = Vec::new();
         for (id, raw, ext_json) in rows {
@@ -467,20 +455,54 @@ impl Models {
 }
 fn model_queue_now() -> String { model_queue::request_now() }
 
+/// Every chunk vector that belongs to the document's current content, read-only. The filter is the one
+/// `Storage::chunk_search` applies (current hash, not missing, not trashed); a test checks the two agree.
+pub(crate) fn chunk_vectors(c: &Connection) -> Vec<(String, u64, u64, u64, Vec<f64>)> {
+    let Ok(mut stmt) = c.prepare("SELECT c.id,c.n,c.start_char,c.end_char,c.vector FROM embedding_chunks c JOIN live_documents d ON d.id=c.id WHERE json_extract(d.json,'$.sha256')=c.sha256 AND COALESCE(json_extract(d.json,'$.missing'),0)!=1 AND COALESCE(json_extract(d.json,'$.trashed'),0)!=1") else { return vec![] };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?, r.get::<_, String>(4)?))) else { return vec![] };
+    rows.flatten().filter_map(|(id, n, s, e, v)| serde_json::from_str::<Vec<f64>>(&v).ok().map(|v| (id, n, s, e, v))).collect()
+}
+
+/// Nearest chunks by cosine similarity, best first; vectors of another length are ignored.
+pub(crate) fn nearest_chunks(rows: &[(String, u64, u64, u64, Vec<f64>)], query: &[f64], limit: usize) -> Vec<(String, u64, u64, u64, f64)> {
+    let mut scored: Vec<(String, u64, u64, u64, f64)> = rows.iter().filter(|r| r.4.len() == query.len()).map(|r| (r.0.clone(), r.1, r.2, r.3, cosine(query, &r.4))).collect();
+    scored.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(limit.clamp(1, 100));
+    scored
+}
+
 /// Ask: semantic candidates (question embedding vs stored document vectors) plus keyword hits, then one answer job.
 fn ask(dir: &Path, queue: &Queue, question: &str, max: usize, hits: Vec<Value>, embed_on: bool) -> (u16, Value) {
     let c = match ro(dir) { Ok(c) => c, Err(e) => return (422, json!({"error": e.to_string()})) };
     let mut picked: Vec<(String, String)> = Vec::new(); // (doc id, excerpt)
     if embed_on {
-        let vectors: Vec<(String, Vec<f64>)> = c.prepare("SELECT id,json FROM embeddings").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().filter_map(|(id, j)| serde_json::from_str::<Value>(&j).ok().and_then(|v| v["vector"].as_array().map(|a| (id, a.iter().filter_map(|x| x.as_f64()).collect())))).collect()).unwrap_or_default()).unwrap_or_default();
-        if !vectors.is_empty() {
+        let chunk_rows = chunk_vectors(&c);
+        let chunked: std::collections::HashSet<String> = chunk_rows.iter().map(|r| r.0.clone()).collect();
+        // Whole-document vectors only for documents that have no chunks yet.
+        let vectors: Vec<(String, Vec<f64>)> = c.prepare("SELECT id,json FROM embeddings").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().filter_map(|(id, j)| serde_json::from_str::<Value>(&j).ok().and_then(|v| v["vector"].as_array().map(|a| (id, a.iter().filter_map(|x| x.as_f64()).collect::<Vec<f64>>())))).filter(|(id, _)| !chunked.contains(id)).collect()).unwrap_or_default()).unwrap_or_default();
+        if !vectors.is_empty() || !chunk_rows.is_empty() {
             if let Ok(job) = queue.enqueue("embedding", None, None, &json!({"text": question}), 100) {
                 if let Ok(j) = wait_job(dir, job, 180, false) {
                     let qv: Vec<f64> = j["result"]["vector"].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+                    // Best chunks first: their own text, at most two per document.
+                    let mut per_doc: Vec<(String, Vec<(u64, u64)>)> = Vec::new();
+                    for (id, _n, start, end, score) in nearest_chunks(&chunk_rows, &qv, max * 3) {
+                        if score <= 0.2 { continue; }
+                        match per_doc.iter_mut().find(|d| d.0 == id) {
+                            Some(d) => { if d.1.len() < 2 { d.1.push((start, end)); } }
+                            None => { if per_doc.len() < max { per_doc.push((id, vec![(start, end)])); } }
+                        }
+                    }
+                    for (id, mut spans) in per_doc {
+                        spans.sort();
+                        let text: Vec<char> = doc_text(&c, &id).unwrap_or_default().chars().collect();
+                        let parts: Vec<String> = spans.iter().filter(|(s, e)| (*s as usize) < text.len() && s < e).map(|(s, e)| text[*s as usize..(*e as usize).min(text.len())].iter().collect::<String>().trim().to_string()).filter(|t| !t.is_empty()).collect();
+                        if !parts.is_empty() { picked.push((id, parts.join("\n...\n"))); }
+                    }
                     let mut scored: Vec<(f64, &String)> = vectors.iter().map(|(id, v)| (cosine(&qv, v), id)).collect();
                     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                    for (score, id) in scored.into_iter().take(max).filter(|(s, _)| *s > 0.2) {
-                        let _ = score;
+                    for (_, id) in scored.into_iter().take(max).filter(|(s, _)| *s > 0.2) {
+                        if picked.len() >= max { break; }
                         let text = doc_text(&c, id).unwrap_or_default();
                         let best = best_chunks(&text, question, 2).join("\n...\n");
                         if !best.is_empty() { picked.push((id.clone(), best)); }
@@ -562,5 +584,57 @@ mod tests {
         assert!(english[0].contains("warranty expires in June"));
         assert!(chunk_text("   ", 1200, 200).is_empty());
         assert_eq!(chunk_text("short", 1200, 200), vec!["short".to_string()]);
+    }
+
+    #[test]
+    fn chunk_spans_cover_the_text_and_match_the_stored_offsets() {
+        let text = "كلمة ".repeat(900);
+        let spans = model_queue::chunk_spans(&text, 1200, 200);
+        assert!(spans.len() >= 4);
+        let n = text.chars().count();
+        assert_eq!(spans[0].0, 0);
+        assert_eq!(spans.last().unwrap().1, n, "the last chunk ends at the end of the text");
+        assert!(spans.windows(2).all(|w| w[1].0 < w[0].1 && w[1].0 > w[0].0), "chunks overlap and move forward");
+        assert!(spans.iter().all(|(a, b)| b - a <= 1200));
+        assert!(model_queue::chunk_spans("  \n ", 1200, 200).is_empty());
+    }
+
+    #[test]
+    fn ask_reads_the_same_current_chunks_that_storage_searches() {
+        let stamp = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let dir = std::env::temp_dir().join(format!("pg-chunks-lib-{stamp}"));
+        let root = std::env::temp_dir().join(format!("pg-chunks-lib-{stamp}-docs"));
+        let legacy = std::env::temp_dir().join(format!("pg-chunks-lib-{stamp}-legacy"));
+        for d in [&dir, &root, &legacy] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(legacy.join("db.json"), r#"{"version":1,"documents":[]}"#).unwrap();
+        std::fs::write(root.join("a.txt"), "first document about electricity bills").unwrap();
+        std::fs::write(root.join("b.txt"), "second document about warranty terms").unwrap();
+        let mut lib = Storage::open(&dir, true).unwrap();
+        lib.import(&legacy).unwrap();
+        lib.add_root(&root, None).unwrap();
+        lib.scan_roots().unwrap();
+        lib.extract(&root.join("a.txt")).unwrap();
+        lib.extract(&root.join("b.txt")).unwrap();
+        let docs = lib.search("", 0, 10).unwrap();
+        let ids: Vec<(String, String)> = docs["documents"].as_array().unwrap().iter().map(|d| (d["document"]["id"].as_str().unwrap().to_string(), d["document"]["sha256"].as_str().unwrap().to_string())).collect();
+        assert_eq!(ids.len(), 2);
+        lib.apply_chunk_embeddings(&ids[0].0, &ids[0].1, "m", &[json!({"n": 0, "start": 0, "end": 5, "vector": [1.0, 0.0]}), json!({"n": 1, "start": 5, "end": 9, "vector": [0.6, 0.8]})]).unwrap();
+        lib.apply_chunk_embeddings(&ids[1].0, &ids[1].1, "m", &[json!({"n": 0, "start": 0, "end": 9, "vector": [0.0, 1.0]})]).unwrap();
+        let q = [0.1, 1.0];
+        let theirs = lib.chunk_search(&q, 10).unwrap();
+        let c = ro(&dir).unwrap();
+        let mine = nearest_chunks(&chunk_vectors(&c), &q, 10);
+        assert_eq!(theirs.len(), mine.len());
+        for (t, m) in theirs.iter().zip(&mine) {
+            assert_eq!((t["id"].as_str().unwrap(), t["n"].as_u64().unwrap(), t["start"].as_u64().unwrap(), t["end"].as_u64().unwrap()), (m.0.as_str(), m.1, m.2, m.3));
+            assert!((t["score"].as_f64().unwrap() - m.4).abs() < 1e-9);
+        }
+        // A trashed file stops answering in both.
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        lib.scan_roots().unwrap();
+        assert_eq!(lib.chunk_search(&q, 10).unwrap().len(), nearest_chunks(&chunk_vectors(&c), &q, 10).len());
+        assert_eq!(nearest_chunks(&chunk_vectors(&c), &q, 10).iter().filter(|m| m.0 == ids[1].0).count(), 0);
+        drop(c); drop(lib);
+        for d in [&dir, &root, &legacy] { let _ = std::fs::remove_dir_all(d); }
     }
 }

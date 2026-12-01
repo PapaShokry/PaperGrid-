@@ -16,7 +16,9 @@ pub fn enqueue_for_document(q: &Queue, s: &Storage, doc_id: &str, kind: &str, te
     let mut input = json!({"docId": doc_id, "sha256": sha});
     match kind {
         "ocr" => { input["path"] = json!(doc["path"].as_str().ok_or("document path missing")?); }
-        "summary" | "embedding" | "enrich" => { input["text"] = json!(text.ok_or("text required for this job kind")?); }
+        "summary" | "enrich" => { input["text"] = json!(text.ok_or("text required for this job kind")?); }
+        // Embedding jobs for a document are chunked: one vector per chunk, stored through apply_chunk_embeddings.
+        "embedding" => { input["text"] = json!(text.ok_or("text required for this job kind")?); input["chunks"] = json!(true); }
         _ => return Err("kind must be ocr, summary or embedding".into()),
     }
     // The hash is part of the dedupe key, so an edited document gets fresh jobs and an unchanged one is never redone.
@@ -88,6 +90,11 @@ pub fn apply_done_with(q: &Queue, s: &mut Storage, mut parity: Option<&mut crate
         let outcome = if kind == "enrich" {
             if let Some(p) = parity.as_deref_mut() { register_tags(p, &result); }
             apply_enrich(s, &doc, sha, &result)
+        } else if kind == "embedding" && result["chunks"].is_array() {
+            // Chunk vectors first; the mean vector keeps the whole-document fallback current as well.
+            let chunks = result["chunks"].as_array().cloned().unwrap_or_default();
+            s.apply_chunk_embeddings(&doc, sha, result["model"].as_str().unwrap_or(""), &chunks)
+                .and_then(|_| s.apply_model_result(&doc, &kind, &result, sha))
         } else { s.apply_model_result(&doc, &kind, &result, sha) };
         match outcome {
             Ok(_) => { q.mark_applied(id, None)?; applied += 1; }

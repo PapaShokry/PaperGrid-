@@ -231,6 +231,31 @@ pub fn embed(p: &Provider, text: &str) -> Result<Vec<f64>, CallError> {
     parse_embed(&p.kind, &v).map_err(|e| CallError { msg: e.to_string(), transient: false })
 }
 
+// ---------------- chunking ----------------
+pub const CHUNK_SIZE: usize = 1200;
+pub const CHUNK_OVERLAP: usize = 200;
+/// A document longer than this many chunks (about 240,000 characters) is refused rather than embedded in part.
+pub const MAX_CHUNKS: usize = 200;
+
+/// Character ranges `(start, end)` of overlapping chunks, preferring to break at whitespace. Blank ranges are skipped.
+pub fn chunk_spans(text: &str, size: usize, overlap: usize) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let blank = |a: usize, b: usize| chars[a..b].iter().all(|c| c.is_whitespace());
+    if chars.len() <= size { return if blank(0, chars.len()) { vec![] } else { vec![(0, chars.len())] }; }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut end = (start + size).min(chars.len());
+        if end < chars.len() {
+            if let Some(back) = chars[start + size / 2..end].iter().rposition(|c| c.is_whitespace()) { end = start + size / 2 + back + 1; }
+        }
+        if !blank(start, end) { out.push((start, end)); }
+        if end >= chars.len() { break; }
+        start = end.saturating_sub(overlap).max(start + 1);
+    }
+    out
+}
+
 // ---------------- job execution ----------------
 fn read_image(path: &str) -> R<Vec<u8>> {
     let md = fs::symlink_metadata(path)?;
@@ -271,6 +296,24 @@ fn run_job(kind: &str, input: &Value, resolve: Resolver) -> Result<Value, CallEr
         }
         "embedding" => {
             let t = input["text"].as_str().ok_or_else(|| perm(err("embedding job needs text")))?;
+            if input["chunks"] == true {
+                // One vector per chunk, with character offsets into `text`, plus their mean as the whole-document vector.
+                let chars: Vec<char> = t.chars().collect();
+                let spans = chunk_spans(t, CHUNK_SIZE, CHUNK_OVERLAP);
+                if spans.is_empty() { return Err(perm(err("document has no text to embed"))); }
+                if spans.len() > MAX_CHUNKS { return Err(perm(err("document is too long to embed in chunks"))); }
+                let mut chunks = Vec::new();
+                let mut mean: Vec<f64> = Vec::new();
+                for (n, (start, end)) in spans.iter().enumerate() {
+                    let piece: String = chars[*start..*end].iter().collect();
+                    let v = embed(&p, &piece)?;
+                    if mean.is_empty() { mean = vec![0.0; v.len()]; }
+                    if v.len() != mean.len() { return Err(perm(err("provider returned vectors of different lengths"))); }
+                    for (m, x) in mean.iter_mut().zip(&v) { *m += x / spans.len() as f64; }
+                    chunks.push(json!({"n": n, "start": start, "end": end, "vector": v}));
+                }
+                return Ok(json!({"dims": mean.len(), "vector": mean, "chunks": chunks, "model": p.model, "provider": p.id}));
+            }
             let t: String = t.chars().take(16_000).collect();
             let v = embed(&p, &t)?;
             Ok(json!({"dims": v.len(), "vector": v, "model": p.model, "provider": p.id}))
