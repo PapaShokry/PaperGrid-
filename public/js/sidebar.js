@@ -61,13 +61,28 @@ function renderSidebar() {
 }
 
 /** Nested folders of the selected watched folder, so you can move between them. */
+function folderOpenKey() { return 'pg.folderOpen.' + (state.rootId || ''); }
+function loadFolderOpen() {
+  if (state.folderOpen && state.folderOpenRoot === state.rootId) return state.folderOpen;
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(folderOpenKey()) || '[]'); } catch (e) { saved = []; }
+  state.folderOpenRoot = state.rootId;
+  return (state.folderOpen = new Set(Array.isArray(saved) ? saved : []));
+}
+function saveFolderOpen() {
+  try { localStorage.setItem(folderOpenKey(), JSON.stringify(Array.from(state.folderOpen || []))); } catch (e) { /* private mode */ }
+}
+
 function renderFolderTree() {
   const host = $('#folderTree');
   if (!host) return;
   const tree = state.folderTree || [];
-  if (!state.rootId || !tree.length) { host.innerHTML = ''; return; }
-  const open = state.folderOpen || (state.folderOpen = new Set());
+  if (!state.rootId || !tree.length) { host.innerHTML = state.rootId ? '<div class="tree-tools"><button class="tree-tool" data-newfolder title="New folder">+ New folder</button></div>' : ''; return; }
+  const open = loadFolderOpen();
   const cur = state.folderPath || '';
+  // A selected folder is always visible: open its ancestors.
+  const curParts = cur ? cur.split('/') : [];
+  for (let i = 1; i < curParts.length; i++) open.add(curParts.slice(0, i).join('/'));
   const visible = tree.filter((f) => {
     const parts = f.path.split('/');
     if (parts.length === 1) return true;
@@ -75,13 +90,39 @@ function renderFolderTree() {
     return true;
   });
   const hasKids = (p) => tree.some((f) => f.path.startsWith(p + '/'));
-  host.innerHTML = '<button class="side-item tree-item' + (cur ? '' : ' active') + '" data-folder="" style="padding-left:14px"><span class="label">All files</span></button>' +
+  const rootCount = tree.filter((f) => f.path.indexOf('/') === -1).reduce((n, f) => n + (f.count || 0), 0);
+  host.innerHTML = '<div class="tree-tools"><button class="tree-tool" data-treeall="expand" title="Expand all">Expand</button><button class="tree-tool" data-treeall="collapse" title="Collapse all">Collapse</button><button class="tree-tool" data-newfolder title="New folder">+ New folder</button></div>' +
+    '<div role="tree" aria-label="Folders">' +
+    '<button role="treeitem" class="side-item tree-item' + (cur ? '' : ' active') + '" data-folder="" aria-selected="' + (!cur) + '" style="padding-left:14px"><span class="label">All files</span></button>' +
     visible.map((f) => {
       const parts = f.path.split('/');
-      return '<button class="side-item tree-item' + (cur === f.path ? ' active' : '') + '" data-folder="' + esc(f.path) + '" style="padding-left:' + (14 + parts.length * 12) + 'px">' +
-        (hasKids(f.path) ? '<span class="tree-caret" data-toggle="' + esc(f.path) + '">' + (open.has(f.path) ? '\u25be' : '\u25b8') + '</span>' : '<span class="tree-caret"></span>') +
-        '<span class="label" title="' + esc(f.path) + '">' + esc(parts[parts.length - 1]) + '</span><span class="num">' + f.count + '</span></button>';
-    }).join('');
+      const kids = hasKids(f.path);
+      return '<button role="treeitem" class="side-item tree-item' + (cur === f.path ? ' active' : '') + '" data-folder="' + esc(f.path) + '" aria-selected="' + (cur === f.path) + '"' + (kids ? ' aria-expanded="' + open.has(f.path) + '"' : '') + ' style="padding-left:' + (14 + parts.length * 12) + 'px">' +
+        (kids ? '<span class="tree-caret" data-toggle="' + esc(f.path) + '">' + (open.has(f.path) ? '\u25be' : '\u25b8') + '</span>' : '<span class="tree-caret"></span>') +
+        '<span class="label" title="' + esc(f.path) + '" dir="auto">' + esc(parts[parts.length - 1]) + '</span><span class="num">' + f.count + '</span></button>';
+    }).join('') + '</div>';
+}
+
+/** Arrow keys walk the tree: Up/Down move, Right opens, Left closes, Enter opens the folder's files. */
+function bindFolderTreeKeys() {
+  const host = $('#folderTree');
+  if (!host) return;
+  host.addEventListener('keydown', (e) => {
+    const item = e.target.closest && e.target.closest('[data-folder]');
+    if (!item || !['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'].includes(e.key)) return;
+    const items = Array.from(host.querySelectorAll('[data-folder]'));
+    const i = items.indexOf(item);
+    const path = item.dataset.folder;
+    const open = loadFolderOpen();
+    if (e.key === 'ArrowDown' && items[i + 1]) items[i + 1].focus();
+    else if (e.key === 'ArrowUp' && items[i - 1]) items[i - 1].focus();
+    else if (e.key === 'ArrowRight' && path && item.hasAttribute('aria-expanded') && !open.has(path)) { open.add(path); saveFolderOpen(); renderFolderTree(); host.querySelector('[data-folder="' + CSS.escape(path) + '"]').focus(); }
+    else if (e.key === 'ArrowLeft' && path) {
+      if (open.has(path)) { open.delete(path); saveFolderOpen(); renderFolderTree(); host.querySelector('[data-folder="' + CSS.escape(path) + '"]').focus(); }
+      else { const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''; const up = host.querySelector('[data-folder="' + CSS.escape(parent) + '"]'); if (up) up.focus(); }
+    } else return;
+    e.preventDefault();
+  });
 }
 
 async function loadFolderTree() {

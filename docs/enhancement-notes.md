@@ -1,0 +1,12 @@
+# Enhancement agent notes (folder tree, cut/copy/move)
+
+STATUS (update every ~30 min)
+
+## 2026-12-02 00:00 EET
+Done on main:
+- core/src/native_files.rs: copy_to, move_to_opts (keep-both naming), plan_transfer (dry run), transfer_action; tests.
+- core/src/native_fileops.rs: POST /api/files/plan | apply | undo, POST /api/folders/create, journal (fileops-journal.json, newest 50); tests. Hook in native_service.rs (one `else if` block; doc_action and root_of are pub(crate)).
+- test/native-fileops.test.js (HTTP, real service).
+- UI: public/js/tree.js (cut/copy/paste, Move to / Copy to picker, confirm dialog from the dry run, undo toast, drag and drop onto tree folders, right-click menu, Ctrl+X/C/V), sidebar.js tree (remembered open state, arrow keys, Expand/Collapse, New folder, drop highlight), data.js (bulk buttons, paste chip, draggable rows), ui16.css; test/native-ui-transfer.test.js.
+Rules kept: confirm before any file change, never overwrite (skip or "(2)"), undo for moves and copies, root-bound (files of another watched folder are left out).
+Next: report SHAs to main, cherry-pick to rust-standalone through the release owner, then polish (copy across watched folders is refused by design).
