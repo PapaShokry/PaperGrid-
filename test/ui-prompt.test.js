@@ -32,6 +32,9 @@ test('add tag, bulk tag and bulk correspondent work without window.prompt, and e
     await page.eval("document.querySelector('#checkAll').click()");
     await page.waitFor("!!document.querySelector('[data-bulk=\"tag\"]')");
     for (const [kind, value] of [['tag', 'alpha'], ['correspondent', 'Bob']]) {
+      // The selection can be dropped by the refresh after the previous bulk edit: select again if so.
+      await page.eval("(() => { if (!document.querySelector('[data-bulk=\"" + kind + "\"]')) { const c = document.querySelector('#checkAll'); if (c && !c.checked) c.click(); } })()");
+      await page.waitFor("!!document.querySelector('[data-bulk=\"" + kind + "\"]')");
       await page.eval("document.querySelector('[data-bulk=\"" + kind + "\"]').click()");
       await page.waitFor("!!document.querySelector('#askTextInput')");
       await page.eval("(() => { const i = document.querySelector('#askTextInput'); i.value = '" + value + "'; document.querySelector('#askTextOk').click(); })()");
