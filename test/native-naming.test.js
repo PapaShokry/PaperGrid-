@@ -97,6 +97,15 @@ test('Native naming: dry run, confirm, no overwrite, undo, saved schemes', async
     assert.equal(left.left.length, 1);
     assert.equal(fs.existsSync(path.join(watch, 'delta.txt')), true);
 
+    // The same batch is undoable through the shared file journal, with the content hash checked.
+    const third = (await api('POST', '/api/naming/apply', { items: [{ id: alpha.id, to: 'omega.txt', toFolder: '' }], confirm: true })).json;
+    assert.equal(third.renamed, 1);
+    assert.equal(third.opId, third.batchId);
+    const shared = await api('POST', '/api/files/undo', { opId: third.opId });
+    assert.equal(shared.status, 200);
+    assert.equal(shared.json.undone.length, 1);
+    assert.equal(fs.existsSync(path.join(watch, 'Alpha Report.TXT')), true);
+
     // Saved schemes: unknown tokens warn, duplicates refuse, default writes settings.naming.
     const made = await api('POST', '/api/naming/schemes', { name: 'Invoices', template: '{date}_{nope}_{title}', folderTemplate: '{year}' });
     assert.equal(made.status, 201);
