@@ -138,6 +138,12 @@ impl Parity {
         Ok((serde_json::from_str(&raw)?, revision))
     }
 
+    /// The model settings with their keys, for in-process use only (never serialized to a client).
+    pub fn model_settings(&self) -> R<Value> {
+        let (s, _) = self.raw_settings()?;
+        Ok(json!({"ai": s["ai"], "vlm": s["vlm"], "embed": s["embed"], "ollama": s["ollama"]}))
+    }
+
     /// Settings as a client may see them: secrets replaced by an empty string, presence listed separately.
     pub fn settings(&self) -> R<Value> {
         let (mut settings, revision) = self.raw_settings()?;

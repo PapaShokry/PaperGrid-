@@ -172,6 +172,9 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     let mut parity=crate::native_parity::Parity::open(lib.dir()).ok();
     // Live updates for the embedded UI: every open tab holds a channel on this hub.
     let hub=crate::native_boot::Hub::new();
+    // Models, providers and AI routes. The queue worker runs on its own thread; failure to start it
+    // (for example another process owns the queue) leaves the rest of the service working.
+    let mut models=parity.as_ref().and_then(|p|match crate::native_models::Models::start(lib.dir(),p,hub.clone()){Ok(m)=>Some(m),Err(e)=>{eprintln!("Model queue unavailable: {e}");None}});
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
     loop {
@@ -184,6 +187,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
             pending=None;last_reconcile=std::time::Instant::now();
         }
+        if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib);} }
         let mut req=match server.recv_timeout(std::time::Duration::from_millis(100)){Ok(Some(req))=>req,Ok(None)=>continue,Err(e)=>{eprintln!("HTTP accept failed: {e}");std::thread::sleep(std::time::Duration::from_millis(100));continue;}};
         let auth=req.headers().iter().find(|h|h.field.equiv("Authorization")).map(|h|h.value.as_str()).unwrap_or("");
         let host=req.headers().iter().find(|h|h.field.equiv("Host")).map(|h|h.value.as_str()).unwrap_or("");
@@ -211,6 +215,17 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let rx=hub.subscribe();
             std::thread::spawn(move||crate::native_boot::stream(socket,rx));
             let _=lib.log("events",200);
+            continue;
+        }
+        // Model routes answer from their own threads when slow, so they are handled before the
+        // request/response chain and respond to the request themselves.
+        if host_ok && authorized && !origin && models.is_some() && parity.is_some() && crate::native_models::claims(req.method().as_str(),&path) {
+            let method=req.method().as_str().to_string();
+            let ev=match (models.as_mut(),parity.as_mut()){
+                (Some(m),Some(p))=>m.serve(req,&method,crate::native_models::Ctx{path:&path,params:&params,parity:p,lib:&mut lib,allow_write}),
+                _=>"models-unavailable"
+            };
+            let _=lib.log(ev,200);
             continue;
         }
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
@@ -386,6 +401,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     Some(mut r) => {
                         if let Some((ct,text))=r.text { content_type=ct; text_body=Some(text); }
                         if allow_write { apply_record_changes(&mut lib,&path,&method,&mut r.body); }
+                        if method!="GET" && path=="/api/settings" { if let (Some(m),Some(p))=(models.as_ref(),parity.as_ref()) { m.refresh(p); } }
                         (r.status,r.body)
                     }
                     None => (404,json!({"error":"route unavailable"}))

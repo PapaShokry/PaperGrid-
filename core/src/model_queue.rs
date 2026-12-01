@@ -16,7 +16,57 @@ const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 const MAX_TEXT_IN: usize = 400_000;
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 const OCR_PROMPT: &str = "Transcribe all text in this image exactly as written. Preserve Arabic and English, reading order, line breaks and tables as plain text. Output only the transcription, no commentary.";
+const ASK_PROMPT: &str = "You answer questions using only the document excerpts provided. Excerpts may be Arabic, English or mixed. Answer in the language of the question. Every statement must come from the excerpts and end with its source number in brackets, like [1]. If the excerpts do not contain the answer, say so.";
+const ENRICH_PROMPT: &str = "Read the document and reply with one JSON object only, no prose. Keys (omit any you are not sure of): correspondent (string), docType (string), docDate (YYYY-MM-DD), expiryDate (YYYY-MM-DD), amount (number), tags (array of up to 5 short strings). Use only information in the document.";
 const SUMMARY_PROMPT: &str = "Summarize the document below in 3 to 6 sentences, in the language the document is mostly written in. Use only information in the document. Output only the summary.";
+
+// ---------------- one model call at a time, and a live request log ----------------
+/// Every provider call (queue worker or a direct Settings test) holds this gate, so a small GPU or
+/// a free-tier API never sees two requests at once.
+pub static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REQLOG: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+static REQSEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn clean_url(url: &str) -> String {
+    let no_q = url.split(['?', '#']).next().unwrap_or("");
+    no_q.chars().take(160).collect()
+}
+fn iso_now() -> String {
+    let ms = now_ms();
+    let (secs, milli) = (ms / 1000, ms % 1000);
+    let days = secs.div_euclid(86400); let rem = secs.rem_euclid(86400);
+    // civil-from-days
+    let z = days + 719468; let era = z.div_euclid(146097); let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1; let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", if m <= 2 { y + 1 } else { y }, m, d, rem / 3600, rem % 3600 / 60, rem % 60, milli)
+}
+/// Live request entries in the shape Settings shows: no prompts, no keys, no document text.
+pub fn request_list(after: u64) -> Vec<Value> {
+    let log = REQLOG.lock().map(|l| l.clone()).unwrap_or_default();
+    let v: Vec<Value> = log.into_iter().filter(|e| e["id"].as_u64().unwrap_or(0) > after).collect();
+    let n = v.len(); v.into_iter().skip(n.saturating_sub(100)).collect()
+}
+fn log_start(kind: &str, model: &str, url: &str) -> u64 {
+    let id = REQSEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if let Ok(mut l) = REQLOG.lock() {
+        l.push(json!({"id": id, "kind": kind, "model": model, "url": clean_url(url), "startedAt": iso_now(), "status": "running", "http": null, "ms": null, "error": null}));
+        while l.len() > 200 { l.remove(0); }
+    }
+    id
+}
+fn log_end(id: u64, ok: bool, http: Option<u16>, ms: u128, error: Option<&str>) {
+    if let Ok(mut l) = REQLOG.lock() {
+        if let Some(e) = l.iter_mut().find(|e| e["id"] == id) {
+            e["status"] = json!(if ok { "ok" } else { "error" }); e["http"] = json!(http); e["ms"] = json!(ms as u64);
+            e["error"] = json!(error.map(|x| x.chars().take(200).collect::<String>()));
+        }
+    }
+}
+pub fn request_now() -> String { iso_now() }
+/// Records a request that is not a provider call, such as releasing an Ollama model from memory.
+pub fn log_event(kind: &str, model: &str, url: &str, ok: bool, ms: u128, error: Option<&str>) { let id = log_start(kind, model, url); log_end(id, ok, None, ms, error); }
 
 // ---------------- provider config ----------------
 #[derive(Clone, Debug)]
@@ -57,6 +107,17 @@ pub fn load_provider(config: &Value, job_kind: &str) -> R<Provider> {
     Ok(Provider { id: want.to_string(), kind: kind.to_string(), base_url: base, model, key, timeout: p["timeoutSecs"].as_u64().unwrap_or(180).clamp(5, 900) })
 }
 
+/// Builds a provider from a Settings slot ({enabled,baseUrl,apiKey,model}). Every slot speaks the
+/// OpenAI-compatible API. The key lives only in memory; remote hosts must use https.
+pub fn provider_from_slot(slot: &Value, label: &str) -> R<Provider> {
+    if slot["enabled"] != true { return Err(err(&format!("{label} is not turned on in Settings"))); }
+    let base = slot["baseUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/embeddings").to_string();
+    if !(base.starts_with("https://") || (base.starts_with("http://") && is_loopback(&base))) { return Err(err("model URL must be https, or http on this computer only")); }
+    let model = slot["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).ok_or_else(|| err(&format!("{label} has no model name")))?.to_string();
+    let key = slot["apiKey"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(|k| k.to_string());
+    Ok(Provider { id: label.to_string(), kind: "openai".into(), base_url: base, model, key, timeout: 240 })
+}
+
 // ---------------- provider requests (pure builders and parsers) ----------------
 fn sniff_mime(b: &[u8]) -> &'static str {
     if b.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else if b.starts_with(&[0xff, 0xd8]) { "image/jpeg" }
@@ -80,7 +141,7 @@ pub fn build_generate(p: &Provider, prompt: &str, text: Option<&str>, image: Opt
                 Some(i) => json!([{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", mime.unwrap(), b64(i))}}]),
                 None => json!(user_text),
             };
-            Ok((format!("{}/chat/completions", p.base_url), vec![("Authorization".into(), format!("Bearer {}", p.key.clone().unwrap_or_default()))],
+            Ok((format!("{}/chat/completions", p.base_url), auth_headers(p),
                 json!({"model": p.model, "temperature": 0, "messages": [{"role": "user", "content": content}]})))
         }
         _ => {
@@ -101,10 +162,14 @@ pub fn parse_generate(kind: &str, v: &Value) -> R<String> {
     t.map(|s| s.trim().to_string()).ok_or_else(|| err("provider returned no text"))
 }
 
+fn auth_headers(p: &Provider) -> Vec<(String, String)> {
+    match &p.key { Some(k) => vec![("Authorization".into(), format!("Bearer {k}"))], None => vec![] }
+}
+
 pub fn build_embed(p: &Provider, text: &str) -> (String, Vec<(String, String)>, Value) {
     match p.kind.as_str() {
         "ollama" => (format!("{}/api/embed", p.base_url), vec![], json!({"model": p.model, "input": text})),
-        "openai" => (format!("{}/embeddings", p.base_url), vec![("Authorization".into(), format!("Bearer {}", p.key.clone().unwrap_or_default()))], json!({"model": p.model, "input": text})),
+        "openai" => (format!("{}/embeddings", p.base_url), auth_headers(p), json!({"model": p.model, "input": text})),
         _ => (format!("{}/models/{}:embedContent", p.base_url, p.model), vec![("x-goog-api-key".into(), p.key.clone().unwrap_or_default())],
             json!({"model": format!("models/{}", p.model), "content": {"parts": [{"text": text}]}})),
     }
@@ -146,14 +211,23 @@ fn post(p: &Provider, url: &str, headers: &[(String, String)], body: &Value) -> 
     }
 }
 
-pub fn generate(p: &Provider, prompt: &str, text: Option<&str>, image: Option<&[u8]>) -> Result<String, CallError> {
+fn tracked_post(ui: &str, p: &Provider, u: &str, h: &[(String, String)], b: &Value) -> Result<Value, CallError> {
+    let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let id = log_start(ui, &p.model, u);
+    let t0 = std::time::Instant::now();
+    let r = post(p, u, h, b);
+    match &r { Ok(_) => log_end(id, true, Some(200), t0.elapsed().as_millis(), None), Err(e) => log_end(id, false, None, t0.elapsed().as_millis(), Some(&e.msg)) }
+    r
+}
+/// `ui` is the task label Settings shows: ai (summary, ask, enrich), vlm (OCR) or embed.
+pub fn generate(ui: &str, p: &Provider, prompt: &str, text: Option<&str>, image: Option<&[u8]>) -> Result<String, CallError> {
     let (u, h, b) = build_generate(p, prompt, text, image).map_err(|e| CallError { msg: e.to_string(), transient: false })?;
-    let v = post(p, &u, &h, &b)?;
+    let v = tracked_post(ui, p, &u, &h, &b)?;
     parse_generate(&p.kind, &v).map_err(|e| CallError { msg: e.to_string(), transient: false })
 }
 pub fn embed(p: &Provider, text: &str) -> Result<Vec<f64>, CallError> {
     let (u, h, b) = build_embed(p, text);
-    let v = post(p, &u, &h, &b)?;
+    let v = tracked_post("embed", p, &u, &h, &b)?;
     parse_embed(&p.kind, &v).map_err(|e| CallError { msg: e.to_string(), transient: false })
 }
 
@@ -167,9 +241,14 @@ fn read_image(path: &str) -> R<Vec<u8>> {
     Ok(v)
 }
 
-fn run_job(kind: &str, input: &Value, config: &Value) -> Result<Value, CallError> {
+/// Which settings task a job kind uses.
+pub fn config_key(kind: &str) -> &'static str { match kind { "ocr" => "ocr", "embedding" => "embedding", _ => "summary" } }
+
+pub type Resolver<'a> = &'a dyn Fn(&str) -> R<Provider>;
+
+fn run_job(kind: &str, input: &Value, resolve: Resolver) -> Result<Value, CallError> {
     let perm = |e: Box<dyn std::error::Error>| CallError { msg: e.to_string(), transient: false };
-    let p = load_provider(config, kind).map_err(perm)?;
+    let p = resolve(kind).map_err(perm)?;
     match kind {
         "ocr" => {
             let path = input["path"].as_str().ok_or_else(|| perm(err("ocr job needs path")))?;
@@ -182,13 +261,13 @@ fn run_job(kind: &str, input: &Value, config: &Value) -> Result<Value, CallError
                 v
             } else { vec![read_image(path).map_err(perm)?] };
             let mut pages = Vec::new();
-            for img in &images { pages.push(generate(&p, OCR_PROMPT, None, Some(img))?); }
+            for img in &images { pages.push(generate("vlm", &p, OCR_PROMPT, None, Some(img))?); }
             Ok(json!({"text": pages.join("\n\n"), "pages": pages.len(), "model": p.model, "provider": p.id}))
         }
         "summary" => {
             let t = input["text"].as_str().ok_or_else(|| perm(err("summary job needs text")))?;
             let t: String = t.chars().take(MAX_TEXT_IN).collect();
-            Ok(json!({"summary": generate(&p, SUMMARY_PROMPT, Some(&t), None)?, "model": p.model, "provider": p.id}))
+            Ok(json!({"summary": generate("ai", &p, SUMMARY_PROMPT, Some(&t), None)?, "model": p.model, "provider": p.id}))
         }
         "embedding" => {
             let t = input["text"].as_str().ok_or_else(|| perm(err("embedding job needs text")))?;
@@ -196,12 +275,36 @@ fn run_job(kind: &str, input: &Value, config: &Value) -> Result<Value, CallError
             let v = embed(&p, &t)?;
             Ok(json!({"dims": v.len(), "vector": v, "model": p.model, "provider": p.id}))
         }
+        "ask" => {
+            let q = input["question"].as_str().ok_or_else(|| perm(err("ask job needs question")))?;
+            let ctx: String = input["context"].as_str().unwrap_or("").chars().take(60_000).collect();
+            let text = format!("Excerpts:\n{ctx}\nQuestion: {q}");
+            Ok(json!({"answer": generate("ai", &p, ASK_PROMPT, Some(&text), None)?, "model": p.model, "provider": p.id}))
+        }
+        "enrich" => {
+            let t = input["text"].as_str().ok_or_else(|| perm(err("enrich job needs text")))?;
+            let t: String = t.chars().take(12_000).collect();
+            let raw = generate("ai", &p, ENRICH_PROMPT, Some(&t), None)?;
+            let meta = parse_json_loose(&raw).ok_or_else(|| CallError { msg: "the model did not return JSON metadata".into(), transient: false })?;
+            Ok(json!({"meta": meta, "model": p.model, "provider": p.id}))
+        }
         _ => Err(perm(err("unknown job kind"))),
     }
 }
 
+/// Models often wrap JSON in prose or code fences: take the first balanced object.
+pub fn parse_json_loose(raw: &str) -> Option<Value> {
+    let start = raw.find('{')?;
+    let mut depth = 0; let mut in_str = false; let mut esc = false;
+    for (i, c) in raw[start..].char_indices() {
+        if in_str { if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false } continue; }
+        match c { '"' => in_str = true, '{' => depth += 1, '}' => { depth -= 1; if depth == 0 { return serde_json::from_str::<Value>(&raw[start..start + i + 1]).ok().filter(|v| v.is_object()); } } _ => {} }
+    }
+    None
+}
+
 // ---------------- durable queue ----------------
-pub struct Queue { conn: Connection, _lock: File }
+pub struct Queue { conn: Connection, _lock: Option<File> }
 
 impl Queue {
     pub fn open(dir: &Path) -> R<Self> {
@@ -220,12 +323,29 @@ impl Queue {
         for ddl in ["ALTER TABLE jobs ADD COLUMN applied INTEGER NOT NULL DEFAULT 0", "ALTER TABLE jobs ADD COLUMN apply_error TEXT"] { let _ = conn.execute(ddl, []); }
         // Crash recovery: anything left running goes back to the queue (the attempt already counted).
         conn.execute("UPDATE jobs SET status='queued', updated=?1 WHERE status='running'", params![now_ms()])?;
-        Ok(Queue { conn, _lock: lock })
+        Ok(Queue { conn, _lock: Some(lock) })
+    }
+
+    /// Creates the tables if the worker has not yet (the service may start first).
+    pub fn ensure_schema(&self) -> R<()> {
+        self.conn.execute_batch("CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, doc_key TEXT, dedupe TEXT UNIQUE,
+              input TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,
+              priority INTEGER NOT NULL DEFAULT 0, not_before INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);")?;
+        for ddl in ["ALTER TABLE jobs ADD COLUMN applied INTEGER NOT NULL DEFAULT 0", "ALTER TABLE jobs ADD COLUMN apply_error TEXT"] { let _ = self.conn.execute(ddl, []); }
+        Ok(())
+    }
+
+    /// A second connection to the same queue, without the worker lock: for enqueueing, status and applying
+    /// results from the process that already owns the worker. It never recovers `running` jobs.
+    pub fn attach(dir: &Path) -> R<Self> {
+        let conn = Connection::open(dir.join("model-queue.db"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Queue { conn, _lock: None })
     }
 
     /// Adds a job. With a `dedupe` key, a repeat of an identical job returns the existing id.
     pub fn enqueue(&self, kind: &str, doc_key: Option<&str>, dedupe: Option<&str>, input: &Value, priority: i64) -> R<i64> {
-        if !["ocr", "summary", "embedding"].contains(&kind) { return Err(err("kind must be ocr, summary or embedding")); }
+        if !["ocr", "summary", "embedding", "ask", "enrich"].contains(&kind) { return Err(err("unknown job kind")); }
         let text = input.to_string();
         if text.len() > 2 * 1024 * 1024 { return Err(err("job input too large")); }
         if let Some(d) = dedupe {
@@ -245,9 +365,9 @@ impl Queue {
     }
 
     pub fn job(&self, id: i64) -> R<Option<Value>> {
-        Ok(self.conn.query_row("SELECT id,kind,doc_key,status,attempts,result,error,created,updated FROM jobs WHERE id=?1", params![id], |r| {
+        Ok(self.conn.query_row("SELECT id,kind,doc_key,status,attempts,result,error,created,updated,applied,apply_error FROM jobs WHERE id=?1", params![id], |r| {
             Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "docKey": r.get::<_, Option<String>>(2)?, "status": r.get::<_, String>(3)?, "attempts": r.get::<_, i64>(4)?,
-                "result": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "error": r.get::<_, Option<String>>(6)?, "created": r.get::<_, i64>(7)?, "updated": r.get::<_, i64>(8)?}))
+                "result": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "error": r.get::<_, Option<String>>(6)?, "created": r.get::<_, i64>(7)?, "updated": r.get::<_, i64>(8)?, "applied": r.get::<_, i64>(9)? == 1, "applyError": r.get::<_, Option<String>>(10)?}))
         }).optional()?)
     }
 
@@ -272,6 +392,10 @@ impl Queue {
 
     /// Runs the next due job to completion. Returns Some(job id) if a job ran, None if nothing is due.
     pub fn run_next(&self, config: &Value) -> R<Option<i64>> {
+        self.run_next_with(&|kind: &str| load_provider(config, config_key(kind)))
+    }
+
+    pub fn run_next_with(&self, resolve: Resolver) -> R<Option<i64>> {
         let t = now_ms();
         let row: Option<(i64, String, String, i64, i64)> = self.conn.query_row(
             "SELECT id,kind,input,attempts,max_attempts FROM jobs WHERE status='queued' AND not_before<=?1 ORDER BY priority DESC, id LIMIT 1", params![t],
@@ -279,7 +403,7 @@ impl Queue {
         let Some((id, kind, input, attempts, max)) = row else { return Ok(None) };
         self.conn.execute("UPDATE jobs SET status='running', attempts=attempts+1, updated=?2 WHERE id=?1", params![id, t])?;
         let input: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&kind, &input, config)))
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&kind, &input, resolve)))
             .unwrap_or_else(|_| Err(CallError { msg: "job crashed".into(), transient: false }));
         let t2 = now_ms();
         match outcome {
@@ -305,6 +429,61 @@ impl Queue {
     }
 }
 
+// ---------------- in-process worker for the service ----------------
+/// Which Settings group a job kind uses, and the name shown in errors.
+pub fn slot_for(kind: &str) -> (&'static str, &'static str) {
+    match kind { "ocr" => ("vlm", "Vision OCR"), "embedding" => ("embed", "Embeddings"), _ => ("ai", "The AI model") }
+}
+
+/// Resolver over live Settings slots, shared with the service. Keys stay in memory.
+pub fn slot_resolver(cfg: std::sync::Arc<std::sync::Mutex<Value>>) -> impl Fn(&str) -> R<Provider> {
+    move |kind: &str| {
+        let (group, label) = slot_for(kind);
+        let slot = cfg.lock().map(|c| c[group].clone()).unwrap_or(Value::Null);
+        provider_from_slot(&slot, label)
+    }
+}
+
+fn unload_ollama(cfg: &Value, used: &mut std::collections::HashSet<(String, String, bool)>) {
+    // Release local Ollama models from memory once the queue drains. keep_alive 0 asks Ollama to unload now.
+    let host = cfg["ollama"]["host"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+    for (base, model, is_embed) in used.drain() {
+        let root = base.trim_end_matches('/').trim_end_matches("/v1").to_string();
+        let local = is_loopback(&root) && (root.ends_with(":11434") || (!host.is_empty() && root == host));
+        if !local { continue; }
+        let (path, body) = if is_embed { ("/api/embed", json!({"model": model, "input": "x", "keep_alive": 0})) } else { ("/api/generate", json!({"model": model, "keep_alive": 0})) };
+        let t0 = std::time::Instant::now();
+        let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).redirects(0).build().post(&format!("{root}{path}")).set("Content-Type", "application/json").send_string(&body.to_string());
+        log_event("unload", &model, &format!("{root}{path}"), r.is_ok(), t0.elapsed().as_millis(), r.err().map(|_| "could not release the model").as_deref());
+    }
+}
+
+/// Starts the single worker thread. It owns the queue lock; the service uses `Queue::attach`.
+pub fn spawn_worker(dir: PathBuf, cfg: std::sync::Arc<std::sync::Mutex<Value>>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> R<std::thread::JoinHandle<()>> {
+    let q = Queue::open(&dir)?;
+    Ok(std::thread::Builder::new().name("model-queue".into()).spawn(move || {
+        let resolve = slot_resolver(cfg.clone());
+        let mut used = std::collections::HashSet::new();
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            match q.run_next_with(&resolve) {
+                Ok(Some(id)) => {
+                    // Remember the model this job used, so exactly the models that ran are released when the queue drains.
+                    if let Ok(Some(j)) = q.job(id) {
+                        let kind = j["kind"].as_str().unwrap_or("summary").to_string();
+                        if let Ok(p) = resolve(&kind) { used.insert((p.base_url, p.model, kind == "embedding")); }
+                    }
+                }
+                Ok(None) => {
+                    let waiting: i64 = q.conn.query_row("SELECT count(*) FROM jobs WHERE status='queued'", [], |r| r.get(0)).unwrap_or(0);
+                    if waiting == 0 && !used.is_empty() { let c = cfg.lock().map(|c| c.clone()).unwrap_or(Value::Null); unload_ollama(&c, &mut used); }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            }
+        }
+    })?)
+}
+
 /// CLI: queue-enqueue | queue-status | queue-job | queue-run | queue-retry
 pub fn run_cli(args: &[String]) -> R<Value> {
     let arg = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1).cloned());
@@ -321,7 +500,7 @@ pub fn run_cli(args: &[String]) -> R<Value> {
         "queue-enqueue-doc" => {
             let st = crate::storage::Storage::open(&dir, false)?;
             let text = match arg("--text-file") { Some(f) => Some(fs::read_to_string(f)?), None => None };
-            let id = crate::model_apply::enqueue_for_document(&q, &st, &arg("--id").ok_or("--id required")?, &arg("--kind").ok_or("--kind required")?, text.as_deref())?;
+            let id = crate::model_apply::enqueue_for_document(&q, &st, &arg("--id").ok_or("--id required")?, &arg("--kind").ok_or("--kind required")?, text.as_deref(), args.iter().any(|a| a == "--force"))?;
             Ok(json!({"id": id}))
         }
         "queue-pump" => {

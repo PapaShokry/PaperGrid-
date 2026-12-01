@@ -76,6 +76,7 @@ pub fn bootstrap(parity: &mut Parity, roots: &[Value], data_dir: &Path) -> Resul
 
 /// The live event stream. Each browser tab holds a channel; a failed write or a dropped reader
 /// ends that tab's thread, so a closed tab never keeps a slot.
+#[derive(Clone)]
 pub struct Hub {
     clients: Arc<Mutex<Vec<mpsc::Sender<String>>>>,
 }

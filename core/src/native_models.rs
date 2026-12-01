@@ -1,0 +1,512 @@
+//! Model and AI routes for the native service, in the response shapes the UI already uses:
+//! providers, local Ollama models, Settings connection tests, live request list, batch jobs,
+//! per-document OCR/summary/metadata, and Ask. All model work goes through the one durable queue
+//! (OCR first, then summaries and metadata, then embeddings), one provider call at a time.
+//! Slow routes answer from their own thread so the service keeps serving the UI meanwhile.
+use crate::model_apply;
+use crate::model_queue::{self, Queue};
+use crate::native_boot::Hub;
+use crate::native_parity::Parity;
+use crate::storage::Storage;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::{collections::HashMap, io::{BufRead, Read}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::Duration};
+use tiny_http::{Header, Request, Response, StatusCode};
+
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+fn err(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s.to_string()).into() }
+
+const CATALOG: &str = r#"[
+{"model":"qwen2.5:3b","use":"ai","note":"Summaries and the Ask box on modest hardware (about 1.9 GB)."},
+{"model":"qwen2.5vl:3b","use":"vlm","note":"Reads scans and photos, including Arabic (about 3.2 GB)."},
+{"model":"qwen2.5vl:7b","use":"vlm","note":"More accurate vision OCR, needs more memory."},
+{"model":"embeddinggemma","use":"embed","note":"Small multilingual embeddings (about 622 MB)."},
+{"model":"bge-m3","use":"embed","note":"Strong multilingual search including Arabic."},
+{"model":"qwen3-embedding:0.6b","use":"embed","note":"Multilingual embeddings with long inputs (about 639 MB)."}]"#;
+const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+pub struct Batch { id: String, kind: String, label: String, jobs: Vec<i64>, last: (u64, bool) }
+
+pub struct Models {
+    dir: PathBuf,
+    q: Queue,
+    cfg: Arc<Mutex<Value>>,
+    hub: Hub,
+    pulls: Arc<Mutex<Vec<Value>>>,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    batches: Vec<Batch>,
+    stop: Arc<AtomicBool>,
+    pub worker_error: Option<String>,
+}
+
+pub struct Ctx<'a> { pub path: &'a str, pub params: &'a [(String, String)], pub parity: &'a mut Parity, pub lib: &'a mut Storage, pub allow_write: bool }
+
+// ---------------- plumbing ----------------
+fn respond(req: Request, code: u16, body: Value) {
+    let r = Response::from_string(body.to_string()).with_status_code(StatusCode(code))
+        .with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+        .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
+    let _ = req.respond(r);
+}
+fn defer<F: FnOnce() -> (u16, Value) + Send + 'static>(req: Request, f: F) {
+    let _ = std::thread::Builder::new().name("model-route".into()).spawn(move || {
+        let (code, body) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| (500, json!({"error": "model request failed"})));
+        respond(req, code, body);
+    });
+}
+fn read_body(req: &mut Request) -> Value {
+    let len = match req.body_length() { Some(n) if n <= 1024 * 1024 => n, Some(_) => return Value::Null, None => return json!({}) };
+    let mut bytes = Vec::with_capacity(len);
+    if req.as_reader().take(1024 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 1024 * 1024 { return Value::Null; }
+    serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}))
+}
+fn ro(dir: &Path) -> R<Connection> {
+    let c = Connection::open_with_flags(dir.join("library.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    c.busy_timeout(Duration::from_secs(3))?;
+    Ok(c)
+}
+fn doc_row(c: &Connection, id: &str) -> Option<(Value, u64)> {
+    c.query_row("SELECT json,revision FROM live_documents WHERE id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))).ok()
+        .and_then(|(j, rev)| serde_json::from_str(&j).ok().map(|v| (v, rev)))
+}
+fn doc_text(c: &Connection, id: &str) -> Option<String> {
+    let raw: String = c.query_row("SELECT e.json FROM live_documents d JOIN extracted e ON e.key=d.path_key WHERE d.id=?1", [id], |r| r.get(0)).ok()?;
+    serde_json::from_str::<Value>(&raw).ok()?["text"].as_str().map(|s| s.to_string())
+}
+fn valid_base(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let host = rest.split('/').next().unwrap_or("");
+    let h = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    url.starts_with("https://") || (url.starts_with("http://") && matches!(h, "localhost" | "127.0.0.1" | "[::1]"))
+}
+fn ollama_host(cfg: &Value) -> String {
+    let h = cfg["ollama"]["host"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+    if h.starts_with("http://") || h.starts_with("https://") { h } else { "http://127.0.0.1:11434".into() }
+}
+fn check_model_name(m: &str) -> R<String> {
+    let m = m.trim();
+    let ok = !m.is_empty() && m.len() <= 120 && m.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && m.chars().all(|c| c.is_ascii_alphanumeric() || "_.-/:".contains(c)) && m.matches(':').count() <= 1 && !m.contains("..") && !m.contains("//");
+    if ok { Ok(m.to_string()) } else { Err(err("That is not a valid model name. Example: qwen2.5:3b")) }
+}
+fn http_get(url: &str, secs: u64) -> Result<Value, String> {
+    let r = ureq::AgentBuilder::new().timeout(Duration::from_secs(secs)).redirects(0).build().get(url).call().map_err(|e| match e { ureq::Error::Status(c, _) => format!("HTTP {c}"), _ => "unreachable".into() })?;
+    let mut s = String::new();
+    r.into_reader().take(8 * 1024 * 1024).read_to_string(&mut s).map_err(|_| "unreadable".to_string())?;
+    serde_json::from_str(&s).map_err(|_| "invalid JSON".to_string())
+}
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() != b.len() || a.is_empty() { return 0.0; }
+    let (mut d, mut x, mut y) = (0.0, 0.0, 0.0);
+    for i in 0..a.len() { d += a[i] * b[i]; x += a[i] * a[i]; y += b[i] * b[i]; }
+    if x == 0.0 || y == 0.0 { 0.0 } else { d / (x.sqrt() * y.sqrt()) }
+}
+
+/// Wait for a job to finish and be applied (or fail). Returns the job record.
+fn wait_job(dir: &Path, id: i64, secs: u64, need_apply: bool) -> Result<Value, String> {
+    let q = Queue::attach(dir).map_err(|e| e.to_string())?;
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Ok(Some(j)) = q.job(id) {
+            match j["status"].as_str() {
+                Some("failed") => return Err(j["error"].as_str().unwrap_or("the model request failed").to_string()),
+                Some("done") if !need_apply || j["applied"] == true => {
+                    if let Some(e) = j["applyError"].as_str() { return Err(e.to_string()); }
+                    return Ok(j);
+                }
+                _ => {}
+            }
+        }
+        if t0.elapsed() > Duration::from_secs(secs) { return Err("the model did not answer in time; it is still queued".into()); }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn claims(method: &str, path: &str) -> bool {
+    match (method, path) {
+        ("GET", "/api/providers") | ("POST", "/api/providers/models") | ("GET", "/api/ollama/status") | ("GET", "/api/ai/requests") | ("GET", "/api/v1/docs") => true,
+        ("POST", "/api/ollama/host") | ("POST", "/api/ollama/pull") | ("POST", "/api/ollama/use") | ("POST", "/api/ollama/cancel") | ("POST", "/api/ollama/delete") => true,
+        ("POST", "/api/settings/test-ai") | ("POST", "/api/settings/test-vlm") | ("POST", "/api/settings/test-embed") => true,
+        ("POST", "/api/ask") | ("POST", "/api/v1/ask") => true,
+        ("POST", p) if p.starts_with("/api/batch/") => matches!(&p["/api/batch/".len()..], "ocr" | "summary" | "enrich" | "embed"),
+        ("POST", p) if p.starts_with("/api/docs/") => matches!(p["/api/docs/".len()..].split_once('/'), Some((_, "ocr")) | Some((_, "summarize")) | Some((_, "enrich"))),
+        _ => false,
+    }
+}
+
+impl Models {
+    /// Opens the queue (this process becomes its only worker owner) and starts the worker thread.
+    pub fn start(dir: &Path, parity: &Parity, hub: Hub) -> R<Self> {
+        let cfg = Arc::new(Mutex::new(parity.model_settings()?));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_error = match model_queue::spawn_worker(dir.to_path_buf(), cfg.clone(), stop.clone()) { Ok(_) => None, Err(e) => Some(e.to_string()) };
+        // The worker holds the lock; the service uses its own connection to the same queue file.
+        let q = Queue::attach(dir).or_else(|_| { std::thread::sleep(Duration::from_millis(200)); Queue::attach(dir) })?;
+        q.ensure_schema()?;
+        Ok(Models { dir: dir.to_path_buf(), q, cfg, hub, pulls: Arc::new(Mutex::new(Vec::new())), cancels: Arc::new(Mutex::new(HashMap::new())), batches: Vec::new(), stop, worker_error })
+    }
+    pub fn refresh(&self, parity: &Parity) { if let Ok(v) = parity.model_settings() { if let Ok(mut c) = self.cfg.lock() { *c = v; } } }
+    fn cfg(&self) -> Value { self.cfg.lock().map(|c| c.clone()).unwrap_or(Value::Null) }
+    pub fn shutdown(&self) { self.stop.store(true, Ordering::Relaxed); }
+
+    /// Called from the service loop: applies finished jobs to the library and reports batch progress.
+    pub fn pump(&mut self, lib: &mut Storage) {
+        if let Ok(v) = model_apply::apply_done(&self.q, lib) { if v["applied"].as_u64().unwrap_or(0) + v["refused"].as_u64().unwrap_or(0) > 0 { self.hub.broadcast("library.changed", &json!({"models": true})); } }
+        let mut finished = Vec::new();
+        for (i, b) in self.batches.iter_mut().enumerate() {
+            let (mut done, mut failed) = (0u64, 0u64);
+            for id in &b.jobs { if let Ok(Some(j)) = self.q.job(*id) { match j["status"].as_str() { Some("failed") => failed += 1, Some("done") if j["applied"] == true => done += 1, _ => {} } } }
+            let all = done + failed >= b.jobs.len() as u64;
+            if (done + failed, all) != b.last {
+                b.last = (done + failed, all);
+                self.hub.broadcast("job", &json!({"id": b.id, "type": b.kind, "label": b.label, "status": if all { "done" } else { "running" }, "done": done + failed, "total": b.jobs.len(),
+                    "error": if failed > 0 { json!(format!("{failed} item(s) failed")) } else { Value::Null }, "result": {"done": done, "failed": failed}}));
+            }
+            if all { finished.push(i); }
+        }
+        for i in finished.into_iter().rev() { self.batches.remove(i); }
+    }
+
+    /// Handles one claimed request and responds to it (now, or from a worker thread).
+    pub fn serve(&mut self, mut req: Request, method: &str, ctx: Ctx) -> &'static str {
+        self.refresh(ctx.parity);
+        let path = ctx.path.to_string();
+        let param = |k: &str| ctx.params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let cfg = self.cfg();
+        let mutating = |req: Request, allow: bool| -> Option<Request> { if allow { Some(req) } else { respond(req, 403, json!({"error": "write access disabled"})); None } };
+        match (method, path.as_str()) {
+            ("GET", "/api/providers") => { respond(req, 200, serde_json::from_str(include_str!("providers.json")).unwrap_or(Value::Null)); "providers" }
+            ("GET", "/api/ai/requests") => { respond(req, 200, json!({"requests": model_queue::request_list(param("after").and_then(|a| a.parse().ok()).unwrap_or(0))})); "ai-requests" }
+            ("POST", "/api/providers/models") => {
+                let b = read_body(&mut req);
+                let target = b["target"].as_str().filter(|t| ["ai", "vlm", "embed"].contains(t)).map(|t| t.to_string());
+                let key = b["apiKey"].as_str().filter(|k| !k.is_empty()).map(|k| k.to_string()).or_else(|| target.as_ref().and_then(|t| cfg[t]["apiKey"].as_str().filter(|k| !k.is_empty()).map(|k| k.to_string()))).unwrap_or_default();
+                let base = b["baseUrl"].as_str().unwrap_or("").trim().trim_end_matches('/').trim_end_matches("/chat/completions").to_string();
+                defer(req, move || {
+                    if !valid_base(&base) { return (200, json!({"ok": false, "models": [], "error": "Enter an https base URL (or http on this computer)."})); }
+                    let mut rq = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build().get(&format!("{base}/models"));
+                    if !key.is_empty() { rq = rq.set("Authorization", &format!("Bearer {key}")); }
+                    match rq.call() {
+                        Ok(r) => {
+                            let mut s = String::new(); let _ = r.into_reader().take(8 * 1024 * 1024).read_to_string(&mut s);
+                            let j: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+                            let arr = j["data"].as_array().or(j["models"].as_array()).cloned().unwrap_or_default();
+                            let mut models: Vec<String> = arr.iter().filter_map(|m| m["id"].as_str().or(m["name"].as_str()).map(|s| s.to_string())).collect();
+                            models.sort();
+                            (200, json!({"ok": true, "models": models}))
+                        }
+                        Err(ureq::Error::Status(c, _)) if c == 401 || c == 403 => (200, json!({"ok": false, "models": [], "error": format!("The key was rejected ({c}).")})),
+                        Err(ureq::Error::Status(c, _)) => (200, json!({"ok": false, "models": [], "error": format!("The server answered {c} for /models. Type the model name by hand.")})),
+                        Err(_) => (200, json!({"ok": false, "models": [], "error": "Could not reach the server."})),
+                    }
+                });
+                "providers-models"
+            }
+            ("GET", "/api/ollama/status") => {
+                let host = ollama_host(&cfg);
+                let pulls = self.pulls.lock().map(|p| p.clone()).unwrap_or_default();
+                defer(req, move || {
+                    let mut out = json!({"host": host, "running": false, "version": null, "models": [], "loaded": [], "error": null,
+                        "catalog": serde_json::from_str::<Value>(CATALOG).unwrap_or(Value::Null), "pulls": pulls});
+                    match http_get(&format!("{host}/api/version"), 3) {
+                        Ok(v) => { out["version"] = v["version"].clone(); out["running"] = json!(true); }
+                        Err(_) => { out["error"] = json!(format!("Ollama is not running at {host}. Install it from https://ollama.com/download and start it.")); return (200, out); }
+                    }
+                    match http_get(&format!("{host}/api/tags"), 5) {
+                        Ok(t) => out["models"] = json!(t["models"].as_array().cloned().unwrap_or_default().iter().map(|m| json!({"name": m["name"].as_str().or(m["model"].as_str()), "size": m["size"].as_u64().unwrap_or(0), "modified": m["modified_at"], "family": m["details"]["family"], "params": m["details"]["parameter_size"]})).collect::<Vec<_>>()),
+                        Err(e) => out["error"] = json!(format!("Could not list models: {e}")),
+                    }
+                    if let Ok(p) = http_get(&format!("{host}/api/ps"), 3) { out["loaded"] = json!(p["models"].as_array().cloned().unwrap_or_default().iter().filter_map(|m| m["name"].as_str().or(m["model"].as_str()).map(|s| s.to_string())).collect::<Vec<_>>()); }
+                    (200, out)
+                });
+                "ollama-status"
+            }
+            ("POST", "/api/ollama/host") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let host = b["host"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+                let ok = host.is_empty() || ((host.starts_with("http://") || host.starts_with("https://")) && !host["http://".len().min(host.len())..].contains(char::is_whitespace) && host.matches('/').count() == 2);
+                if !ok { respond(req, 400, json!({"error": "Use a host like http://127.0.0.1:11434"})); return "ollama-host"; }
+                match ctx.parity.patch_settings(&json!({"ollama": {"host": host}}), None) {
+                    Ok(_) => { self.refresh(ctx.parity); respond(req, 200, json!({"host": ollama_host(&self.cfg())})); }
+                    Err(e) => respond(req, 400, json!({"error": e.to_string()})),
+                }
+                "ollama-host"
+            }
+            ("POST", "/api/ollama/use") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let Some(slot) = b["as"].as_str().filter(|s| ["ai", "vlm", "embed"].contains(s)) else { respond(req, 400, json!({"error": "Choose ai, vlm or embed."})); return "ollama-use" };
+                let model = match check_model_name(b["model"].as_str().unwrap_or("")) { Ok(m) => m, Err(e) => { respond(req, 400, json!({"error": e.to_string()})); return "ollama-use" } };
+                let patch = json!({ slot: {"enabled": true, "baseUrl": format!("{}/v1", ollama_host(&cfg)), "model": model, "apiKey": ""} });
+                match ctx.parity.patch_settings(&patch, None) {
+                    Ok(_) => { self.refresh(ctx.parity); respond(req, 200, json!({"ok": true, "slot": slot, "model": model})); }
+                    Err(e) => respond(req, 400, json!({"error": e.to_string()})),
+                }
+                "ollama-use"
+            }
+            ("POST", "/api/ollama/cancel") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let flag = self.cancels.lock().ok().and_then(|c| c.get(b["model"].as_str().unwrap_or("")).cloned());
+                if let Some(f) = &flag { f.store(true, Ordering::Relaxed); }
+                respond(req, 200, json!({"ok": flag.is_some()}));
+                "ollama-cancel"
+            }
+            ("POST", "/api/ollama/delete") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let model = match check_model_name(b["model"].as_str().unwrap_or("")) { Ok(m) => m, Err(e) => { respond(req, 400, json!({"error": e.to_string()})); return "ollama-delete" } };
+                let host = ollama_host(&cfg);
+                defer(req, move || {
+                    match ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build().request("DELETE", &format!("{host}/api/delete")).set("Content-Type", "application/json").send_string(&json!({"model": model}).to_string()) {
+                        Ok(_) => (200, json!({"ok": true})),
+                        Err(ureq::Error::Status(c, _)) => (502, json!({"error": format!("Ollama answered {c}")})),
+                        Err(_) => (502, json!({"error": "Ollama is not reachable"})),
+                    }
+                });
+                "ollama-delete"
+            }
+            ("POST", "/api/ollama/pull") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let model = match check_model_name(b["model"].as_str().unwrap_or("")) { Ok(m) => m, Err(e) => { respond(req, 400, json!({"error": e.to_string()})); return "ollama-pull" } };
+                if let Some(cur) = self.pulls.lock().ok().and_then(|p| p.iter().find(|x| x["model"] == model.as_str() && x["done"] == false).cloned()) { respond(req, 200, cur); return "ollama-pull"; }
+                let host = ollama_host(&cfg);
+                let (pulls, cancels, hub) = (self.pulls.clone(), self.cancels.clone(), self.hub.clone());
+                let flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut c) = cancels.lock() { c.insert(model.clone(), flag.clone()); }
+                let _ = std::thread::Builder::new().name("ollama-pull".into()).spawn(move || {
+                    if http_get(&format!("{host}/api/version"), 3).is_err() {
+                        respond(req, 409, json!({"error": format!("Ollama is not running at {host}. Install it from https://ollama.com/download and start it.")}));
+                        return;
+                    }
+                    let started = model_queue_now();
+                    let entry = json!({"model": model, "status": "starting", "percent": null, "completed": 0, "total": 0, "error": null, "done": false, "startedAt": started});
+                    let set = |f: &dyn Fn(&mut Value)| { if let Ok(mut p) = pulls.lock() { p.retain(|x| !(x["model"] == model.as_str() && x["done"] == true)); if let Some(e) = p.iter_mut().find(|x| x["model"] == model.as_str()) { f(e); } else { let mut e = entry.clone(); f(&mut e); p.push(e); } } };
+                    set(&|_| {});
+                    respond(req, 202, entry.clone());
+                    let mut last_sent = std::time::Instant::now() - Duration::from_secs(5);
+                    let result: Result<(), String> = (|| {
+                        let resp = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(120)).redirects(0).build()
+                            .post(&format!("{host}/api/pull")).set("Content-Type", "application/json").send_string(&json!({"model": model, "stream": true}).to_string())
+                            .map_err(|e| match e { ureq::Error::Status(c, _) => format!("Ollama answered {c}"), _ => "Ollama is not reachable".into() })?;
+                        let mut ok = false;
+                        for line in std::io::BufReader::new(resp.into_reader()).lines() {
+                            if flag.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+                            let line = line.map_err(|_| "the download connection dropped".to_string())?;
+                            let Ok(j) = serde_json::from_str::<Value>(&line) else { continue };
+                            if let Some(e) = j["error"].as_str() { return Err(e.chars().take(200).collect()); }
+                            let (total, completed) = (j["total"].as_u64().unwrap_or(0), j["completed"].as_u64().unwrap_or(0));
+                            ok = j["status"] == "success";
+                            set(&|e| { e["status"] = j["status"].clone(); e["completed"] = json!(completed); e["total"] = json!(total); e["percent"] = if total > 0 { json!((completed * 100 / total).min(100)) } else { Value::Null }; });
+                            if last_sent.elapsed() > Duration::from_millis(400) { last_sent = std::time::Instant::now(); if let Ok(p) = pulls.lock() { if let Some(e) = p.iter().find(|x| x["model"] == model.as_str()) { hub.broadcast("ollama.pull", e); } } }
+                        }
+                        if ok { Ok(()) } else { Err("The download ended before Ollama reported success.".into()) }
+                    })();
+                    set(&|e| { e["done"] = json!(true); match &result { Ok(_) => { e["status"] = json!("success"); e["percent"] = json!(100); } Err(m) => e["error"] = json!(m) } });
+                    if let Ok(p) = pulls.lock() { if let Some(e) = p.iter().find(|x| x["model"] == model.as_str()) { hub.broadcast("ollama.pull", e); } }
+                    if let Ok(mut c) = cancels.lock() { c.remove(&model); }
+                });
+                "ollama-pull"
+            }
+            ("POST", "/api/settings/test-ai") | ("POST", "/api/settings/test-vlm") | ("POST", "/api/settings/test-embed") => {
+                let which = &path["/api/settings/test-".len()..];
+                let (slot, label) = match which { "ai" => ("ai", "AI"), "vlm" => ("vlm", "Vision OCR"), _ => ("embed", "Embeddings") };
+                let provider = model_queue::provider_from_slot(&cfg[slot], label).map_err(|e| e.to_string());
+                let which = which.to_string();
+                defer(req, move || {
+                    let p = match provider { Ok(p) => p, Err(e) => return (422, json!({"ok": false, "error": e})) };
+                    match which.as_str() {
+                        "ai" => match model_queue::generate("ai", &p, "Reply with the single word: ready", Some("ping"), None) {
+                            Ok(t) => (200, json!({"ok": true, "model": p.model, "reply": t.chars().take(80).collect::<String>()})),
+                            Err(e) => (422, json!({"ok": false, "error": e.msg })),
+                        },
+                        "vlm" => {
+                            use base64::Engine as _;
+                            let img = base64::engine::general_purpose::STANDARD.decode(TINY_PNG).unwrap_or_default();
+                            match model_queue::generate("vlm", &p, "Describe this image in one short sentence.", None, Some(&img)) {
+                                Ok(_) => (200, json!({"ok": true, "model": p.model})),
+                                Err(e) => (422, json!({"ok": false, "error": e.msg })),
+                            }
+                        }
+                        _ => match model_queue::embed(&p, "test \u{0627}\u{062e}\u{062a}\u{0628}\u{0627}\u{0631}") {
+                            Ok(v) => (200, json!({"ok": true, "dimensions": v.len(), "model": p.model})),
+                            Err(e) => (422, json!({"ok": false, "error": e.msg })),
+                        },
+                    }
+                });
+                "settings-test"
+            }
+            ("POST", p) if p.starts_with("/api/batch/") => {
+                let Some(mut req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let b = read_body(&mut req);
+                let kind = p["/api/batch/".len()..].to_string();
+                if let Some(running) = self.batches.iter().find(|x| x.kind == kind) { respond(req, 202, json!({"jobId": running.id, "alreadyRunning": true})); return "batch"; }
+                let limit = b["limit"].as_u64().filter(|n| *n > 0).unwrap_or(if kind == "embed" { 5000 } else { 25 }).min(5000) as usize;
+                match self.enqueue_batch(&kind, limit, ctx.lib) {
+                    Ok(Some(batch)) => { let id = batch.id.clone(); self.hub.broadcast("job", &json!({"id": id, "type": batch.kind, "label": batch.label, "status": "running", "done": 0, "total": batch.jobs.len(), "error": null, "result": null})); self.batches.push(batch); respond(req, 202, json!({"jobId": id, "started": true})); }
+                    Ok(None) => respond(req, 202, json!({"jobId": null, "started": false, "nothingToDo": true})),
+                    Err(e) => respond(req, 422, json!({"error": e.to_string()})),
+                }
+                "batch"
+            }
+            ("POST", p) if p.starts_with("/api/docs/") => {
+                let Some(req) = mutating(req, ctx.allow_write) else { return "write-disabled" };
+                let rest = &p["/api/docs/".len()..];
+                let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+                let kind = match action { "ocr" => "ocr", "summarize" => "summary", _ => "enrich" };
+                let id = id.to_string();
+                let Some((doc, _)) = ro(&self.dir).ok().and_then(|c| doc_row(&c, &id)) else { respond(req, 404, json!({"error": "Document not found"})); return "doc-ai" };
+                let text = ro(&self.dir).ok().and_then(|c| doc_text(&c, &id));
+                if kind == "ocr" {
+                    let ext = Path::new(doc["path"].as_str().unwrap_or("")).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    if !["png", "jpg", "jpeg", "webp", "pdf"].contains(&ext.as_str()) { respond(req, 422, json!({"ok": false, "error": "Native OCR reads images and scanned PDFs. This file type is read directly or is not supported yet."})); return "doc-ai"; }
+                } else if text.as_deref().map(str::trim).unwrap_or("").is_empty() && doc["summary"].as_str().unwrap_or("").is_empty() {
+                    respond(req, 422, json!({"ok": false, "error": "This file has no extracted text yet. Run OCR or extraction first."})); return "doc-ai";
+                }
+                let body_text = text.unwrap_or_else(|| doc["summary"].as_str().unwrap_or("").to_string());
+                let job = model_apply::enqueue_for_document(&self.q, ctx.lib, &id, kind, if kind == "ocr" { None } else { Some(&body_text) }, true);
+                let job = match job { Ok(j) => j, Err(e) => { respond(req, 422, json!({"ok": false, "error": e.to_string()})); return "doc-ai" } };
+                let dir = self.dir.clone();
+                defer(req, move || match wait_job(&dir, job, 900, true) {
+                    Ok(j) => {
+                        let doc = ro(&dir).ok().and_then(|c| doc_row(&c, &id)).map(|(d, _)| d).unwrap_or(Value::Null);
+                        let chars = j["result"]["text"].as_str().map(|t| t.chars().count()).unwrap_or(0);
+                        (200, json!({"ok": true, "doc": doc, "engine": "native-model", "chars": chars, "model": j["result"]["model"]}))
+                    }
+                    Err(e) => (422, json!({"ok": false, "error": e})),
+                });
+                "doc-ai"
+            }
+            ("POST", "/api/ask") | ("POST", "/api/v1/ask") => {
+                let b = read_body(&mut req);
+                let q = b["question"].as_str().unwrap_or("").trim().to_string();
+                let max = b["maxChunks"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+                if q.is_empty() { respond(req, 422, json!({"error": "Type a question first"})); return "ask"; }
+                if model_queue::provider_from_slot(&cfg["ai"], "Asking questions needs an AI model. Turn it on in Settings. (AI)").is_err() { respond(req, 422, json!({"error": "Asking questions needs an AI model. Turn it on in Settings."})); return "ask"; }
+                let hits = ctx.lib.text_search(&q, 8).ok().map(|v| v["hits"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+                let embed_on = model_queue::provider_from_slot(&cfg["embed"], "Embeddings").is_ok();
+                let (dir, qq) = (self.dir.clone(), Queue::attach(&self.dir).map_err(|e| e.to_string()));
+                defer(req, move || match qq { Ok(queue) => ask(&dir, &queue, &q, max, hits, embed_on), Err(e) => (422, json!({"error": e})) });
+                "ask"
+            }
+            ("GET", "/api/v1/docs") => {
+                let limit = param("limit").and_then(|v| v.parse().ok()).unwrap_or(200usize).clamp(1, 200);
+                let offset = param("offset").and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                match ctx.lib.search(&param("q").unwrap_or_default(), offset, limit) {
+                    Ok(r) => respond(req, 200, json!({"total": r["total"], "offset": offset, "limit": limit, "docs": r["documents"].as_array().map(|a| a.iter().map(|d| d["document"].clone()).collect::<Vec<_>>()).unwrap_or_default()})),
+                    Err(_) => respond(req, 500, json!({"error": "library unavailable"})),
+                }
+                "v1-docs"
+            }
+            _ => { respond(req, 404, json!({"error": "route unavailable"})); "unknown-route" }
+        }
+    }
+
+    /// Queue one job per eligible document. Eligible means the work is not already done for the document's current content.
+    fn enqueue_batch(&mut self, kind: &str, limit: usize, lib: &Storage) -> R<Option<Batch>> {
+        let c = ro(&self.dir)?;
+        let mut stmt = c.prepare("SELECT d.id,d.json,e.json FROM live_documents d LEFT JOIN extracted e ON e.key=d.path_key ORDER BY d.id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let embedded: HashMap<String, String> = c.prepare("SELECT id,sha256 FROM embeddings").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()).unwrap_or_default();
+        let (model_kind, label) = match kind { "ocr" => ("ocr", "Running OCR"), "summary" => ("summary", "Writing AI summaries"), "embed" => ("embedding", "Building the semantic index"), _ => ("enrich", "Filling metadata with AI") };
+        let mut jobs = Vec::new();
+        for (id, raw, ext_json) in rows {
+            if jobs.len() >= limit { break; }
+            let Ok(doc) = serde_json::from_str::<Value>(&raw) else { continue };
+            if doc["missing"] == true || doc["trashed"] == true { continue; }
+            let Some(sha) = doc["sha256"].as_str() else { continue };
+            let text = ext_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| v["text"].as_str().map(|s| s.to_string())).unwrap_or_default();
+            let ext = Path::new(doc["path"].as_str().unwrap_or("")).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let job = match kind {
+                "ocr" => { if !["png", "jpg", "jpeg", "webp", "pdf"].contains(&ext.as_str()) || !(text.trim().is_empty()) || doc["ocr"]["status"] == "done" { continue; } model_apply::enqueue_for_document(&self.q, lib, &id, "ocr", None, false) }
+                "summary" => { if text.trim().is_empty() || !doc["summary"].as_str().unwrap_or("").is_empty() { continue; } model_apply::enqueue_for_document(&self.q, lib, &id, "summary", Some(&text), false) }
+                "embed" => { if text.trim().is_empty() || embedded.get(&id).map(|s| s == sha).unwrap_or(false) { continue; } model_apply::enqueue_for_document(&self.q, lib, &id, "embedding", Some(&text), false) }
+                _ => { if text.trim().is_empty() || doc["docType"].as_str().map(|s| !s.is_empty()).unwrap_or(false) { continue; } model_apply::enqueue_for_document(&self.q, lib, &id, "enrich", Some(&text), false) }
+            };
+            if let Ok(j) = job { jobs.push(j); }
+        }
+        if jobs.is_empty() { return Ok(None); }
+        Ok(Some(Batch { id: format!("job_{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)), kind: kind.to_string(), label: label.to_string(), jobs, last: (0, false) }))
+    }
+}
+fn model_queue_now() -> String { model_queue::request_now() }
+
+/// Ask: semantic candidates (question embedding vs stored document vectors) plus keyword hits, then one answer job.
+fn ask(dir: &Path, queue: &Queue, question: &str, max: usize, hits: Vec<Value>, embed_on: bool) -> (u16, Value) {
+    let c = match ro(dir) { Ok(c) => c, Err(e) => return (422, json!({"error": e.to_string()})) };
+    let mut picked: Vec<(String, String)> = Vec::new(); // (doc id, excerpt)
+    if embed_on {
+        let vectors: Vec<(String, Vec<f64>)> = c.prepare("SELECT id,json FROM embeddings").ok().map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().filter_map(|(id, j)| serde_json::from_str::<Value>(&j).ok().and_then(|v| v["vector"].as_array().map(|a| (id, a.iter().filter_map(|x| x.as_f64()).collect())))).collect()).unwrap_or_default()).unwrap_or_default();
+        if !vectors.is_empty() {
+            if let Ok(job) = queue.enqueue("embedding", None, None, &json!({"text": question}), 100) {
+                if let Ok(j) = wait_job(dir, job, 180, false) {
+                    let qv: Vec<f64> = j["result"]["vector"].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+                    let mut scored: Vec<(f64, &String)> = vectors.iter().map(|(id, v)| (cosine(&qv, v), id)).collect();
+                    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    for (score, id) in scored.into_iter().take(max).filter(|(s, _)| *s > 0.2) {
+                        let _ = score;
+                        let text = doc_text(&c, id).unwrap_or_default();
+                        if !text.is_empty() { picked.push((id.clone(), text.chars().take(1200).collect())); }
+                    }
+                }
+            }
+        }
+    }
+    for h in hits {
+        if picked.len() >= max { break; }
+        let key = h["key"].as_str().unwrap_or("");
+        let Ok(id) = c.query_row("SELECT id FROM live_documents WHERE path_key=?1", [key], |r| r.get::<_, String>(0)) else { continue };
+        if picked.iter().any(|(p, _)| *p == id) { continue; }
+        let snippet = h["snippet"].as_str().unwrap_or("").replace(['[', ']'], "");
+        if !snippet.is_empty() { picked.push((id, snippet)); }
+    }
+    picked.retain(|(id, _)| doc_row(&c, id).map(|(d, _)| d["trashed"] != true && d["missing"] != true).unwrap_or(false));
+    if picked.is_empty() { return (200, json!({"answer": "I could not find anything about that in your indexed documents.", "sources": []})); }
+    let (mut sources, mut context) = (Vec::new(), String::new());
+    for (i, (id, text)) in picked.iter().enumerate() {
+        let doc = doc_row(&c, id).map(|(d, _)| d).unwrap_or(Value::Null);
+        sources.push(json!({"n": i + 1, "id": id, "name": doc["name"], "relPath": doc["relPath"], "quote": text.chars().take(280).collect::<String>()}));
+        context.push_str(&format!("[{}] {}\n{}\n\n", i + 1, doc["name"].as_str().unwrap_or(""), text));
+    }
+    let job = match queue.enqueue("ask", None, None, &json!({"question": question, "context": context}), 100) { Ok(j) => j, Err(e) => return (422, json!({"error": e.to_string()})) };
+    match wait_job(dir, job, 300, false) {
+        Ok(j) => (200, json!({"answer": j["result"]["answer"], "sources": sources})),
+        Err(e) => (422, json!({"error": e})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_names_are_checked_before_they_reach_a_command_line() {
+        assert!(check_model_name("qwen2.5:3b").is_ok());
+        assert!(check_model_name("library/model_1:latest").is_ok());
+        assert!(check_model_name("").is_err());
+        for bad in ["bad name", "a;rm", "../etc", "a&b", "a|b", "a$b"] {
+            assert!(check_model_name(bad).is_err(), "{bad}");
+        }
+        assert!(check_model_name(&"a".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn cosine_ranks_parallel_vectors_and_ignores_mismatched_or_empty_ones() {
+        assert!((cosine(&[1.0, 0.0], &[2.0, 0.0]) - 1.0).abs() < 1e-9);
+        assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
+        assert_eq!(cosine(&[1.0, 0.0], &[1.0]), 0.0);
+        assert_eq!(cosine(&[], &[]), 0.0);
+        assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn a_labelled_json_object_is_read_out_of_a_chatty_reply() {
+        let v = model_queue::parse_json_loose("Sure, here it is:\n{\"docType\": \"Invoice\", \"amount\": 12.5}\nthanks").unwrap();
+        assert_eq!(v["docType"], "Invoice");
+        assert_eq!(v["amount"], 12.5);
+        assert!(model_queue::parse_json_loose("no object here").is_none());
+    }
+}

@@ -17,3 +17,17 @@ Tested against local mock servers for each provider API shape, not against real 
 
 ## Library wiring (`core/src/model_apply.rs`)
 `enqueue_for_document` pins each job to the document's current `sha256` (dedupe key `kind:id:sha`, so unchanged content is never redone). `apply_done` applies finished jobs only through `Storage::apply_model_result`; results for changed documents are refused (`apply_error`) and never written. CLI: `queue-enqueue-doc --data-dir D --id ID --kind K [--text-file F]`, `queue-pump --data-dir D --providers F` (the library must not be owned by another process). Service loops call `pump_once`.
+
+## Model and AI routes in the native service
+
+`core/src/native_models.rs` serves the model surface the UI calls, in the UI's response shapes, from the Rust service:
+
+- `GET /api/providers`, `POST /api/providers/models`
+- `GET /api/ollama/status`, `POST /api/ollama/{host,use,pull,cancel,delete}`
+- `POST /api/settings/test-ai|test-vlm|test-embed`
+- `GET /api/ai/requests` (live request list, newest first, no document text)
+- `POST /api/batch/{ocr,summary,enrich,embed}`, `GET /api/v1/docs`
+- `POST /api/docs/<id>/{ocr,summarize,enrich}` (queue with priority, reply with the updated document)
+- `POST /api/ask` and `POST /api/v1/ask` (embed the question, cosine over stored embeddings plus FTS hits, then a queued answer)
+
+One model call runs at a time across the whole service, including the Settings tests. OCR jobs run first, then summaries and metadata, then embeddings. When the queue drains, the worker releases the Ollama models it used with `keep_alive: 0`. Slow routes answer from their own thread so the service loop stays free.
