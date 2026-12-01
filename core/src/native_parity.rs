@@ -117,7 +117,8 @@ impl Parity {
             CREATE TABLE IF NOT EXISTS parity_views (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS parity_rules (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS parity_charts (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS parity_webhooks (id TEXT PRIMARY KEY, json TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS parity_webhooks (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS parity_naming (id TEXT PRIMARY KEY, kind TEXT NOT NULL, at INTEGER NOT NULL, json TEXT NOT NULL);")?;
         let seeded: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = 'parity_schema'", [], |r| r.get(0)).optional()?;
         if seeded.as_deref() == Some("1") { return Ok(()); }
         let tx = self.conn.unchecked_transaction()?;
@@ -235,6 +236,13 @@ impl Parity {
                 | "embed.baseUrl" | "embed.apiKey" | "embed.model" | "naming.template" | "naming.folderTemplate"
                 | "backup.dir" | "drive.clientId" | "drive.clientSecret" | "drive.folderName" | "ollama.host" =>
                     settings[group][key] = json!(text(&path, v, 4000)?),
+                "naming.caseStyle" | "naming.replaceSpaces" => {
+                    let t = text(&path, v, 20)?;
+                    let ok: &[&str] = if key.as_str() == "caseStyle" { &["", "none", "lower", "upper", "title"] } else { &["", "none", "underscore", "dash", "dot"] };
+                    if !ok.contains(&t.as_str()) { return Err(error(&format!("{path} must be one of {}", ok.join(", ")))); }
+                    settings[group][key] = json!(t);
+                }
+                "naming.lowercaseExt" => settings[group][key] = json!(boolean(&path, v)?),
                 "drive.disconnect" => {
                     if boolean(&path, v)? { settings["drive"]["refreshToken"] = json!(""); settings["drive"]["folderId"] = json!(""); }
                 }
@@ -360,6 +368,25 @@ impl Parity {
 
     pub fn webhook_delete(&mut self, id: &str) -> R<bool> {
         Ok(self.conn.execute("DELETE FROM parity_webhooks WHERE id = ?1", params![id])? > 0)
+    }
+
+    // ---------- naming schemes and rename batches ----------
+    /// Rows of one kind ("scheme" or "batch"), newest first.
+    pub fn naming_rows(&self, kind: &str, limit: i64) -> R<Vec<Value>> {
+        let mut stmt = self.conn.prepare("SELECT json FROM parity_naming WHERE kind = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![kind, limit], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    }
+    pub fn naming_put(&mut self, kind: &str, row: &Value) -> R<()> {
+        let at = row["at"].as_i64().unwrap_or(0);
+        self.conn.execute("INSERT INTO parity_naming (id, kind, at, json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+            params![row["id"].as_str(), kind, at, row.to_string()])?;
+        // Keep the journal bounded: the newest 200 batches.
+        if kind == "batch" { self.conn.execute("DELETE FROM parity_naming WHERE kind = 'batch' AND id NOT IN (SELECT id FROM parity_naming WHERE kind = 'batch' ORDER BY at DESC, rowid DESC LIMIT 200)", [])?; }
+        Ok(())
+    }
+    pub fn naming_delete(&mut self, kind: &str, id: &str) -> R<bool> {
+        Ok(self.conn.execute("DELETE FROM parity_naming WHERE kind = ?1 AND id = ?2", params![kind, id])? > 0)
     }
 
     // ---------- registries ----------

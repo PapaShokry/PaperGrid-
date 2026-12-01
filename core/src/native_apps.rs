@@ -629,7 +629,7 @@ pub fn webhook_prepare(lib: &Storage, parity: &Parity, id: &str, action: &str) -
 
 // ---------- naming schema ----------
 
-pub const VARS: [&str; 14] = ["date", "year", "month", "day", "correspondent", "docType", "tags", "tag1", "amount", "title", "name", "ext", "folder", "seq"];
+pub const VARS: [&str; 17] = ["date", "year", "month", "day", "correspondent", "docType", "tags", "tag1", "amount", "title", "name", "ext", "folder", "seq", "counter", "type", "original"];
 
 fn clean_part(s: &str) -> String {
     let mut out = String::new();
@@ -663,7 +663,7 @@ pub fn render_template(template: &str, vars: &Value) -> String {
                         "year" => date_ms.map(|m| fmt_date(m, "YYYY")).unwrap_or_default(),
                         "month" => date_ms.map(|m| fmt_date(m, "MM")).unwrap_or_default(),
                         "day" => date_ms.map(|m| fmt_date(m, "DD")).unwrap_or_default(),
-                        "seq" => {
+                        "seq" | "counter" => {
                             let width: usize = arg.and_then(|a| a.parse().ok()).unwrap_or(3);
                             format!("{:0>width$}", vars["seq"].as_i64().unwrap_or(1), width = width)
                         }
@@ -710,7 +710,20 @@ fn vars_for(doc: &Value, seq: i64) -> Value {
         "tags": doc["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("-")).unwrap_or_default(),
         "tag1": doc["tags"].as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or(""),
         "amount": doc["amount"].as_f64().map(|n| n.to_string()).unwrap_or_default(),
-        "title": base, "name": base, "ext": doc["ext"].as_str().unwrap_or("").trim_start_matches('.'), "folder": folder, "seq": seq })
+        "title": base, "name": base, "original": base, "type": doc["docType"].as_str().unwrap_or(""), "ext": doc["ext"].as_str().unwrap_or("").trim_start_matches('.'), "folder": folder, "seq": seq })
+}
+
+/// Case, space and extension options saved in settings.naming, applied to the finished file name.
+pub fn style_name(name: &str, opts: &Value) -> String {
+    let (base, ext) = match name.rsplit_once('.') { Some((b, e)) if !b.is_empty() => (b.to_string(), format!(".{e}")), _ => (name.to_string(), String::new()) };
+    let base = match opts["replaceSpaces"].as_str() {
+        Some("underscore") => base.replace(' ', "_"), Some("dash") => base.replace(' ', "-"), Some("dot") => base.replace(' ', "."), _ => base };
+    let base = match opts["caseStyle"].as_str() {
+        Some("lower") => base.to_lowercase(), Some("upper") => base.to_uppercase(),
+        Some("title") => { let mut up = true; base.chars().map(|c| { let r = if up { c.to_uppercase().next().unwrap_or(c) } else { c.to_lowercase().next().unwrap_or(c) }; up = !c.is_alphanumeric(); r }).collect() }
+        _ => base };
+    let ext = if opts["lowercaseExt"].as_bool().unwrap_or(false) { ext.to_lowercase() } else { ext };
+    format!("{base}{ext}")
 }
 
 pub fn naming_vars() -> Value { json!(VARS) }
@@ -760,6 +773,8 @@ pub fn naming_preview(lib: &Storage, parity: &Parity, body: &Value) -> (u16, Val
         if doc["trashed"].as_bool().unwrap_or(false) { continue; }
         let mut item = naming_item(doc, &template, &folder_template, seq);
         seq += 1;
+        let styled = style_name(item["to"].as_str().unwrap_or(""), &settings["naming"]);
+        item["to"] = json!(styled);
         let ext = item["ext"].as_str().unwrap_or("").to_string();
         let base = item["to"].as_str().unwrap_or("").trim_end_matches(&ext as &str).to_string();
         let target_dir = item["toFolder"].as_str().unwrap_or("").to_string();

@@ -73,7 +73,7 @@ fn relocation_meta(file:&Value)->Value{
     Value::Object(out)
 }
 
-fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
+pub(crate) fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
     // Canonicalize the deepest ancestor that exists, then re-attach the missing tail. A caller can
     // hand us a file that is not on disk yet (a rename target, a deleted file), and its path must
     // still land under the same root as the one that exists.
@@ -100,7 +100,7 @@ fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
 
 /// Rename, move, trash, restore and reveal one document: the disk action happens first, and the
 /// record is updated with a revision check. If the record update fails, the file is put back.
-fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&str,action:&str,body:&Value)->(u16,Value){
+pub(crate) fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&str,action:&str,body:&Value)->(u16,Value){
     let current=match lib.document(id){Ok(v)=>v,Err(_)=>return (404,json!({"error":"document not found"}))};
     let doc=current["document"].clone();
     let revision=current["revision"].as_u64().unwrap_or(0);
@@ -570,27 +570,15 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }
-        else if path=="/api/naming/apply" && req.method()==&Method::Post {
+        else if path.starts_with("/api/naming/") && path!="/api/naming/preview" {
             event="naming";
-            if !allow_write {(403,json!({"error":"write access disabled"}))}
-            else { match read_bounded(&mut req,1024*1024) {
+            match read_bounded(&mut req,1024*1024) {
                 None => (413,json!({"error":"known body size up to 1 MiB required"})),
-                Some(bytes) => {
-                    let parsed=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
-                    let mut renamed=0u32; let mut failed=Vec::new();
-                    for item in parsed["items"].as_array().cloned().unwrap_or_default() {
-                        let id=item["id"].as_str().unwrap_or(""); let to=item["to"].as_str().unwrap_or("");
-                        if id.is_empty()||to.is_empty() { continue; }
-                        let folder=item.get("toFolder").and_then(Value::as_str);
-                        let (code,out)=match folder {
-                            Some(f) => doc_action(&mut lib,&watched,id,"move",&json!({"folder":f,"name":to})),
-                            None => doc_action(&mut lib,&watched,id,"rename",&json!({"name":to}))
-                        };
-                        if code==200 { renamed+=1; } else { failed.push(json!({"id":id,"error":out["error"]})); }
-                    }
-                    (200,json!({"renamed":renamed,"failed":failed}))
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_naming::handle(req.method().as_str(),&path,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({})),&mut lib,&watched,p,allow_write).unwrap_or_else(||(404,json!({"error":"not found"}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
                 }
-            } }
+            }
         }
         else if path=="/api/charts" && req.method()==&Method::Get {
             event="charts"; match parity.as_mut() { Some(p)=>crate::native_apps::charts_get(&lib,p), None=>(503,json!({"error":"parity store unavailable"})) }

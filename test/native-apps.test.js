@@ -127,7 +127,7 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.match(preview.items[0].to, /^\d{4}-\d{2}-\d{2}_alpha\.txt$/);
     assert.equal(preview.items[0].note, '', 'no AI note unless asked');
     assert.ok(preview.variables.includes('correspondent'));
-    const applied = await (await fetch(url + '/api/naming/apply', { method: 'POST', headers, body: JSON.stringify({ items: [{ id: live.id, to: preview.items[0].to, toFolder: preview.items[0].toFolder }] }) })).json();
+    const applied = await (await fetch(url + '/api/naming/apply', { method: 'POST', headers, body: JSON.stringify({ confirm: true, items: [{ id: live.id, to: preview.items[0].to, toFolder: preview.items[0].toFolder }] }) })).json();
     assert.equal(applied.renamed, 1);
     assert.deepEqual(applied.failed, []);
     assert.ok(fs.existsSync(path.join(watch, preview.items[0].to)), 'the file was renamed on disk');
