@@ -367,7 +367,7 @@ impl Storage {
         }}
         tx.commit()?;
         self.verify()?;
-        let mut st=self.status()?;st["mergedDuplicates"]=json!(merged_records);Ok(st)
+        let mut st=self.status()?;if merged_records>0{st["mergedDuplicates"]=json!(merged_records);}Ok(st)
     }
     pub fn verify(&self) -> R<()> {
         let check: String = self.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
