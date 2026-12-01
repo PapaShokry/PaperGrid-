@@ -120,8 +120,11 @@ impl Pending {
         }
         let Some(item) = self.queue.pop_front() else { return };
         self.queued.remove(&item.path);
+        let outcome = lib.extract(Path::new(&item.path));
+        // Spacing is measured from the end of one extraction to the start of the next, so a slow
+        // file still leaves the loop quiet time before the next one begins.
         self.last = Some(Instant::now());
-        match lib.extract(Path::new(&item.path)) {
+        match outcome {
             Ok(_) => {
                 self.attempts.remove(&item.path);
             }
