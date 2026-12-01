@@ -16,6 +16,29 @@ pub fn strip_extended(text:&str)->String {
     }
 }
 
+/// Drive roots and operating-system folders are never a library: scanning them would index the
+/// whole machine. `key` is a `path_key`, so it is already lowercase on Windows with `/` separators.
+fn is_protected_folder(key:&str)->bool{
+    let k=key.trim_end_matches('/').to_lowercase();
+    if k.is_empty()||k=="/"{return true;}
+    let bytes=k.as_bytes();
+    if bytes.len()>=2&&bytes[1]==b':'&&bytes[0].is_ascii_alphabetic(){
+        let rest=k[2..].trim_start_matches('/');
+        if rest.is_empty(){return true;}
+        let first=rest.split('/').next().unwrap_or("");
+        if rest=="users"{return true;}
+        if ["windows","program files","program files (x86)","programdata","system volume information","$recycle.bin"].contains(&first){return true;}
+    }
+    if cfg!(windows){
+        for var in ["SystemRoot","windir","ProgramFiles","ProgramFiles(x86)","ProgramData"]{
+            if let Ok(v)=std::env::var(var){let f=path_key_lexical(Path::new(&v));if k==f||k.starts_with(&format!("{f}/")){return true;}}
+        }
+    }
+    let nested=["/etc","/usr","/bin","/sbin","/boot","/sys","/proc","/dev","/system","/lib","/lib64"];
+    let exact=["/var","/home","/root","/users","/library","/applications","/opt"];
+    nested.iter().any(|f|k==*f||k.starts_with(&format!("{f}/")))||exact.contains(&k.as_str())
+}
+
 /// The one identity a file has, whatever path the caller or the OS handed us: resolved when the
 /// path exists, separators normalised, the Windows extended prefix removed and case folded there.
 pub fn path_key(path:&Path)->String {
@@ -80,6 +103,7 @@ impl Storage {
     pub fn add_root(&mut self,path:&Path,label:Option<&str>)->R<Value>{
         let canonical=path.canonicalize()?;if !canonical.is_dir(){return Err(error("root must be an existing directory"));}
         let key=path_key(&canonical);
+        if is_protected_folder(&key){return Err(error("this folder is a drive root or a system folder and cannot be watched"));}
         if key==path_key(&self.dir)||key.starts_with(&(path_key(&self.dir)+"/"))||path_key(&self.dir).starts_with(&(key.clone()+"/")){return Err(error("root overlaps native data directory"));}
         for root in self.roots()?{let old=path_key(Path::new(root["path"].as_str().ok_or("root path missing")?));
             if key==old{return Ok(root);}
@@ -373,6 +397,9 @@ impl Storage {
                         Some((id,doc))=>(id,doc,0),
                         None=>{
                             let id=format!("doc_{:x}",Sha256::digest(key.as_bytes()));
+                            // A folder that was purged and then added again starts clean: drop the
+                            // removal tombstone left under this identity.
+                            tx.execute("DELETE FROM edits WHERE id=?1 AND json_extract(json,'$.removedRoot')=1",[&id])?;
                             (id.clone(),json!({"id":id,"versions":[],"custom":{},"tags":[],"notes":"","summary":"","native":true}),0)
                         }
                     }
@@ -820,6 +847,49 @@ mod extended_prefix_tests {
         fs::write(source.join("db.json"),serde_json::json!({"version":1,"roots":[{"id":"r1","path":r"\\?\C:\Users\a\watched"}],"documents":[]}).to_string()).unwrap();
         let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&source).unwrap();
         assert_eq!(store.roots().unwrap()[0]["path"],serde_json::json!(r"C:\Users\a\watched"));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod root_safety_tests {
+    use super::*;
+    #[test]
+    fn drive_roots_and_system_folders_are_refused_but_ordinary_folders_are_not() {
+        for k in ["c:","c:/","/","c:/windows","c:/windows/system32","c:/program files","c:/program files/app","d:/windows","c:/users","/etc","/usr/lib","/var"] {
+            assert!(is_protected_folder(k),"{k} must be refused");
+        }
+        for k in ["c:/users/eslam/documents","d:/work/library","/home/eslam/docs","/tmp/pg-lib/x","/var/data/lib"] {
+            assert!(!is_protected_folder(k),"{k} must be allowed");
+        }
+    }
+    #[test]
+    fn a_kept_root_leaves_records_and_a_purged_then_readded_folder_starts_clean() {
+        let base=std::env::temp_dir().join(format!("pg-rootdel-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),r#"{"version":1,"documents":[]}"#).unwrap();
+        let root=base.join("lib");fs::create_dir(&root).unwrap();fs::write(root.join("a.txt"),"alpha").unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&source).unwrap();
+        let r=store.add_root(&root,None).unwrap();store.scan_roots().unwrap();
+        let id=store.search("",0,10).unwrap()["documents"][0]["document"]["id"].as_str().unwrap().to_string();
+        store.edit_current(&id,&serde_json::json!({"notes":"my note"})).unwrap();
+        // keep: the record, its note and history stay.
+        assert!(store.remove_root(r["id"].as_str().unwrap(),false).unwrap());
+        assert_eq!(store.document(&id).unwrap()["document"]["notes"],serde_json::json!("my note"));
+        // re-adding the same folder reuses the same record, not a second one.
+        store.add_root(&root,None).unwrap();store.scan_roots().unwrap();
+        assert_eq!(store.search("",0,10).unwrap()["total"],serde_json::json!(1));
+        assert_eq!(store.document(&id).unwrap()["document"]["notes"],serde_json::json!("my note"));
+        // purge, then re-add: one fresh live record, not trashed, no leftover note.
+        let r2=store.add_root(&root,None).unwrap();
+        assert!(store.remove_root(r2["id"].as_str().unwrap(),true).unwrap());
+        assert_eq!(store.search("",0,10).unwrap()["total"],serde_json::json!(0));
+        store.add_root(&root,None).unwrap();store.scan_roots().unwrap();
+        assert_eq!(store.search("",0,10).unwrap()["total"],serde_json::json!(1));
+        let doc=store.document(&id).unwrap();
+        assert_ne!(doc["document"]["trashed"],serde_json::json!(true),"the tombstone no longer hides the re-added file");
+        assert_ne!(doc["document"]["notes"],serde_json::json!("my note"));
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
