@@ -10,6 +10,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const { spawn, spawnSync } = require('child_process');
+const { stopChild } = require('./helpers/stop');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
 
 function fixture() {
@@ -43,7 +44,7 @@ async function startService(f, write) {
     child.once('exit', (c) => { clearTimeout(timer); reject(new Error('exited ' + c + ' ' + err)); });
     child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve('http://' + JSON.parse(out.trim()).address); } });
   });
-  const stop = async () => { const ended = new Promise((r) => child.once('exit', r)); child.kill(); await ended; };
+  const stop = () => stopChild(child);
   return { url, stop };
 }
 
