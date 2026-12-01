@@ -19,6 +19,7 @@ mod native_naming;
 mod native_system;
 mod native_docs;
 mod native_files;
+mod native_fileops;
 mod native_extract;
 mod extract_queue;
 mod rich_extract;

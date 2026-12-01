@@ -407,6 +407,18 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }
+        // Planned, confirmed and undoable file operations (copy/move between folders, new folders).
+        else if req.method()==&Method::Post && (path.starts_with("/api/files/") || path=="/api/folders/create") {
+            event="file-action";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parse_json_body(&bytes) {
+                    Err(e) => e,
+                    Ok(body) => crate::native_fileops::route(&path,&body,&mut lib,&watched)
+                }
+            } }
+        }
         // The bulk bar: one patch across the selected ids.
         else if path == "/api/docs/bulk" && req.method()==&Method::Post {
             event="doc-bulk";

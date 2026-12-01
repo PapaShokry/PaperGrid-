@@ -49,6 +49,8 @@ fn cross_device(err: &std::io::Error) -> bool {
     { matches!(err.raw_os_error(), Some(18)) }
 }
 
+pub fn sha256_hex(path: &Path) -> R<String> { sha256_file(path) }
+
 fn sha256_file(path: &Path) -> R<String> {
     use sha2::{Digest, Sha256};
     let mut file = fs::File::open(path)?;
