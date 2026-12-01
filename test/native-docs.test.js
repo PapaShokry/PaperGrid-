@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
+const { stopChild } = require('./helpers/stop');
 
 test('Native document routes: one document, edits with registry creation, bulk edits, versions and history', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-docs-'));
@@ -124,7 +125,7 @@ test('Native document routes: one document, edits with registry creation, bulk e
     assert.ok(Array.isArray(history.history));
     assert.ok(history.history.length >= 2, 'scan and edits were recorded');
   } finally {
-    if (child) child.kill('SIGKILL');
+    await stopChild(child);
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

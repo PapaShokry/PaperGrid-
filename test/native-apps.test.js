@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
+const { stopChild } = require('./helpers/stop');
 
 test('Native apps routes: reminders, tokens, duplicates, naming, charts and webhooks', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-apps-'));
@@ -125,6 +126,10 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.equal(applied.renamed, 1);
     assert.deepEqual(applied.failed, []);
     assert.ok(fs.existsSync(path.join(watch, preview.items[0].to)), 'the file was renamed on disk');
+    const after = await (await fetch(url + '/api/docs/' + live.id, { headers })).json();
+    assert.ok(!after.path.startsWith('\\\\?\\'), 'the stored path keeps the plain spelling the scanner uses');
+    assert.ok(fs.existsSync(after.path), 'the stored path exists on disk exactly as stored');
+    assert.equal(after.relPath, preview.items[0].to, 'the relative path tracks the new name');
     const askedAi = await (await fetch(url + '/api/naming/preview', { method: 'POST', headers, body: JSON.stringify({ ids: [live.id], template: '{title}', useAI: true }) })).json();
     assert.match(askedAi.items[0].note, /not available in the native engine/);
 
@@ -179,7 +184,7 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     const gone = await (await fetch(url + '/api/webhooks/' + hook.id, { method: 'DELETE', headers })).json();
     assert.equal(gone.ok, true);
   } finally {
-    if (child) child.kill('SIGKILL');
+    await stopChild(child);
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

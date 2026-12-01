@@ -7,8 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
-// Windows serves canonicalized paths; compare resolved real paths, not spellings.
-const samePath = (a, b) => fs.realpathSync(a.replace(/^\\\\\?\\/, '')) === fs.realpathSync(b.replace(/^\\\\\?\\/, ''));
+const { stopChild } = require('./helpers/stop');
 
 test('Native root routes: imported roots survive, folders can be added and removed, and removal drops their documents', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-roots-'));
@@ -48,7 +47,7 @@ test('Native root routes: imported roots survive, folders can be added and remov
     const legacyEntry = roots.roots.find((r) => r.id === 'r-legacy');
     assert.ok(legacyEntry, 'the imported root keeps its id');
     assert.equal(legacyEntry.label, 'Legacy folder');
-    const cliEntry = roots.roots.find((r) => samePath(r.path, cliRoot));
+    const cliEntry = roots.roots.find((r) => r.path === cliRoot);
     assert.ok(cliEntry, 'the command-line root was seeded');
     assert.ok(cliEntry.id.startsWith('root_'));
     assert.equal(cliEntry.fileCount, 1, 'the startup scan counted its file');
@@ -96,7 +95,7 @@ test('Native root routes: imported roots survive, folders can be added and remov
     page = await (await fetch(url + '/api/docs?q=extra', { headers })).json();
     assert.equal(page.total, 0, 'purge=1 drops the documents with the folder');
   } finally {
-    if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
-    fs.rmSync(base, { recursive: true, force: true });
+    await stopChild(child); child = null;
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

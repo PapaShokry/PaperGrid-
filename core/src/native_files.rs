@@ -95,6 +95,13 @@ pub fn ext_of(name: &str) -> String {
 
 /// The document metadata the lifecycle owner stores for a file at this path.
 pub fn describe(root: &Path, path: &Path) -> Value {
+    // The scanner stores paths without the Windows extended-length prefix, so file actions must
+    // spell the stored path the same way; a \\?\-prefixed path would disagree with the record
+    // the next scan writes for the same file.
+    let shown = crate::storage::strip_extended(&path.to_string_lossy());
+    let shown_root = crate::storage::strip_extended(&root.to_string_lossy());
+    let path = Path::new(&shown);
+    let root = Path::new(&shown_root);
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let ext = ext_of(&name);
     let kind = match ext.as_str() {
@@ -129,13 +136,16 @@ pub fn describe(root: &Path, path: &Path) -> Value {
 /// Rename a file inside its folder. The name is cleaned, and an existing file is never replaced.
 pub fn rename(root: &Path, current: &Path, new_name: &str) -> R<Value> {
     let real = inside_root(root, current)?;
+    // Match move_to: describe against the canonical root, or the relative path is wrong when the
+    // stored root and the canonical spelling differ (short names, 8.3, symlinks).
+    let canonical_root = root.canonicalize().map_err(|_| error("the watched folder is not reachable"))?;
     let clean = safe_name(new_name).ok_or_else(|| error("that file name cannot be used"))?;
     let dir = real.parent().ok_or_else(|| error("the file has no folder"))?;
     let target = dir.join(&clean);
-    if target == real { return Ok(json!({"changed": false, "file": describe(root, &real)})); }
+    if target == real { return Ok(json!({"changed": false, "file": describe(&canonical_root, &real)})); }
     free_target(&target)?;
     move_file(&real, &target)?;
-    Ok(json!({"changed": true, "file": describe(root, &target)}))
+    Ok(json!({"changed": true, "file": describe(&canonical_root, &target)}))
 }
 
 /// Move a file to another folder inside the same watched root, optionally renaming it.
@@ -190,7 +200,7 @@ pub fn restore(trash_path: &Path, root: &Path, dest: &Path) -> R<Value> {
     let target = real_parent.join(dest.file_name().ok_or_else(|| error("the restore path has no file name"))?);
     free_target(&target)?;
     move_file(trash_path, &target)?;
-    Ok(json!({"restored": true, "path": target.to_string_lossy()}))
+    Ok(json!({"restored": true, "path": crate::storage::strip_extended(&target.to_string_lossy())}))
 }
 
 /// Open the file's folder with the file selected, the way the Node engine does.

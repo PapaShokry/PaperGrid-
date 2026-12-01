@@ -7,8 +7,6 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const bin = path.join(__dirname, '..', 'core', 'target', 'release', process.platform === 'win32' ? 'pgcore.exe' : 'pgcore');
-// Windows serves canonicalized paths; compare resolved real paths, not spellings.
-const samePath = (a, b) => fs.realpathSync(a.replace(/^\\\\\?\\/, '')) === fs.realpathSync(b.replace(/^\\\\\?\\/, ''));
 
 test('Native service serves the bootstrap payload, the watched folders, a scan and the live event stream', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-boot-'));
@@ -42,7 +40,7 @@ test('Native service serves the bootstrap payload, the watched folders, a scan a
     assert.equal(boot.settings.port, 8737);
     assert.equal(boot.settings.ai.apiKey, '', 'no secret comes back');
     assert.equal(boot.roots.length, 1);
-    assert.ok(samePath(boot.roots[0].path, root), 'the watched folder is the root');
+    assert.equal(boot.roots[0].path, root, 'the engine serves the folder path as it was given, like the Node engine');
     assert.equal(boot.roots[0].label, 'watched');
     assert.ok(boot.roots[0].id.startsWith('root_'));
     assert.equal(boot.fields.length, 17);
