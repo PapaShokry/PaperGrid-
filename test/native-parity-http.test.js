@@ -87,11 +87,15 @@ test('Native service serves settings, schema, the document query, CSV export and
     const plan = await (await fetch(url + '/api/rules/plan', { method: 'POST', headers, body: '{}' })).json();
     assert.equal(plan.changed, 1);
     assert.equal(plan.items[0].id, 'a');
-    assert.deepEqual(plan.items[0].patch.addTags, ['bills']);
+    assert.deepEqual(plan.items[0].patch.tags, ['bills'], 'a plan carries the merged tag list the edit path stores');
     assert.equal(plan.items[0].revision, 0);
     assert.equal((await fetch(url + '/api/rules/' + rule.id, { method: 'DELETE', headers })).status, 200);
     assert.equal((await fetch(url + '/api/fields/name', { method: 'DELETE', headers })).status, 400, 'built-in fields stay');
     assert.equal((await fetch(url + '/api/registries/tags/' + tag.entry.id, { method: 'DELETE', headers })).status, 200);
     await stop();
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+  } finally {
+    // A failed assertion must never leave the service running and the test hanging.
+    if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
