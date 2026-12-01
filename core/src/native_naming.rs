@@ -75,54 +75,48 @@ pub fn apply(lib: &mut Storage, watched: &[PathBuf], parity: &mut Parity, body: 
         plan.push(json!({"id": id, "status": "ok", "from": item["from"], "to": item["to"], "toFolder": item["toFolder"]}));
         if dry { continue; }
         let before = lib.document(id).map(|d| d["document"].clone()).unwrap_or(Value::Null);
-        let (from_name, from_folder) = (before["name"].as_str().unwrap_or("").to_string(), dir_of(before["relPath"].as_str().unwrap_or("")));
+        let (from_path, from_rel) = (before["path"].as_str().unwrap_or("").to_string(), before["relPath"].as_str().unwrap_or("").replace('\\', "/"));
         let to = item["to"].as_str().unwrap_or("");
         let (code, out) = match item.get("toFolder").and_then(Value::as_str) {
             Some(f) => crate::native_service::doc_action(lib, watched, id, "move", &json!({"folder": f, "name": to})),
             None => crate::native_service::doc_action(lib, watched, id, "rename", &json!({"name": to})),
         };
         if code == 200 {
-            renamed += 1;
             let now = &out["document"];
-            entries.push(json!({"id": id, "fromName": from_name, "fromFolder": from_folder,
-                "toName": now["name"], "toFolder": dir_of(now["relPath"].as_str().unwrap_or(""))}));
+            let to_path = now["path"].as_str().unwrap_or("").to_string();
+            if to_path == from_path { skipped.push(json!({"id": id, "reason": "unchanged"})); continue; }
+            renamed += 1;
+            entries.push(json!({"id": id, "from": from_path, "to": to_path, "fromRel": from_rel, "toRel": now["relPath"].as_str().unwrap_or("").replace('\\', "/"),
+                "sha256": crate::native_files::sha256_hex(std::path::Path::new(&to_path)).unwrap_or_default()}));
         } else { failed.push(json!({"id": id, "error": out["error"]})); }
     }
     if dry { return (200, json!({"dryRun": true, "plan": plan, "renamed": 0, "failed": failed, "skipped": skipped})); }
-    let mut batch_id = Value::Null;
-    if !entries.is_empty() {
-        let id = crate::native_parity::new_id("nb");
-        let row = json!({"id": id, "at": now_ms(), "createdAt": crate::native_rules::now_iso(), "count": entries.len(), "entries": entries, "undoneAt": null});
-        if parity.naming_put("batch", &row).is_ok() { batch_id = json!(id); }
-    }
-    (200, json!({"batchId": batch_id, "renamed": renamed, "failed": failed, "skipped": skipped}))
+    // One shared journal covers every real file operation, so /api/files/undo works on this batch too.
+    let batch_id = if entries.is_empty() { Value::Null } else { crate::native_fileops::journal_append(lib.dir(), "rename", entries).map(Value::from).unwrap_or(Value::Null) };
+    (200, json!({"batchId": batch_id, "opId": batch_id, "renamed": renamed, "failed": failed, "skipped": skipped}))
 }
 
 /// POST /api/naming/undo {batchId, dryRun?}: put files back in reverse order. A file that was changed
-/// again since, or whose old name is taken, is left alone and reported.
+/// since the rename (moved again, content changed) or whose old name is taken is left alone and reported.
 pub fn undo(lib: &mut Storage, watched: &[PathBuf], parity: &mut Parity, body: &Value) -> (u16, Value) {
-    let id = body["batchId"].as_str().unwrap_or("");
-    let Some(mut batch) = parity.naming_rows("batch", 200).ok().and_then(|rows| rows.into_iter().find(|b| b["id"].as_str() == Some(id))) else { return err(404, "rename batch not found") };
-    if !batch["undoneAt"].is_null() { return err(409, "this batch was already undone"); }
-    let dry = body["dryRun"].as_bool().unwrap_or(false);
-    let (mut restored, mut left, mut plan) = (0u32, Vec::new(), Vec::new());
-    for e in batch["entries"].as_array().cloned().unwrap_or_default().iter().rev() {
-        let did = e["id"].as_str().unwrap_or("");
-        let Ok(cur) = lib.document(did) else { left.push(json!({"id": did, "reason": "document not found"})); continue };
-        let d = &cur["document"];
-        if d["name"] != e["toName"] || dir_of(d["relPath"].as_str().unwrap_or("")) != e["toFolder"].as_str().unwrap_or("") {
-            left.push(json!({"id": did, "reason": "changed since the rename"})); plan.push(json!({"id": did, "status": "changed"})); continue;
+    let id = body["batchId"].as_str().or(body["opId"].as_str()).unwrap_or("");
+    let Some(entry) = crate::native_fileops::journal_get(lib.dir(), id).filter(|e| e["kind"] == "rename") else { return err(404, "rename batch not found") };
+    if parity.naming_rows("undone", 500).unwrap_or_default().iter().any(|u| u["id"].as_str() == Some(id)) { return err(409, "this batch was already undone"); }
+    if body["dryRun"].as_bool().unwrap_or(false) {
+        let mut plan = Vec::new();
+        for e in entry["items"].as_array().cloned().unwrap_or_default().iter().rev() {
+            let (to, from) = (e["to"].as_str().unwrap_or(""), e["from"].as_str().unwrap_or(""));
+            let status = if !std::path::Path::new(to).is_file() { "changed" }
+                else if e["sha256"].as_str().map(|h| !h.is_empty() && crate::native_files::sha256_hex(std::path::Path::new(to)).unwrap_or_default() != h).unwrap_or(false) { "changed" }
+                else if std::path::Path::new(from).exists() { "conflict" } else { "ok" };
+            plan.push(json!({"id": e["id"], "status": status, "to": e["fromRel"]}));
         }
-        let item = json!({"id": did, "to": e["fromName"], "toFolder": e["fromFolder"]});
-        let (state, why) = check(lib, watched, &item);
-        if state != "ok" && state != "unchanged" { left.push(json!({"id": did, "reason": why})); plan.push(json!({"id": did, "status": state, "reason": why})); continue; }
-        plan.push(json!({"id": did, "status": "ok", "to": e["fromName"], "toFolder": e["fromFolder"]}));
-        if dry { continue; }
-        let (code, out) = crate::native_service::doc_action(lib, watched, did, "move", &json!({"folder": e["fromFolder"], "name": e["fromName"]}));
-        if code == 200 { restored += 1; } else { left.push(json!({"id": did, "reason": out["error"]})); }
+        return (200, json!({"dryRun": true, "plan": plan, "restored": 0, "left": []}));
     }
-    if dry { return (200, json!({"dryRun": true, "plan": plan, "restored": 0, "left": left})); }
-    if left.is_empty() { batch["undoneAt"] = json!(crate::native_rules::now_iso()); let _ = parity.naming_put("batch", &batch); }
+    let (code, out) = crate::native_fileops::undo(lib, watched, &json!({"opId": id}));
+    if code != 200 { return (code, out); }
+    let (restored, left) = (out["undone"].as_array().map(|a| a.len()).unwrap_or(0), out["skipped"].clone());
+    if left.as_array().map(|a| a.is_empty()).unwrap_or(true) { let _ = parity.naming_put("undone", &json!({"id": id, "at": now_ms()})); }
     (200, json!({"restored": restored, "left": left}))
 }
 
@@ -149,9 +143,11 @@ pub fn handle(method: &str, path: &str, body: &Value, lib: &mut Storage, watched
         ("POST", "apply") => write_gate(&mut || apply(lib, watched, parity, body)),
         ("POST", "undo") => write_gate(&mut || undo(lib, watched, parity, body)),
         ("GET", "batches") => {
-            let rows = parity.naming_rows("batch", 30).unwrap_or_default();
-            (200, json!({"batches": rows.iter().map(|b| json!({"id": b["id"], "createdAt": b["createdAt"], "count": b["count"], "undone": !b["undoneAt"].is_null(),
-                "sample": b["entries"].as_array().map(|a| a.iter().take(3).map(|e| json!({"from": e["fromName"], "to": e["toName"]})).collect::<Vec<_>>())})).collect::<Vec<_>>()}))
+            let all: Vec<Value> = std::fs::read_to_string(lib.dir().join("fileops-journal.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let undone: Vec<String> = parity.naming_rows("undone", 500).unwrap_or_default().iter().filter_map(|u| u["id"].as_str().map(str::to_string)).collect();
+            (200, json!({"batches": all.iter().rev().filter(|b| b["kind"] == "rename").take(30).map(|b| json!({"id": b["opId"], "at": b["at"], "count": b["items"].as_array().map(|a| a.len()),
+                "undone": undone.iter().any(|u| Some(u.as_str()) == b["opId"].as_str()),
+                "sample": b["items"].as_array().map(|a| a.iter().take(3).map(|e| json!({"from": e["fromRel"], "to": e["toRel"]})).collect::<Vec<_>>())})).collect::<Vec<_>>()}))
         }
         ("GET", "schemes") => (200, json!({"schemes": parity.naming_rows("scheme", 500).unwrap_or_default().iter().map(scheme_view).collect::<Vec<_>>(),
             "current": parity.settings().map(|s| s["settings"]["naming"].clone()).unwrap_or(Value::Null), "variables": crate::native_apps::VARS})),
