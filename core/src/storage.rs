@@ -55,7 +55,8 @@ fn legacy_weight(d:&Value)->usize{
 fn merge_legacy_records(docs:&[Value])->(Value,Vec<String>){
     if docs.len()==1{return (docs[0].clone(),vec![]);}
     let mut order:Vec<usize>=(0..docs.len()).collect();
-    order.sort_by(|a,b|legacy_weight(&docs[*b]).cmp(&legacy_weight(&docs[*a])).then(a.cmp(b)));
+    let sid=|i:usize|docs[i]["id"].as_str().unwrap_or("").to_string();
+    order.sort_by(|a,b|legacy_weight(&docs[*b]).cmp(&legacy_weight(&docs[*a])).then(sid(*a).cmp(&sid(*b))));
     let mut out=docs[order[0]].clone();let mut absorbed=Vec::new();
     for &i in &order[1..]{
         let o=&docs[i];absorbed.push(o["id"].as_str().unwrap_or("").to_string());
@@ -66,7 +67,6 @@ fn merge_legacy_records(docs:&[Value])->(Value,Vec<String>){
         }
         let (a,b)=(out["notes"].as_str().unwrap_or("").trim().to_string(),o["notes"].as_str().unwrap_or("").trim().to_string());
         if a.is_empty()&&!b.is_empty(){out["notes"]=json!(b);}else if !b.is_empty()&&a!=b&&!a.contains(&b){out["notes"]=json!(format!("{a}\n\n{b}"));}
-        if out["summary"].as_str().unwrap_or("").trim().is_empty()&&!o["summary"].as_str().unwrap_or("").trim().is_empty(){out["summary"]=o["summary"].clone();}
         if let Some(c)=o["custom"].as_object(){
             if !out["custom"].is_object(){out["custom"]=json!({});}
             for (k,v) in c{if out["custom"].get(k).is_none(){out["custom"][k]=v.clone();}}
@@ -77,6 +77,22 @@ fn merge_legacy_records(docs:&[Value])->(Value,Vec<String>){
             let stamp=|v:&Value|v["at"].as_str().or_else(||v["createdAt"].as_str()).unwrap_or("").to_string();
             all.sort_by_key(|v|stamp(v));
             out["versions"]=json!(all);
+        }
+    }
+    // Single-value fields are decided by recency, never by input order: the newest `updatedAt` wins,
+    // then the record with more user work, then the lower id. An empty value never beats a filled one.
+    let mut newest:Vec<usize>=(0..docs.len()).collect();
+    newest.sort_by(|a,b|{
+        let ta=docs[*a]["updatedAt"].as_str().unwrap_or("");let tb=docs[*b]["updatedAt"].as_str().unwrap_or("");
+        tb.cmp(ta).then(legacy_weight(&docs[*b]).cmp(&legacy_weight(&docs[*a]))).then(sid(*a).cmp(&sid(*b)))
+    });
+    for field in ["summary","title","correspondent","docType","docDate","expiryDate"]{
+        let filled=|v:&Value|match v{Value::Null=>false,Value::String(t)=>!t.trim().is_empty(),_=>true};
+        if let Some(&i)=newest.iter().find(|&&i|filled(&docs[i][field])){
+            if out[field]!=docs[i][field]{
+                out[field]=docs[i][field].clone();
+                if field=="summary"&&docs[i]["ai"].is_object(){out["ai"]=docs[i]["ai"].clone();}
+            }
         }
     }
     (out,absorbed)
@@ -1159,5 +1175,27 @@ mod trash_survival_tests {
         let n:u64=store.conn.query_row("SELECT count(*) FROM documents",[],|r|r.get(0)).unwrap();
         assert_eq!(n,4);
         drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn merging_conflicting_single_value_fields_is_deterministic_and_newest_wins() {
+        let a=serde_json::json!({"id":"a","updatedAt":"2026-03-01T00:00:00Z","summary":"old summary","title":"Old title","tags":["x"],"notes":"","versions":[]});
+        let b=serde_json::json!({"id":"b","updatedAt":"2026-05-01T00:00:00Z","summary":"new summary","title":"","tags":["y","z"],"notes":"n","versions":[]});
+        let c=serde_json::json!({"id":"c","updatedAt":"2026-04-01T00:00:00Z","summary":"","title":"Mid title","tags":[],"notes":"","versions":[]});
+        let mut results=Vec::new();
+        for order in [[0,1,2],[2,1,0],[1,0,2],[1,2,0]]{
+            let docs:Vec<Value>=order.iter().map(|i|[a.clone(),b.clone(),c.clone()][*i].clone()).collect();
+            let (m,ids)=merge_legacy_records(&docs);
+            assert_eq!(m["summary"],serde_json::json!("new summary"),"newest summary wins");
+            assert_eq!(m["title"],serde_json::json!("Mid title"),"an empty newest title does not beat a filled older one; the newest filled one wins");
+            assert_eq!(ids.len(),2);
+            results.push(m);
+        }
+        assert!(results.windows(2).all(|w|w[0]==w[1]),"the result does not depend on input order");
+        // Equal timestamps fall back to the record with more user work, then the lower id.
+        let x=serde_json::json!({"id":"x","updatedAt":"2026-01-01","summary":"from x","tags":[],"notes":"","versions":[]});
+        let y=serde_json::json!({"id":"y","updatedAt":"2026-01-01","summary":"from y","tags":["t"],"notes":"","versions":[]});
+        assert_eq!(merge_legacy_records(&[x.clone(),y.clone()]).0["summary"],serde_json::json!("from y"));
+        assert_eq!(merge_legacy_records(&[y,x]).0["summary"],serde_json::json!("from y"));
     }
 }

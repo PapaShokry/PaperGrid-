@@ -73,10 +73,14 @@ fn text(code:u16,body:&str)->Response<std::io::Cursor<Vec<u8>>>{
     Response::from_string(body).with_status_code(StatusCode(code)).with_header(Header::from_bytes("Content-Type","application/json").unwrap())
 }
 fn serve(server:Arc<Server>,dir:PathBuf,stop:Arc<AtomicBool>,tx:Sender<Job>,port:u16,all:bool){
-    let mut fails=0u32;let mut window=Instant::now();
+    // Bad-token counts are kept per peer address, so one noisy LAN peer cannot lock out the real agent.
+    let mut fails:std::collections::HashMap<Option<std::net::IpAddr>,(u32,Instant)>=std::collections::HashMap::new();
     while !stop.load(Ordering::SeqCst){
         let mut req=match server.recv_timeout(Duration::from_millis(200)){Ok(Some(r))=>r,Ok(None)=>continue,Err(_)=>{std::thread::sleep(Duration::from_millis(200));continue}};
-        if window.elapsed()>=Duration::from_secs(60){fails=0;window=Instant::now();}
+        let peer=req.remote_addr().map(|a|a.ip());
+        fails.retain(|_,(_,t)|t.elapsed()<Duration::from_secs(60));
+        if fails.len()>1024{fails.clear();}
+        let peer_fails=fails.get(&peer).map(|f|f.0).unwrap_or(0);
         let h=|name:&str|req.headers().iter().find(|x|x.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|x|x.value.as_str().to_string());
         let auth=h("Authorization").unwrap_or_default();
         let host=h("Host").unwrap_or_default();
@@ -87,8 +91,8 @@ fn serve(server:Arc<Server>,dir:PathBuf,stop:Arc<AtomicBool>,tx:Sender<Job>,port
         let method=req.method().clone();
         let (code,body)=if !host_ok{(403,json!({"error":"invalid host"}))}
         else if origin{(403,json!({"error":"browser origins disabled"}))}
-        else if fails>=10{(429,json!({"error":"too many unauthorized requests"}))}
-        else if !token_ok(&dir,&auth){fails+=1;(401,json!({"error":"unauthorized"}))}
+        else if peer_fails>=10{(429,json!({"error":"too many unauthorized requests"}))}
+        else if !token_ok(&dir,&auth){let e=fails.entry(peer).or_insert((0,Instant::now()));e.0+=1;(401,json!({"error":"unauthorized"}))}
         else if path!="/mcp"&&path!="/api/agent/mcp"{(404,json!({"error":"not found"}))}
         else if method!=Method::Post{(405,json!({"error":"POST only"}))}
         else if req.body_length().map(|n|n>1024*1024).unwrap_or(true){(413,json!({"error":"known body size up to 1 MiB required"}))}

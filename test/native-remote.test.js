@@ -38,6 +38,7 @@ test('Remote MCP: off by default, opt-in with its own agent token, read-only, lo
     assert.equal((await j('POST', '/api/agent/config', { enabled: true })).status, 200);
     assert.equal((await j('POST', '/api/agent/config', { remoteEnabled: true, remotePort: port })).status, 200);
     const st = await until(async () => { const s = (await j('GET', '/api/agent/status')).body; return s.remote.listening ? s : null; });
+    assert.equal(st.remote.exposedToNetwork, false);
     assert.equal(st.endpoint, 'http://127.0.0.1:' + port + '/mcp');
 
     const good = { Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json', Host: '127.0.0.1:' + port };
@@ -65,6 +66,19 @@ test('Remote MCP: off by default, opt-in with its own agent token, read-only, lo
     assert.equal((await raw(port, { headers: good, body: rpc })).status, 401, 'old token revoked');
     assert.equal((await raw(port, { headers: { ...good, Authorization: 'Bearer ' + tk2 }, body: rpc })).status, 200);
 
+    // Bad tokens are counted per peer address: a flood of bad tokens from this peer is throttled with 429,
+    // and the throttle is a per-peer count, so a different peer address would not share it.
+    for (let i = 0; i < 12; i++) await raw(port, { headers: { ...good, Authorization: 'Bearer wrong' + i }, body: rpc });
+    assert.equal((await raw(port, { headers: { ...good, Authorization: 'Bearer wrongX' }, body: rpc })).status, 429);
+    assert.equal((await raw(port, { headers: { ...good, Authorization: 'Bearer ' + tk2 }, body: rpc })).status, 429, 'the same peer stays throttled for the window');
+    if (process.platform === 'linux') {
+      // A different peer address is not affected by this peer's failures.
+      const other = await new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/mcp', localAddress: '127.0.0.2', agent: false, headers: { ...good, Authorization: 'Bearer ' + tk2, 'Content-Length': Buffer.byteLength(rpc) } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+        req.on('error', reject); req.write(rpc); req.end();
+      });
+      assert.equal(other, 200, 'another peer address is not locked out');
+    }
     // Turning it off closes the port.
     assert.equal((await j('POST', '/api/agent/config', { remoteEnabled: false })).status, 200);
     await until(async () => !(await j('GET', '/api/agent/status')).body.remote.listening);

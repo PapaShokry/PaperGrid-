@@ -118,7 +118,11 @@ fn agent_status(dir: &Path) -> Value {
         "remote": {"enabled": r["enabled"].as_bool().unwrap_or(false), "port": r["port"].as_u64().unwrap_or(8765), "bind": r["bind"].as_str().unwrap_or("local"),
             "listening": rs.listening,
             "error": rs.error.clone().map(Value::from).unwrap_or(Value::Null),
-            "warning": "Remote access is plain HTTP. Use it only inside a VPN or SSH tunnel (for example Tailscale), never open the port to the internet."},
+            "warning": if r["bind"].as_str() == Some("all") {
+                "The remote listener accepts connections from your whole network. Traffic is plain HTTP and is not encrypted, so anyone on the network can read it, including the agent token. Anyone who gets the token can read your document names, paths, notes and tags. Use a VPN or an SSH tunnel instead, keep the bind on this computer only if you can, and never open the port to the internet."
+            } else {
+                "Remote access is plain HTTP. Use it only inside a VPN or SSH tunnel (for example Tailscale), never open the port to the internet."
+            }, "exposedToNetwork": r["bind"].as_str() == Some("all")},
         "enabled": a["enabled"].as_bool().unwrap_or(false), "allowWrite": a["allowWrite"].as_bool().unwrap_or(false),
         "hasToken": !a["tokenHash"].as_str().unwrap_or("").is_empty(), "tokenPrefix": a["tokenPrefix"], "createdAt": a["createdAt"], "lastUsedAt": a["lastUsedAt"],
         "endpoint": if rs.listening { json!(format!("http://127.0.0.1:{}/mcp", rs.port.unwrap_or(0))) } else { Value::Null },
