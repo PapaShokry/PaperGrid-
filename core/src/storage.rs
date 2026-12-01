@@ -179,7 +179,7 @@ impl Storage {
             if present.contains(&id){continue;}
             let mut doc:Value=serde_json::from_str(&raw)?;
             // Root-set scans only mark files under this scan's roots as missing.
-            let under=doc["path"].as_str().map(|p|roots.iter().any(|r|Path::new(p).starts_with(r))).unwrap_or(false);
+            let under=doc["path"].as_str().map(|p|roots.iter().any(|r|{let root=path_key(r);let p=path_key(Path::new(p));p==root||p.starts_with(&(root.trim_end_matches('/').to_string()+"/"))})).unwrap_or(false);
             if under && doc["missing"]!=true {doc["missing"]=json!(true);tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;}
         }
         // Cached extracted text is valid only for unchanged, present inventory metadata.
@@ -210,7 +210,7 @@ impl Storage {
         let (source_bytes,_,_,_)=crate::native_extract::read_guarded(&found.1,&|_|true,crate::rich_extract::MAX_FILE)?;
         if digest(&source_bytes)!=extracted["sha256"].as_str().unwrap_or(""){return Err(error("source changed before version commit"));}
         let tx=self.conn.transaction()?;
-        let doc_key=path_key(path);
+        let doc_key=path_key(Path::new(found.1["path"].as_str().ok_or("inventory path missing")?));
         let (id,raw,rev):(String,String,u64)=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&doc_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let mut doc:Value=serde_json::from_str(&raw)?;
         let sha=extracted["sha256"].as_str().ok_or("missing extracted hash")?;
