@@ -59,6 +59,15 @@ impl Storage {
         let raws=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         raws.into_iter().map(|s|serde_json::from_str(&s).map_err(Into::into)).collect()
     }
+    /// The path to show a caller: absolute, in the spelling the user gave, without the Windows
+    /// extended-length prefix. Canonicalization is for identity, not for what the UI displays.
+    fn display_path(path:&Path)->String{
+        let resolved=if path.is_absolute(){path.to_path_buf()}else{
+            std::env::current_dir().map(|cwd|cwd.join(path)).unwrap_or_else(|_|path.to_path_buf())
+        };
+        let text=resolved.to_string_lossy().to_string();
+        match text.strip_prefix(r"\\?\UNC\"){Some(rest)=>format!(r"\\{rest}"),None=>text.trim_start_matches(r"\\?\").to_string()}
+    }
     pub fn add_root(&mut self,path:&Path,label:Option<&str>)->R<Value>{
         let canonical=path.canonicalize()?;if !canonical.is_dir(){return Err(error("root must be an existing directory"));}
         let key=path_key(&canonical);
@@ -69,7 +78,8 @@ impl Storage {
         }
         let id=format!("root_{:x}",Sha256::digest(key.as_bytes()));
         let at:String=self.conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
-        let root=json!({"id":id,"path":canonical.to_string_lossy(),"label":label.map(str::to_string).unwrap_or_else(||canonical.file_name().unwrap_or_default().to_string_lossy().to_string()),"addedAt":at,"lastScanAt":null,"fileCount":0});
+        let shown=Self::display_path(path);
+        let root=json!({"id":id,"path":shown,"label":label.map(str::to_string).unwrap_or_else(||canonical.file_name().unwrap_or_default().to_string_lossy().to_string()),"addedAt":at,"lastScanAt":null,"fileCount":0});
         self.conn.execute("INSERT INTO roots(id,path_key,json) VALUES (?1,?2,?3)",params![id,key,root.to_string()])?;Ok(root)
     }
     pub fn remove_root(&mut self,id:&str,remove_documents:bool)->R<bool>{
