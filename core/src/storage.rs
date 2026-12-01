@@ -148,7 +148,14 @@ impl Storage {
             CREATE INDEX IF NOT EXISTS inventory_path ON inventory(json_extract(json,'$.path'));
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
-        Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
+        let mut store = Self { conn, _lock: lock, dir: dir.canonicalize()? };
+        // Search text is stored normalized. When the normalization rules change, re-index once from the stored text.
+        let have: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if have != crate::norm::NORM_VERSION {
+            if store.conn.query_row("SELECT count(*) FROM extracted", [], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0 { store.rebuild_index()?; }
+            store.conn.execute_batch(&format!("PRAGMA user_version={}", crate::norm::NORM_VERSION))?;
+        }
+        Ok(store)
     }
     pub fn roots(&self)->R<Vec<Value>>{
         let mut stmt=self.conn.prepare("SELECT json FROM roots ORDER BY seq")?;
@@ -691,12 +698,10 @@ impl Storage {
         Ok(scored.into_iter().take(limit.clamp(1,100)).map(|(sc,id,n,st,en)|json!({"id":id,"n":n,"start":st,"end":en,"score":sc})).collect())
     }
     pub fn text_search(&self,query:&str,limit:usize)->R<Value>{
-        let normalized=crate::norm::normalize(query);
-        // Literal terms only. Never interpret a caller's FTS operators or column selectors.
-        let terms:Vec<String>=normalized.split_whitespace().take(32).map(|t|format!("\"{}\"",t.replace('"',"\"\""))).collect();
-        if terms.is_empty(){return Ok(json!({"hits":[],"source":"native-fts5"}));}
+        // Literal terms only (the last one as a prefix). Never interpret a caller's FTS operators or column selectors.
+        let Some(fts)=crate::norm::fts_query(query) else{return Ok(json!({"hits":[],"source":"native-fts5"}));};
         let mut stmt=self.conn.prepare("SELECT key,path,snippet(text_search,2,'[',']','...',24),bm25(text_search) FROM text_search WHERE text_search MATCH ?1 ORDER BY bm25(text_search) LIMIT ?2")?;
-        let rows=stmt.query_map(params![terms.join(" AND "),limit.clamp(1,200) as u64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let rows=stmt.query_map(params![fts,limit.clamp(1,200) as u64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
         let rows:Vec<_>=rows.into_iter().map(|(key,path,snippet,rank)|{
             // The index holds normalized text; show the document's own words.
             let original=self.conn.query_row("SELECT json FROM extracted WHERE key=?1",[&key],|r|r.get::<_,String>(0)).ok().and_then(|j|serde_json::from_str::<Value>(&j).ok()).and_then(|v|v["text"].as_str().map(str::to_string));
@@ -1016,6 +1021,37 @@ mod library_ops_tests {
         let mut stale=Storage::prepare_extraction(found).unwrap();
         stale.inventory["mtime"]=serde_json::json!(1);
         assert!(store.commit_extraction(stale).is_err());
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn arabic_presentation_forms_and_prefix_typing_find_the_document() {
+        let (base,root,mut store,_id)=seeded_library();
+        // PDF-style text: presentation forms for "الشركة" plus a hamza-on-waw word.
+        fs::write(root.join("invoice.txt"),"\u{FE8D}\u{FEDD}\u{FEB5}\u{FEAD}\u{FED9}\u{FE93} \u{0645}\u{0633}\u{0624}\u{0648}\u{0644} amount 250").unwrap();
+        store.scan(&[root.clone()]).unwrap();
+        store.extract(&root.join("invoice.txt")).unwrap();
+        let hits=|q:&str|store.text_search(q,10).unwrap()["hits"].as_array().unwrap().len();
+        assert_eq!(hits("الشركة"),1,"plain letters find presentation-form text");
+        assert_eq!(hits("الشر"),1,"a typed prefix finds the word");
+        assert_eq!(hits("شرك"),1,"a word typed without the article finds it");
+        assert_eq!(hits("مسوول"),1,"hamza on waw folds");
+        assert_eq!(hits("amo"),1,"prefix works for Latin too");
+        assert_eq!(hits("amo 250 zzz"),0,"earlier words stay exact");
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_old_normalization_version_triggers_one_reindex_on_open() {
+        let (base,root,mut store,_id)=seeded_library();
+        store.extract(&root.join("invoice.txt")).unwrap();
+        store.conn.execute_batch("PRAGMA user_version=1").unwrap();
+        store.conn.execute("DELETE FROM text_search",[]).unwrap();
+        let data=base.join("native");drop(store);
+        let store=Storage::open(&data,false).unwrap();
+        assert_eq!(store.text_search("invoice",10).unwrap()["hits"].as_array().unwrap().len(),1,"index rebuilt from stored text");
+        let v:i64=store.conn.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+        assert_eq!(v,crate::norm::NORM_VERSION);
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 
