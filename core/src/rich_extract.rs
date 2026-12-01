@@ -261,23 +261,32 @@ fn xlsx(bytes: &[u8]) -> R<String> {
 }
 
 // ---------- PDF ----------
+/// How long one PDF parse may be waited on. The service loop lowers it for automatic background
+/// extraction (a bad file must not freeze the UI) and restores the long limit for user requests.
+static PDF_WAIT_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90);
+/// True while a parser thread that outlived its wait is still running. Threads cannot be killed,
+/// so at most one runaway is allowed: new PDF parses are refused until it finishes.
+static PDF_RUNAWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_pdf_wait_secs(secs: u64) { PDF_WAIT_SECS.store(secs.clamp(1, 300), std::sync::atomic::Ordering::SeqCst); }
 fn pdf(bytes: &[u8]) -> R<(String, u32)> {
     let doc = lopdf::Document::load_mem(bytes).map_err(|e| err(&format!("unreadable PDF: {e}")))?;
     if doc.is_encrypted() { return Err(err("encrypted PDF; refusing")); }
     let pages = doc.get_pages().len() as u32;
     if pages > 5000 { return Err(err("PDF has too many pages")); }
     drop(doc);
+    if PDF_RUNAWAY.load(std::sync::atomic::Ordering::SeqCst) { return Err(err("a previous PDF is still being parsed; try again shortly")); }
     // The text extractor can panic on malformed fonts; contain it, and bound its time.
     let owned = bytes.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(move || {
         let r = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&owned));
+        PDF_RUNAWAY.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = tx.send(match r { Ok(Ok(t)) => Ok(t), Ok(Err(e)) => Err(e.to_string()), Err(_) => Err("PDF text extractor failed on this file".to_string()) });
     })?;
-    match rx.recv_timeout(std::time::Duration::from_secs(90)) {
+    match rx.recv_timeout(std::time::Duration::from_secs(PDF_WAIT_SECS.load(std::sync::atomic::Ordering::SeqCst))) {
         Ok(Ok(t)) => Ok((t, pages)),
         Ok(Err(e)) => Err(err(&e)),
-        Err(_) => Err(err("PDF extraction timed out")),
+        Err(_) => { PDF_RUNAWAY.store(true, std::sync::atomic::Ordering::SeqCst); Err(err("PDF extraction timed out")) }
     }
 }
 
