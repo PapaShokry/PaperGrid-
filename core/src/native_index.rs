@@ -39,20 +39,28 @@ pub fn doc_state(doc: &Value, text: &str, embedded_sha: Option<&String>) -> Stat
 }
 
 pub fn states(dir: &Path) -> R<Vec<State>> {
+    // Reads only the document rows: `textLen` says whether text exists, so the extracted text itself
+    // (megabytes on a big library) is never loaded for a status call.
     let c = ro(dir)?;
-    let mut stmt = c.prepare("SELECT d.id,d.json,e.json FROM live_documents d LEFT JOIN extracted e ON e.key=d.path_key \
-        WHERE COALESCE(json_extract(d.json,'$.missing'),0)!=1 AND COALESCE(json_extract(d.json,'$.trashed'),0)!=1")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut stmt = c.prepare("SELECT id,json FROM live_documents \
+        WHERE COALESCE(json_extract(json,'$.missing'),0)!=1 AND COALESCE(json_extract(json,'$.trashed'),0)!=1")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
     let embedded: HashMap<String, String> = c.prepare("SELECT DISTINCT id,sha256 FROM embedding_chunks").ok()
         .map(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()).unwrap_or_default();
     let mut out = Vec::new();
-    for (id, raw, ext_json) in rows {
+    for (id, raw) in rows {
         let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else { continue };
         doc["id"] = json!(id);
-        let text = ext_json.as_deref().and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| v["text"].as_str().map(str::to_string)).unwrap_or_default();
-        out.push(doc_state(&doc, &text, embedded.get(&id)));
+        let text = if doc["textLen"].as_u64().unwrap_or(0) > 0 { "x" } else { "" };
+        out.push(doc_state(&doc, text, embedded.get(&id)));
     }
     Ok(out)
+}
+
+/// How many documents still wait for each kind of model work: (embedding, ocr, summary).
+pub fn pending_counts(dir: &Path) -> (usize, usize, usize) {
+    let Ok(st) = states(dir) else { return (0, 0, 0) };
+    (st.iter().filter(|s| s.has_text && !s.embedded).count(), st.iter().filter(|s| s.ocr).count(), st.iter().filter(|s| s.ai).count())
 }
 
 /// GET /api/indexing/status

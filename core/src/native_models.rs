@@ -201,8 +201,12 @@ impl Models {
         let cfg = self.cfg();
         let want = [("embed", cfg["embed"]["enabled"] == true), ("ocr", cfg["vlm"]["enabled"] == true && crate::native_index::mode(&cfg, "ocr") == "auto"),
             ("summary", cfg["ai"]["enabled"] == true && crate::native_index::mode(&cfg, "ai") == "auto")];
+        if !want.iter().any(|w| w.1) { return; }
+        let (p_emb, p_ocr, p_sum) = crate::native_index::pending_counts(&self.dir);
         for (kind, on) in want {
-            if !on || self.batches.iter().any(|b| b.kind == kind) { continue; }
+            // Nothing waiting for this kind: skip the heavy scan entirely.
+            let waiting = match kind { "embed" => p_emb, "ocr" => p_ocr, _ => p_sum };
+            if !on || waiting == 0 || self.batches.iter().any(|b| b.kind == kind) { continue; }
             // A failing provider must not be retried (and toasted) every pass: one automatic batch per kind every 5 minutes.
             if self.auto_kind.get(kind).map(|t| t.elapsed() < Duration::from_secs(300)).unwrap_or(false) { continue; }
             self.auto_kind.insert(kind.to_string(), std::time::Instant::now());

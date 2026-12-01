@@ -82,7 +82,7 @@ struct Item {
 /// Extensions the native extractors (plain text plus rich PDF/Office) can read.
 fn extractable(ext: &str) -> bool {
     crate::rich_extract::supported(ext)
-        || ["txt", "md", "csv", "tsv", "json", "xml", "html", "htm", "log"].contains(&ext)
+        || ["txt", "md", "csv", "tsv", "json", "xml", "html", "htm", "log"].contains(&ext) || crate::native_extract::IMAGE_EXTS.contains(&ext)
 }
 
 /// Documents the last scan left unextracted (new or changed content, still present, not trashed,
