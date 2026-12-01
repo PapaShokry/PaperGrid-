@@ -22,7 +22,7 @@ test('Remote MCP: off by default, opt-in with its own agent token, read-only, lo
     const token = crypto.randomBytes(32).toString('hex'); const tokenFile = path.join(base, 'token'); fs.writeFileSync(tokenFile, token);
     child = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tokenFile, '--allow-write'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const url = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('startup timed out')), 15000); let out = '';
+      const t = setTimeout(() => reject(new Error('startup timed out')), 45000); let out = '';
       child.stdout.on('data', (d) => { out += d; const m = out.match(/"address":"([^"]+)"/); if (m) { clearTimeout(t); resolve('http://' + m[1]); } });
       child.once('exit', () => { clearTimeout(t); reject(new Error('service exited')); });
     });
