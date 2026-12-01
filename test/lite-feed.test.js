@@ -12,7 +12,9 @@ test('Lite output name cannot match the Electron installer or the update manifes
   assert.strictEqual(pkg.build.win.artifactName, 'PaperGrid-Setup-${version}.${ext}');
   assert.strictEqual(pkg.build.nsis.oneClick, false);
   assert.ok(!JSON.stringify(pkg.build).toLowerCase().includes('lite'));
-  assert.strictEqual(pkg.scripts['postdist:desktop'], 'node build/build-lite.js');
+  assert.ok(pkg.scripts['postdist:desktop'].startsWith('node build/build-lite.js'));
+  assert.ok(pkg.scripts['postdist:desktop'].includes('node build/build-native.js'));
+  assert.ok(!JSON.stringify(pkg.build).toLowerCase().includes('native'));
 });
 
 test('the Lite shell keeps its safety steps', () => {
