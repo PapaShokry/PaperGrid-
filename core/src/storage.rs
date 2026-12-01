@@ -75,6 +75,8 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS embedding_chunks (id TEXT NOT NULL, n INTEGER NOT NULL, sha256 TEXT NOT NULL, model TEXT NOT NULL, start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, vector TEXT NOT NULL, PRIMARY KEY(id,n));
+            CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS roots (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS live_documents (id TEXT PRIMARY KEY, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS applied_model_results (dedupe TEXT PRIMARY KEY);
@@ -187,6 +189,8 @@ impl Storage {
             tx.execute("DELETE FROM edit_history WHERE id=?1",[id])?;
             tx.execute("DELETE FROM edits WHERE id=?1",[id])?;
             tx.execute("DELETE FROM content_versions WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM embedding_chunks WHERE id=?1",[id])?;
+            tx.execute("DELETE FROM embeddings WHERE id=?1",[id])?;
             tx.execute("DELETE FROM live_documents WHERE id=?1",[id])?;
             tx.execute("DELETE FROM documents WHERE id=?1",[id])?;
         }
@@ -526,6 +530,55 @@ impl Storage {
         tx.execute("INSERT INTO applied_model_results(dedupe) VALUES (?1)",[dedupe])?;
         tx.commit()?;self.document(id)
     }
+    /// Replaces every embedding chunk of a document in one transaction. Refused when the document's
+    /// content hash is no longer `expected_sha`, so a stale model answer never lands. Each chunk is
+    /// `{n, start, end, vector}` with character offsets into the extracted text.
+    pub fn apply_chunk_embeddings(&mut self,id:&str,expected_sha:&str,model:&str,chunks:&[Value])->R<u64>{
+        let current=self.document(id)?;let doc=&current["document"];
+        if !doc.is_object() || doc["missing"]==true || doc["sha256"].as_str()!=Some(expected_sha){return Err(error("chunk embeddings are stale or the document is unavailable"));}
+        if chunks.is_empty()||chunks.len()>4096{return Err(error("chunk count out of range"));}
+        let mut dim:Option<usize>=None;
+        for (i,c) in chunks.iter().enumerate(){
+            let v=c["vector"].as_array().ok_or("chunk vector missing")?;
+            if v.is_empty()||v.len()>65536||!v.iter().all(|x|x.as_f64().map(f64::is_finite).unwrap_or(false)){return Err(error("invalid chunk vector"));}
+            if *dim.get_or_insert(v.len())!=v.len(){return Err(error("chunk vectors differ in length"));}
+            let (st,en)=(c["start"].as_u64().ok_or("chunk start missing")?,c["end"].as_u64().ok_or("chunk end missing")?);
+            if en<st||c["n"].as_u64()!=Some(i as u64){return Err(error("chunks must be numbered 0.. in order with start <= end"));}
+        }
+        let tx=self.conn.transaction()?;
+        tx.execute("DELETE FROM embedding_chunks WHERE id=?1",[id])?;
+        for c in chunks{
+            tx.execute("INSERT INTO embedding_chunks(id,n,sha256,model,start_char,end_char,vector) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![id,c["n"].as_u64(),expected_sha,model,c["start"].as_u64(),c["end"].as_u64(),c["vector"].to_string()])?;
+        }
+        tx.commit()?;Ok(chunks.len() as u64)
+    }
+    /// Chunks that match the document's current content hash; stale chunks are never returned.
+    pub fn chunk_embeddings(&self,id:&str)->R<Vec<Value>>{
+        let current=self.document(id)?;let sha=current["document"]["sha256"].as_str().unwrap_or("").to_string();
+        let mut stmt=self.conn.prepare("SELECT n,model,start_char,end_char,vector FROM embedding_chunks WHERE id=?1 AND sha256=?2 ORDER BY n")?;
+        let rows=stmt.query_map(params![id,sha],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
+        rows.into_iter().map(|(n,m,s,e,v)|Ok(json!({"n":n,"model":m,"start":s,"end":e,"vector":serde_json::from_str::<Value>(&v)?}))).collect()
+    }
+    /// True when the document has no chunks for its current content hash and should be embedded again.
+    pub fn chunks_stale(&self,id:&str)->R<bool>{Ok(self.chunk_embeddings(id)?.is_empty())}
+    /// Nearest chunks by cosine similarity over current, present documents. Linear, bounded by `limit`.
+    pub fn chunk_search(&self,query:&[f64],limit:usize)->R<Vec<Value>>{
+        let qn=query.iter().map(|x|x*x).sum::<f64>().sqrt();
+        if query.is_empty()||qn==0.0{return Ok(vec![]);}
+        let mut stmt=self.conn.prepare("SELECT c.id,c.n,c.start_char,c.end_char,c.vector FROM embedding_chunks c JOIN live_documents d ON d.id=c.id WHERE json_extract(d.json,'$.sha256')=c.sha256 AND COALESCE(json_extract(d.json,'$.missing'),0)!=1 AND COALESCE(json_extract(d.json,'$.trashed'),0)!=1")?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?,r.get::<_,String>(4)?)))?;
+        let mut scored:Vec<(f64,String,u64,u64,u64)>=Vec::new();
+        for row in rows{
+            let (id,n,st,en,v)=row?;
+            let Ok(vec)=serde_json::from_str::<Vec<f64>>(&v) else {continue};
+            if vec.len()!=query.len(){continue;}
+            let vn=vec.iter().map(|x|x*x).sum::<f64>().sqrt();if vn==0.0{continue;}
+            let dot:f64=vec.iter().zip(query).map(|(a,b)|a*b).sum();
+            scored.push((dot/(vn*qn),id,n,st,en));
+        }
+        scored.sort_by(|a,b|b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(scored.into_iter().take(limit.clamp(1,100)).map(|(sc,id,n,st,en)|json!({"id":id,"n":n,"start":st,"end":en,"score":sc})).collect())
+    }
     pub fn text_search(&self,query:&str,limit:usize)->R<Value>{
         let normalized=crate::norm::normalize(query);
         // Literal terms only. Never interpret a caller's FTS operators or column selectors.
@@ -771,7 +824,7 @@ mod adoption_tests {
 #[cfg(test)]
 mod library_ops_tests {
     use super::*;
-    fn seeded_library() -> (std::path::PathBuf,std::path::PathBuf,Storage,String) {
+    pub(super) fn seeded_library() -> (std::path::PathBuf,std::path::PathBuf,Storage,String) {
         let base=std::env::temp_dir().join(format!("pg-libops-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&base).unwrap();
         let root=base.join("files");fs::create_dir(&root).unwrap();
@@ -908,6 +961,7 @@ mod root_safety_tests {
 #[cfg(test)]
 mod trash_survival_tests {
     use super::*;
+    use super::library_ops_tests::seeded_library;
     #[test]
     fn a_trashed_document_is_not_marked_missing_by_a_scan_and_survives_purge_missing() {
         let base=std::env::temp_dir().join(format!("pg-trashsurv-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -956,6 +1010,30 @@ mod trash_survival_tests {
         assert_eq!(purged["removed"],serde_json::json!(0),"a file that exists is never purged");
         assert!(store.document(&id).is_ok());
         assert_ne!(store.document(&id).unwrap()["document"]["missing"],serde_json::json!(true));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn chunk_embeddings_replace_atomically_refuse_stale_hashes_and_follow_the_document() {
+        let (base,root,mut store,id)=seeded_library();
+        store.extract(&root.join("invoice.txt")).unwrap();
+        let sha=store.document(&id).unwrap()["document"]["sha256"].as_str().unwrap().to_string();
+        let ch=vec![serde_json::json!({"n":0,"start":0,"end":5,"vector":[1.0,0.0]}),serde_json::json!({"n":1,"start":5,"end":9,"vector":[0.0,1.0]})];
+        assert!(store.chunks_stale(&id).unwrap());
+        assert!(store.apply_chunk_embeddings(&id,"deadbeef","m",&ch).is_err(),"stale hash refused");
+        assert_eq!(store.apply_chunk_embeddings(&id,&sha,"m",&ch).unwrap(),2);
+        assert!(!store.chunks_stale(&id).unwrap());
+        let bad=vec![serde_json::json!({"n":0,"start":0,"end":5,"vector":[1.0,0.0]}),serde_json::json!({"n":1,"start":5,"end":9,"vector":[1.0]})];
+        assert!(store.apply_chunk_embeddings(&id,&sha,"m",&bad).is_err(),"mixed lengths refused");
+        assert_eq!(store.chunk_embeddings(&id).unwrap().len(),2,"a refused write leaves the old chunks");
+        let hits=store.chunk_search(&[0.0,2.0],5).unwrap();
+        assert_eq!(hits[0]["n"],serde_json::json!(1));
+        // The file leaves: its chunks stop answering searches, and purge deletes them.
+        fs::remove_file(root.join("invoice.txt")).unwrap();store.scan(&[root.clone()]).unwrap();
+        assert!(store.chunk_search(&[0.0,2.0],5).unwrap().is_empty());
+        store.purge_missing().unwrap();
+        let n:u64=store.conn.query_row("SELECT count(*) FROM embedding_chunks",[],|r|r.get(0)).unwrap();
+        assert_eq!(n,0);
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
