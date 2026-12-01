@@ -9,6 +9,7 @@ function bindChrome() {
   bindToolbar();
   bindKeyboard();
   bindTransfers();
+  bindIndexUi();
   bindFolderTreeKeys();
 }
 

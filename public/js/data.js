@@ -23,6 +23,7 @@ async function loadDocs() {
     if (seq !== loadSeq) return;
     state.docs = result.docs || [];
     state.total = result.total || 0;
+    if (state.needFilter) { state.docs = state.docs.filter((d) => state.needFilter.ids.has(d.id)); state.total = state.docs.length; }
     state.searchNote = result.note || null;
     if (state.searchNote && state.searchNote !== state.lastNote) toast(state.searchNote, 'error');
     state.lastNote = state.searchNote;
@@ -47,6 +48,7 @@ async function loadDocs() {
 function renderFilterbar() {
   const bar = $('#filterbar');
   const parts = [];
+  if (state.needFilter) parts.push('<span class="filter-chip">Showing files that need <b>' + (state.needFilter.kind === 'ocr' ? 'OCR' : 'an AI summary') + '</b><button data-needclear title="Show everything again">\u00d7</button></span>');
   if (state.clip && state.clip.ids.length) {
     parts.push('<span class="filter-chip clip-chip"><b>' + state.clip.ids.length + ' ' + (state.clip.mode === 'cut' ? 'cut' : 'copied') + '</b>' +
       '<button data-paste title="Ctrl+V">Paste here</button><button data-clipclear title="Forget it">\u00d7</button></span>');
@@ -552,10 +554,10 @@ function renderStatus() {
     left.innerHTML = '<span class="spinner"></span> ' + esc(running.label) + (running.message ? ' · ' + esc(running.message) : '');
     right.innerHTML = (pct !== null ? '<div class="progress"><div style="width:' + pct + '%"></div></div>' : '') + '<span>' + running.done + (running.total ? ' / ' + running.total : '') + '</span>';
   } else {
-    left.textContent = state.loading ? 'Loading…' : 'Ready';
+    const ix = state.indexStatus && state.indexStatus.text;
+    left.textContent = state.loading ? 'Loading…' : (ix && ix.pending ? 'Indexing text: ' + ix.pending + ' left (search already works)' : 'Ready');
     right.innerHTML = '<span>' + (s.documents || 0) + ' documents</span>' + (s.missing ? '<span title="Entries whose file is gone. Settings > Library and reset > Remove missing entries">' + s.missing + ' missing</span>' : '') + '<span>' + fmtBytes(s.totalSize || 0) + '</span>' +
-      '<span>' + (s.ocrPending || 0) + ' to OCR</span>' +
-      '<span>' + (s.aiMissing || 0) + ' without summary</span>' +
+      (typeof indexStatusHtml === 'function' && indexStatusHtml() || ('<span>' + (s.ocrPending || 0) + ' to OCR</span><span>' + (s.aiMissing || 0) + ' without summary</span>')) +
       (s.lastScanAt ? '<span>Last scan ' + esc(fmtDate(s.lastScanAt)) + '</span>' : '');
   }
 }
