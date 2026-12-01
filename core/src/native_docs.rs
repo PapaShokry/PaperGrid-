@@ -134,15 +134,15 @@ pub fn doc_patch_from(parity: &mut Parity, body: &Value) -> Result<Value, String
     Ok(Value::Object(patch))
 }
 
-/// One document the way the UI reads it: the record plus a text marker. The native engine cannot
-/// page a document's extracted text by id yet, so it says so instead of inventing content.
+/// One document the way the UI reads it: the record plus its extracted text when there is any.
 pub fn get(lib: &Storage, id: &str) -> (u16, Value) {
     match lib.document(id) {
         Ok(found) => {
             let mut doc = found["document"].clone();
             doc["revision"] = found["revision"].clone();
-            doc["text"] = Value::Null;
-            doc["textAvailable"] = json!(false);
+            let text = lib.read_text(id).ok().flatten();
+            doc["text"] = text.as_ref().map(|t| json!(t)).unwrap_or(Value::Null);
+            doc["textAvailable"] = json!(text.is_some());
             (200, doc)
         }
         Err(_) => (404, json!({"error": "Document not found"})),

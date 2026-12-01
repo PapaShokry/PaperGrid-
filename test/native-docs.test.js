@@ -107,6 +107,9 @@ test('Native document routes: one document, edits with registry creation, bulk e
     assert.equal(versions.versions.length, 1);
     assert.equal(versions.versions[0].n, 1);
     assert.equal(versions.versions[0].available, true);
+    const withText = await (await fetch(url + '/api/docs/' + report.id, { headers })).json();
+    assert.equal(withText.textAvailable, true, 'extraction made the text readable');
+    assert.equal(withText.text, 'quarterly report body');
     const file = await fetch(url + '/api/docs/' + report.id + '/versions/1/file', { headers });
     assert.equal(file.status, 200);
     assert.match(file.headers.get('content-type'), /text\/plain/);

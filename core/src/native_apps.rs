@@ -88,28 +88,37 @@ pub fn reminders_collect(lib: &Storage, parity: &Parity, horizon_days: f64) -> (
     for (doc, _) in &docs {
         if doc["trashed"].as_bool().unwrap_or(false) { continue; }
         for r in doc["reminders"].as_array().cloned().unwrap_or_default() {
-            if r["done"].as_bool().unwrap_or(false) { continue; }
-            let at = match r["at"].as_str().and_then(parse_ms) { Some(a) => a, None => continue };
+            // The native engine stores a reminder as its ISO date string; imported legacy
+            // documents may still carry the Node object shape.
+            let (id, at_raw, label) = if let Some(s) = r.as_str() { (s.to_string(), s.to_string(), "Reminder".to_string()) }
+                else {
+                    if r["done"].as_bool().unwrap_or(false) { continue; }
+                    (r["id"].as_str().unwrap_or("").to_string(), r["at"].as_str().unwrap_or("").to_string(),
+                     r["label"].as_str().filter(|s| !s.is_empty()).unwrap_or("Reminder").to_string())
+                };
+            let at = match parse_ms(&at_raw) { Some(a) => a, None => continue };
             if at - now > horizon { continue; }
             out.push(json!({
-                "key": format!("rem:{}", r["id"].as_str().unwrap_or("")), "kind": "custom",
-                "docId": doc["id"], "name": doc["name"], "label": r["label"].as_str().filter(|s| !s.is_empty()).unwrap_or("Reminder"),
-                "at": iso_from_ms(at), "reminderId": r["id"], "overdue": at < now,
-                "daysLeft": ((at - now) / DAY_MS).ceil() as i64, "notified": r["notifiedAt"].is_string(),
-                "snoozedUntil": r["snoozedUntil"] }));
+                "key": format!("rem:{id}"), "kind": "custom", "docId": doc["id"], "name": doc["name"],
+                "label": label, "at": iso_from_ms(at), "reminderId": id, "overdue": at < now,
+                "daysLeft": ((at - now) / DAY_MS).ceil() as i64, "notified": false, "snoozedUntil": Value::Null }));
         }
         if let Some(expiry) = doc["expiryDate"].as_str() {
             if let Some(at) = parse_ms(expiry) {
                 if at - now <= lead && at - now <= horizon {
                     let key = format!("exp:{}:{}", doc["id"].as_str().unwrap_or(""), &expiry[..expiry.len().min(10)]);
                     let ack = &doc["remindersAck"][&key];
-                    let dismissed = ack["dismissed"].as_bool().unwrap_or(false)
-                        && ack["until"].as_str().and_then(parse_ms).map(|u| u > now).unwrap_or(true);
-                    if dismissed { continue; }
+                    // The native ack is the ISO date the dismissal lasts until (a far date for good);
+                    // imported legacy acknowledgements keep the Node object shape.
+                    let until = ack.as_str().and_then(parse_ms)
+                        .or_else(|| ack["until"].as_str().and_then(parse_ms))
+                        .unwrap_or(f64::INFINITY);
+                    let dismissed = if ack.is_object() { ack["dismissed"].as_bool().unwrap_or(false) } else { ack.is_string() };
+                    if dismissed && until > now { continue; }
                     out.push(json!({
                         "key": key, "kind": "expiry", "docId": doc["id"], "name": doc["name"], "label": "Expires",
                         "at": iso_from_ms(at), "overdue": at < now, "daysLeft": ((at - now) / DAY_MS).ceil() as i64,
-                        "notified": ack["notified"].as_bool().unwrap_or(false) }));
+                        "notified": ack.is_string() || ack["notified"].as_bool().unwrap_or(false) }));
                 }
             }
         }
@@ -118,10 +127,157 @@ pub fn reminders_collect(lib: &Storage, parity: &Parity, horizon_days: f64) -> (
     (200, json!({"items": out}))
 }
 
-/// Reminder and suggestion writes edit fields the storage layer does not accept yet; the native
-/// engine says so instead of dropping them silently.
-pub fn reminders_write_blocked() -> (u16, Value) {
-    (501, json!({"error": "reminder changes are not available in the native engine yet; the storage edit fields are being extended"}))
+/// A reminder in the native engine is its ISO date string on the document. Labels and done flags
+/// have no place to live: completing a reminder clears it.
+fn reminder_strings(lib: &Storage, id: &str) -> Result<Vec<String>, (u16, Value)> {
+    match lib.document(id) {
+        Ok(found) => Ok(found["document"]["reminders"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(str::to_string).or_else(|| r["at"].as_str().map(str::to_string))).collect()).unwrap_or_default()),
+        Err(_) => Err((404, json!({"error": "Document not found"}))),
+    }
+}
+
+pub fn reminder_add(lib: &mut Storage, id: &str, body: &Value) -> (u16, Value) {
+    let at = match body["at"].as_str().and_then(parse_ms) { Some(a) => iso_from_ms(a), None => return (400, json!({"error": "Pick a valid date and time for the reminder"})) };
+    let mut list = match reminder_strings(lib, id) { Ok(l) => l, Err(e) => return e };
+    list.push(at.clone());
+    match lib.edit_current(id, &json!({"reminders": list})) {
+        Ok(_) => {
+            let _ = lib.log("reminder", 201);
+            (201, json!({"id": at, "at": at, "label": body["label"].as_str().unwrap_or(""), "done": false}))
+        }
+        Err(e) => (409, json!({"error": e.to_string()})),
+    }
+}
+
+pub fn reminder_update(lib: &mut Storage, id: &str, reminder_id: &str, body: &Value) -> (u16, Value) {
+    let mut list = match reminder_strings(lib, id) { Ok(l) => l, Err(e) => return e };
+    let pos = match list.iter().position(|r| r == reminder_id) { Some(p) => p, None => return (404, json!({"error": "Reminder not found"})) };
+    if body["done"].as_bool().unwrap_or(false) {
+        list.remove(pos);
+    } else {
+        let new_at = body["at"].as_str().and_then(parse_ms)
+            .or_else(|| body["snoozeMinutes"].as_f64().map(|m| now_ms() + m * 60_000.0));
+        if let Some(ms) = new_at { list[pos] = iso_from_ms(ms); }
+    }
+    match lib.edit_current(id, &json!({"reminders": list})) {
+        Ok(_) => crate::native_docs::get(lib, id),
+        Err(e) => (409, json!({"error": e.to_string()})),
+    }
+}
+
+pub fn reminder_remove(lib: &mut Storage, id: &str, reminder_id: &str) -> (u16, Value) {
+    let mut list = match reminder_strings(lib, id) { Ok(l) => l, Err(e) => return e };
+    list.retain(|r| r != reminder_id);
+    match lib.edit_current(id, &json!({"reminders": list})) { Ok(_) => (200, json!({"ok": true})), Err(e) => (409, json!({"error": e.to_string()})) }
+}
+
+/// Dismiss an expiry alert until a date, or for good (a far-future until stands in for forever).
+pub fn reminders_ack(lib: &mut Storage, body: &Value) -> (u16, Value) {
+    let doc_id = match body["docId"].as_str() { Some(d) if !d.is_empty() => d, _ => return (400, json!({"error": "docId is required"})) };
+    let key = body["key"].as_str().unwrap_or("");
+    let until = body["days"].as_f64().filter(|d| *d > 0.0).map(|d| iso_from_ms(now_ms() + d * DAY_MS))
+        .unwrap_or_else(|| "9999-12-31T00:00:00.000Z".to_string());
+    let mut ack = match lib.document(doc_id) {
+        Ok(found) => found["document"]["remindersAck"].as_object().cloned().unwrap_or_default(),
+        Err(_) => return (404, json!({"error": "Document not found"})),
+    };
+    ack.insert(key.to_string(), json!(until));
+    match lib.edit_current(doc_id, &json!({"remindersAck": ack})) { Ok(_) => (200, json!({"ok": true})), Err(e) => (409, json!({"error": e.to_string()})) }
+}
+
+// ---------- suggestions ----------
+
+/// The queued suggestion for one document; the native engine does not invent one from rules here.
+pub fn suggest_get(lib: &Storage, id: &str) -> (u16, Value) {
+    match lib.document(id) {
+        Ok(found) => (200, json!({"suggest": if found["document"]["suggest"].is_object() { found["document"]["suggest"].clone() } else { Value::Null }})),
+        Err(_) => (404, json!({"error": "Document not found"})),
+    }
+}
+
+/// Accept applies the suggested fields (registry entries included) and clears the queue; dismiss
+/// only clears it. Both answer the updated document like the Node route.
+pub fn suggest_accept_dismiss(lib: &mut Storage, parity: &mut Parity, id: &str, accept: bool, body: &Value) -> (u16, Value) {
+    let doc = match lib.document(id) { Ok(d) => d, Err(_) => return (404, json!({"error": "Document not found"})) };
+    let mut patch = serde_json::Map::new();
+    if accept && doc["document"]["suggest"].is_object() {
+        let sug = &doc["document"]["suggest"];
+        let only: Vec<String> = body["fields"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_else(|| ["docType", "correspondent", "tags"].iter().map(|s| s.to_string()).collect());
+        let mut fields = json!({});
+        if only.iter().any(|f| f == "docType") && sug["docType"].is_string() { fields["docType"] = sug["docType"].clone(); }
+        if only.iter().any(|f| f == "correspondent") && sug["correspondent"].is_string() { fields["correspondent"] = sug["correspondent"].clone(); }
+        if only.iter().any(|f| f == "tags") && sug["tags"].is_array() {
+            let mut tags: Vec<String> = doc["document"]["tags"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            for t in sug["tags"].as_array().unwrap().iter().filter_map(Value::as_str) { if !tags.contains(&t.to_string()) { tags.push(t.to_string()); } }
+            fields["tags"] = json!(tags);
+        }
+        match crate::native_docs::doc_patch_from(parity, &fields) {
+            Ok(p) => { if let Some(o) = p.as_object() { for (k, v) in o { patch.insert(k.clone(), v.clone()); } } }
+            Err(e) => return (400, json!({"error": e})),
+        }
+    }
+    patch.insert("suggest".into(), Value::Null);
+    match lib.edit_current(id, &Value::Object(patch)) {
+        Ok(_) => crate::native_docs::get(lib, id),
+        Err(e) => (409, json!({"error": e.to_string()})),
+    }
+}
+
+// ---------- library health ----------
+
+/// The Node health shape: document counts, orphaned records, overlapping roots and per-root facts.
+pub fn library_health(lib: &Storage, parity: &Parity) -> (u16, Value) {
+    let roots = lib.roots().unwrap_or_default();
+    let docs = match parity.documents() { Ok(d) => d, Err(e) => return (500, json!({"error": e.to_string()})) };
+    let (mut present, mut missing, mut trashed) = (0i64, 0i64, 0i64);
+    let known: std::collections::HashSet<String> = roots.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    let mut orphans = 0i64;
+    for (doc, _) in &docs {
+        if doc["trashed"].as_bool().unwrap_or(false) { trashed += 1; continue; }
+        present += 1;
+        if doc["missing"].as_bool().unwrap_or(false) { missing += 1; }
+        if !known.contains(doc["rootId"].as_str().unwrap_or("")) { orphans += 1; }
+    }
+    let mut overlaps = Vec::new();
+    for a in &roots {
+        for b in &roots {
+            if a["id"] != b["id"] && under(b["path"].as_str().unwrap_or(""), a["path"].as_str().unwrap_or("")) {
+                overlaps.push(json!({"outer": a["label"], "inner": b["label"]}));
+            }
+        }
+    }
+    let root_views: Vec<Value> = roots.iter().map(|r| {
+        let path = r["path"].as_str().unwrap_or("");
+        let indexed = docs.iter().filter(|(d, _)| d["rootId"].as_str() == r["id"].as_str() && !d["trashed"].as_bool().unwrap_or(false)).count() as i64;
+        let missing_n = docs.iter().filter(|(d, _)| d["rootId"].as_str() == r["id"].as_str() && d["missing"].as_bool().unwrap_or(false) && !d["trashed"].as_bool().unwrap_or(false)).count() as i64;
+        json!({"id": r["id"], "label": r["label"], "path": path, "exists": std::path::Path::new(path).is_dir(), "indexed": indexed, "missing": missing_n})
+    }).collect();
+    (200, json!({"present": present, "missing": missing, "trashed": trashed, "orphans": orphans, "overlaps": overlaps, "roots": root_views}))
+}
+
+pub fn library_purge_missing(lib: &mut Storage, parity: &Parity) -> (u16, Value) {
+    match lib.purge_missing() {
+        Ok(v) => {
+            let (_, health) = library_health(lib, parity);
+            (200, json!({"removed": v["removed"], "inventoryRemoved": v["inventoryRemoved"], "health": health}))
+        }
+        Err(e) => (500, json!({"error": e.to_string()})),
+    }
+}
+
+/// mode 'index' rebuilds the full-text index from stored text. A factory reset ('everything') has
+/// no storage support yet and says so.
+pub fn library_reset(lib: &mut Storage, body: &Value) -> (u16, Value) {
+    if body["confirm"].as_str() != Some("RESET") { return (400, json!({"error": "Type RESET to confirm."})); }
+    let mode = if body["mode"].as_str() == Some("everything") { "everything" } else { "index" };
+    if mode == "everything" {
+        return (501, json!({"error": "a factory reset is not available in the native engine yet; only an index rebuild is"}));
+    }
+    match lib.rebuild_index() {
+        Ok(v) => (200, json!({"ok": true, "mode": "index", "reindexed": v["reindexed"], "versionsKept": true})),
+        Err(e) => (500, json!({"error": e.to_string()})),
+    }
 }
 
 // ---------- API tokens ----------

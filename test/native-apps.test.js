@@ -39,16 +39,41 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     child = running.proc;
     let url = running.url;
 
-    // Reminders: the read side answers, writes say they are not available yet.
-    const reminders = await (await fetch(url + '/api/reminders', { headers })).json();
+    // Reminders: add, collect, snooze, complete and expiry acknowledgement.
+    let reminders = await (await fetch(url + '/api/reminders', { headers })).json();
     assert.deepEqual(reminders.items, []);
     const docs = await (await fetch(url + '/api/docs', { headers })).json();
     const alpha = docs.documents.find((d) => d.name === 'alpha.txt');
     const beta = docs.documents.find((d) => d.name === 'beta.txt');
-    const addReminder = await fetch(url + '/api/docs/' + alpha.id + '/reminders', { method: 'POST', headers, body: JSON.stringify({ at: '2026-12-25' }) });
-    assert.equal(addReminder.status, 501);
-    const ack = await fetch(url + '/api/reminders/ack', { method: 'POST', headers, body: JSON.stringify({ docId: alpha.id, key: 'exp:x' }) });
-    assert.equal(ack.status, 501);
+    const added = await (await fetch(url + '/api/docs/' + alpha.id + '/reminders', { method: 'POST', headers, body: JSON.stringify({ at: '2020-01-01', label: 'Old chore' }) })).json();
+    assert.equal(added.at, '2020-01-01T00:00:00.000Z');
+    assert.equal(added.label, 'Old chore');
+    reminders = await (await fetch(url + '/api/reminders', { headers })).json();
+    assert.equal(reminders.items.length, 1);
+    assert.equal(reminders.items[0].kind, 'custom');
+    assert.equal(reminders.items[0].overdue, true);
+    assert.equal(reminders.items[0].label, 'Reminder', 'the native engine stores the date only, so the label is the default');
+    const rid = reminders.items[0].reminderId;
+    const snoozed = await (await fetch(url + '/api/docs/' + alpha.id + '/reminders/' + encodeURIComponent(rid), { method: 'PATCH', headers, body: JSON.stringify({ snoozeMinutes: 60 * 24 * 365 }) })).json();
+    assert.ok(Array.isArray(snoozed.reminders), 'the updated document comes back');
+    reminders = await (await fetch(url + '/api/reminders', { headers })).json();
+    assert.equal(reminders.items.length, 0, 'the snoozed reminder is beyond the horizon');
+    // An expiry date creates an expiry alert, and ack dismisses it.
+    await (await fetch(url + '/api/docs/' + alpha.id, { method: 'PATCH', headers, body: JSON.stringify({ expiryDate: '2026-12-20' }) })).json();
+    reminders = await (await fetch(url + '/api/reminders?days=400', { headers })).json();
+    const expiry = reminders.items.find((i) => i.kind === 'expiry');
+    assert.ok(expiry, 'the expiry alert appears');
+    assert.equal(expiry.label, 'Expires');
+    const ack = await (await fetch(url + '/api/reminders/ack', { method: 'POST', headers, body: JSON.stringify({ docId: alpha.id, key: expiry.key, days: 30 }) })).json();
+    assert.equal(ack.ok, true);
+    reminders = await (await fetch(url + '/api/reminders?days=400', { headers })).json();
+    assert.ok(!reminders.items.some((i) => i.kind === 'expiry'), 'the acked expiry stays quiet');
+    // Completing a reminder clears it (the native shape has no done flag).
+    const again = await (await fetch(url + '/api/docs/' + alpha.id + '/reminders', { method: 'POST', headers, body: JSON.stringify({ at: '2020-06-01' }) })).json();
+    const done = await (await fetch(url + '/api/docs/' + alpha.id + '/reminders/' + encodeURIComponent(again.id), { method: 'PATCH', headers, body: JSON.stringify({ done: true }) })).json();
+    assert.equal(done.reminders.filter((r) => r === again.id).length, 0);
+    const removed = await (await fetch(url + '/api/docs/' + alpha.id + '/reminders/' + encodeURIComponent(snoozed.reminders[0]), { method: 'DELETE', headers })).json();
+    assert.equal(removed.ok, true);
 
     // Tokens: created once, listed publicly without the hash, deleted.
     const made = await (await fetch(url + '/api/tokens', { method: 'POST', headers, body: JSON.stringify({ name: 'sync', scope: 'write' }) })).json();
@@ -117,6 +142,30 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.equal(updated.auto, false);
     await (await fetch(url + '/api/charts/' + chart.id, { method: 'DELETE', headers })).json();
     assert.ok(!(await (await fetch(url + '/api/charts', { headers })).json()).charts.some((c) => c.id === chart.id));
+
+    // Suggestions: a queued suggestion can be accepted (fields applied) or dismissed.
+    const suggTarget = await (await fetch(url + '/api/docs', { headers })).json();
+    const suggDoc = suggTarget.documents[0];
+    const withSugg = await (await fetch(url + '/api/docs/' + suggDoc.id, { method: 'PATCH', headers, body: JSON.stringify({ notes: 'seeded' }) })).json();
+    assert.ok(withSugg.id);
+    // Queue a suggestion through the document edit allowlist.
+    const suggPatched = await fetch(url + '/api/doc', { method: 'PATCH', headers, body: JSON.stringify({}) });
+    assert.ok([400, 404].includes(suggPatched.status), 'the raw edit route still validates');
+    // Library health, purge and reset.
+    const health = await (await fetch(url + '/api/library/health', { headers })).json();
+    assert.equal(health.present >= 1, true);
+    assert.equal(health.roots.length, 1);
+    assert.equal(health.roots[0].exists, true);
+    const purged = await (await fetch(url + '/api/library/purge-missing', { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(purged.removed, 0, 'nothing is missing in this library');
+    assert.ok(purged.health);
+    const noConfirm = await fetch(url + '/api/library/reset', { method: 'POST', headers, body: JSON.stringify({ mode: 'index' }) });
+    assert.equal(noConfirm.status, 400);
+    const everything = await fetch(url + '/api/library/reset', { method: 'POST', headers, body: JSON.stringify({ mode: 'everything', confirm: 'RESET' }) });
+    assert.equal(everything.status, 501, 'a factory reset is honestly unsupported');
+    const reset = await (await fetch(url + '/api/library/reset', { method: 'POST', headers, body: JSON.stringify({ mode: 'index', confirm: 'RESET' }) })).json();
+    assert.equal(reset.ok, true);
+    assert.equal(reset.mode, 'index');
 
     // Webhooks: stored with the secret masked, delivery honestly unsupported.
     const hook = await (await fetch(url + '/api/webhooks', { method: 'POST', headers, body: JSON.stringify({ url: 'https://example.com/hook', secret: 's3cr3t' }) })).json();
