@@ -49,12 +49,14 @@ test('Rust UI first screen: scan a folder, see docs, edit tags, search, open set
   });
 });
 
-// Known app gap found by this port: the service never extracts text from plain files after a scan, so content search
-// and summaries have nothing to read. todo: the test runs and reports, but does not fail CI until the app is fixed.
-test('Rust UI: a scanned text file becomes searchable by its content', { skip, todo: 'service never extracts text after a scan (textSource stays pending)' }, async () => {
+// Background extraction now fills text (textSource native-text) and /api/text-search finds it, but the UI's search box
+// calls /api/docs?q=, which only matches metadata. todo: reports without failing CI until docs?q= includes extracted text.
+test('Rust UI: a scanned text file becomes searchable by its content', { skip, todo: '/api/docs?q= does not search extracted text' }, async () => {
   await withUi({ files: { 'invoice.txt': 'Invoice 42 for the Acme project' } }, async (ui, page) => {
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 1", 15000);
-    const found = await poll(async () => (await ui.api('api/docs?q=Acme')).json.total === 1, 15000);
+    const extracted = await poll(async () => (await ui.api('api/text-search?q=Acme')).json.hits.length === 1, 20000);
+    assert.ok(extracted, 'extraction ran and /api/text-search finds the content');
+    const found = await poll(async () => (await ui.api('api/docs?q=Acme')).json.total === 1, 20000);
     assert.ok(found, 'content search finds the file');
   });
 });
