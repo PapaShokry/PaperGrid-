@@ -28,15 +28,20 @@ test('Rust UI Arabic: names and correspondents round-trip and render right-to-le
   });
 });
 
-// Known app gap: the drawer's Notes box patches custom.notes because "notes" is missing from BUILTIN_IDS in public/js/core.js,
-// so the real notes field never changes.
-test('Rust UI: Notes typed in the drawer are saved as the document notes', { skip, todo: 'drawer sends {custom:{notes}} instead of {notes}' }, async () => {
+test('Rust UI: Notes typed in the drawer are saved as the document notes and survive a reload', { skip }, async () => {
+  const note = '\u0645\u0644\u0627\u062d\u0638\u0629 notes';
   await withUi({ files: { 'plain.txt': 'y' } }, async (ui, page) => {
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 1", 15000);
     await page.eval("document.querySelector('#tablewrap tbody td[data-field=name]').click()");
     await page.waitFor("!!document.querySelector('.field-input[data-field=notes]')");
-    await page.eval("(() => { const i = document.querySelector('.field-input[data-field=notes]'); i.value = '\u0645\u0644\u0627\u062d\u0638\u0629'; i.dispatchEvent(new Event('change', { bubbles: true })); })()");
-    const ok = await poll(async () => (await ui.api('api/docs')).json.docs[0].notes === '\u0645\u0644\u0627\u062d\u0638\u0629', 5000);
-    assert.ok(ok, 'notes saved');
+    await page.eval("(() => { const i = document.querySelector('.field-input[data-field=notes]'); i.value = '" + note + "'; i.dispatchEvent(new Event('change', { bubbles: true })); i.blur(); })()");
+    const ok = await poll(async () => { const d = (await ui.api('api/docs')).json.docs[0]; return d.notes === note && !(d.custom && d.custom.notes); });
+    assert.ok(ok, 'notes saved as the notes field, not a custom field: ' + JSON.stringify((await ui.api('api/docs')).json.docs[0].notes) + JSON.stringify((await ui.api('api/docs')).json.docs[0].custom));
+    await page.eval('location.reload()');
+    await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 1", 15000);
+    await page.eval("document.querySelector('#tablewrap tbody td[data-field=name]').click()");
+    await page.waitFor("!!document.querySelector('.field-input[data-field=notes]')");
+    assert.equal(await page.eval("document.querySelector('.field-input[data-field=notes]').value"), note);
+    assert.deepStrictEqual(page.errors, []);
   });
 });

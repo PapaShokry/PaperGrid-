@@ -116,7 +116,7 @@ function getVal(doc, fieldId) {
   return (doc.custom || {})[fieldId];
 }
 
-const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'transcript', 'summary', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus', 'expiryDate', 'versionCount']);
+const BUILTIN_IDS = new Set(['name', 'correspondent', 'docType', 'tags', 'docDate', 'amount', 'transcript', 'summary', 'notes', 'folder', 'ext', 'size', 'mtime', 'pages', 'ocrStatus', 'aiStatus', 'expiryDate', 'versionCount']);
 
 /** Builds the PATCH body for changing one field. */
 function patchFor(fieldId, value) {
