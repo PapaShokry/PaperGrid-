@@ -317,6 +317,17 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let _=lib.log(ev,200);
             continue;
         }
+        // PDF/Office extraction on request: the parse runs in a killable child and the reply goes out when it is
+        // committed, so the loop is never held. Plain files fall through to the inline route below.
+        if host_ok && authorized && !origin && allow_write && req.method()==&Method::Post && path.starts_with("/api/docs/") && path["/api/docs/".len()..].split_once('/').map(|(_,a)|a)==Some("extract") {
+            let id=path["/api/docs/".len()..].split('/').next().unwrap_or("").to_string();
+            let target=lib.document(&id).ok().map(|c|c["document"].clone()).filter(|d|d["missing"]!=true&&d["trashed"]!=true).and_then(|d|d["path"].as_str().map(str::to_string));
+            if let Some(p)=target.filter(|p|extractq.can_defer(p)) {
+                extractq.defer_on_demand(req,&id,&p);
+                let _=lib.log("doc-extract",200);
+                continue;
+            }
+        }
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}

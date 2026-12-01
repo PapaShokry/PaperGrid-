@@ -35,6 +35,28 @@ fn auto_wait_secs() -> u64 {
     std::env::var("PAPERGRID_AUTO_EXTRACT_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(AUTO_PDF_WAIT_SECS).clamp(1, 120)
 }
 
+fn child_exe() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok().filter(|e| e.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with("pgcore")).unwrap_or(false))
+}
+
+struct OnDemand {
+    req: tiny_http::Request,
+    id: String,
+    path: String,
+    rx: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+}
+
+fn on_demand_reply(lib: &crate::storage::Storage, id: &str, outcome: Result<(), String>) -> (u16, serde_json::Value) {
+    use serde_json::json;
+    match outcome {
+        Ok(()) => match lib.document(id) {
+            Ok(d) => (200, json!({"ok":true,"document":d["document"],"revision":d["revision"],"textLen":d["document"]["textLen"],"textSource":d["document"]["textSource"]})),
+            Err(_) => (200, json!({"ok":true})),
+        },
+        Err(e) => (422, json!({"ok":false,"error":e})),
+    }
+}
+
 struct Item {
     path: String,
     size: u64,
@@ -86,12 +108,15 @@ pub struct Pending {
     /// path -> ((size, mtime), attempts): failures parked until the content changes again.
     attempts: HashMap<String, ((u64, u64), u32)>,
     last: Option<Instant>,
+    /// User-requested extractions of PDF/Office files: the HTTP request waits here while the child
+    /// parses, so the loop stays free; the reply goes out when the result is committed.
+    on_demand: Vec<OnDemand>,
     inflight: Option<(Item, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
 }
 
 impl Pending {
     pub fn new() -> Self {
-        Self { queue: VecDeque::new(), queued: HashSet::new(), attempts: HashMap::new(), last: None, inflight: None }
+        Self { queue: VecDeque::new(), queued: HashSet::new(), attempts: HashMap::new(), last: None, on_demand: Vec::new(), inflight: None }
     }
 
     /// Call after every successful scan. `files` is the scan's total file count, which feeds the
@@ -125,6 +150,28 @@ impl Pending {
     /// directly. PDF and Office files are parsed in a killable child process on a helper thread; the
     /// loop only commits the finished result, so a bad file never blocks HTTP, the UI or the watcher.
     pub fn step(&mut self, lib: &mut crate::storage::Storage) {
+        let mut i = 0;
+        while i < self.on_demand.len() {
+            let done = match self.on_demand[i].rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("extraction helper stopped".to_string())),
+            };
+            let Some(result) = done else { i += 1; continue };
+            let job = self.on_demand.remove(i);
+            let outcome = match result {
+                Ok(value) => {
+                    crate::rich_extract::set_prepared(&job.path, value);
+                    let o = lib.extract(Path::new(&job.path)).map(|_| ()).map_err(|e| e.to_string());
+                    crate::rich_extract::clear_prepared();
+                    o
+                }
+                Err(e) => Err(e),
+            };
+            let (code, body) = on_demand_reply(lib, &job.id, outcome);
+            let _ = job.req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(tiny_http::StatusCode(code))
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap()));
+        }
         if let Some((item, rx)) = self.inflight.take() {
             match rx.try_recv() {
                 Ok(Ok(value)) => {
@@ -158,6 +205,25 @@ impl Pending {
         }
         let outcome = lib.extract(Path::new(&item.path));
         self.finish(lib, item, outcome.map(|_| ()));
+    }
+
+    /// True when a user-requested extraction of this file should run in a killable child (PDF/Office,
+    /// running as pgcore, room in the on-demand list). Everything else is extracted inline.
+    pub fn can_defer(&self, path: &str) -> bool {
+        let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        crate::rich_extract::supported(&ext) && self.on_demand.len() < 8 && child_exe().is_some()
+    }
+
+    /// Hands the request to a child (90 s limit) and keeps it until the result is committed.
+    pub fn defer_on_demand(&mut self, req: tiny_http::Request, id: &str, path: &str) {
+        let Some(exe) = child_exe() else { let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"extraction unavailable\"}").with_status_code(tiny_http::StatusCode(503))); return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.to_string();
+        if std::thread::Builder::new().name("extract-child".into()).spawn(move || { let _ = tx.send(crate::rich_extract::extract_in_child(&exe, &p, 90).map_err(|e| e.to_string())); }).is_err() {
+            let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"extraction unavailable\"}").with_status_code(tiny_http::StatusCode(503)));
+            return;
+        }
+        self.on_demand.push(OnDemand { req, id: id.to_string(), path: path.to_string(), rx });
     }
 
     fn finish(&mut self, lib: &mut crate::storage::Storage, item: Item, outcome: Result<(), Box<dyn std::error::Error>>) {
