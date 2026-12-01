@@ -3,10 +3,9 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, fs, path::{Path,PathBuf}, time::UNIX_EPOCH};
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn err(s:&str)->Box<dyn std::error::Error>{std::io::Error::other(s).into()}
-fn key(path:&Path)->String{
-    let s=path.to_string_lossy().to_string();
-    if cfg!(windows){s.to_lowercase()}else{s}
-}
+/// The walker and the document store must agree on one identity per file, so this is the store key
+/// (no syscall: every path here is built from a root that was already canonicalized).
+fn key(path:&Path)->String{ crate::storage::path_key_lexical(path) }
 fn cloud(m:&fs::Metadata)->bool{
     #[cfg(windows)] { use std::os::windows::fs::MetadataExt; return m.file_attributes() & (0x1000|0x40000|0x400000) != 0; }
     #[cfg(not(windows))] { let _=m; false }

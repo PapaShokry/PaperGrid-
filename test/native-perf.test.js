@@ -47,11 +47,15 @@ test('native core stays fast at 5,000-file scale', { timeout: 600000 }, () => {
     const imp = step('import 5000 docs', 5000, () => ok('native-import', '--source', legacy, '--output', data));
     assert.equal(imp.documents, N);
 
-    step('scan 5000 files', 5000, () => ok('native-scan', '--data-dir', data, '--root', files));
+    // Measured: ~100 ms on Linux. A Windows CI runner with Defender real-time scanning reads a
+    // flat 5,000-entry directory far slower (measured 11 s under load), so the Windows gate is
+    // wider while Linux keeps the tight budget.
+    const scanBudget = process.platform === 'win32' ? 40000 : 5000;
+    step('scan 5000 files', scanBudget, () => ok('native-scan', '--data-dir', data, '--root', files));
     const inv = ok('native-inventory', '--data-dir', data);
     assert.equal(inv.total, N);
 
-    step('rescan unchanged', 5000, () => ok('native-scan', '--data-dir', data, '--root', files));
+    step('rescan unchanged', scanBudget, () => ok('native-scan', '--data-dir', data, '--root', files));
 
     // Extract a representative slice (per-file command; Windows process spawn dominates, keep small).
     const sample = fs.readdirSync(files).slice(0, 100).map((n) => path.join(files, n));

@@ -7,11 +7,27 @@ use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn error(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s).into() }
-fn path_key(path:&Path)->String {
+/// The one identity a file has, whatever path the caller or the OS handed us: resolved when the
+/// path exists, separators normalised, the Windows extended prefix removed and case folded there.
+pub fn path_key(path:&Path)->String {
     let resolved=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
-    let raw=resolved.to_string_lossy().replace('\\',"/");
-    let raw=raw.trim_start_matches("//?/");
-    if cfg!(windows){raw.to_lowercase()}else{raw.to_string()}
+    path_key_lexical(&resolved)
+}
+
+/// The same identity without touching the filesystem, for paths the scanner built from an already
+/// canonical root. Cheap enough for a 5,000-file walk.
+pub fn path_key_lexical(path:&Path)->String {
+    let mut parts:Vec<String>=Vec::new();
+    for part in path.to_string_lossy().replace('\\',"/").split('/') {
+        match part {
+            "" | "." => {},
+            ".." => { parts.pop(); },
+            // "//?/C:/..." and "//?/UNC/server/share/..." keep their drive or server segment.
+            other => parts.push(other.to_string()),
+        }
+    }
+    let raw=parts.join("/");
+    if cfg!(windows){raw.to_lowercase()}else{raw}
 }
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 pub struct Storage { conn: Connection, _lock: File, dir: PathBuf }
@@ -173,7 +189,11 @@ impl Storage {
         let mut stmt=self.conn.prepare("SELECT json FROM live_documents UNION ALL SELECT json FROM documents WHERE id NOT IN (SELECT id FROM live_documents)")?;
         let mut rows=stmt.query([])?;let mut documents=0usize;let mut versions=0usize;
         while let Some(row)=rows.next()?{let d:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;documents+=1;versions+=d["versions"].as_array().map_or(0,Vec::len);}
+        let imported:u64=self.conn.query_row("SELECT count(*) FROM documents",[],|r|r.get(0))?;
+        let on_disk:u64=self.conn.query_row("SELECT count(*) FROM live_documents",[],|r|r.get(0))?;
+        let unlinked:u64=self.conn.query_row("SELECT count(*) FROM documents WHERE id NOT IN (SELECT id FROM live_documents)",[],|r|r.get(0))?;
         Ok(json!({"engine":"rust","phase":2,"storage":"sqlite","documents":documents,
+            "imported":imported,"onDisk":on_disk,"unlinkedImported":unlinked,
             "versions":versions,"verified":true}))
     }
     pub fn backup(&self, backup: &Path) -> R<Value> {
@@ -219,14 +239,54 @@ impl Storage {
         let imported:Option<String>=tx.query_row("SELECT value FROM meta WHERE key='legacy_json'",[],|r|r.get(0)).ok();
         let imported:Value=imported.and_then(|raw|serde_json::from_str(&raw).ok()).unwrap_or(Value::Null);
         let canonical_roots:Vec<PathBuf>=roots.iter().filter_map(|r|r.canonicalize().ok()).collect();
+        // Imported records that carry a relative path but no absolute one can still be the same
+        // document as a scanned file: adopt them instead of creating a second record for it.
+        let mut adoptable:std::collections::HashMap<(String,String),Vec<String>>=std::collections::HashMap::new();
+        for d in imported["documents"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            if d["path"].as_str().map(|p|!p.is_empty()).unwrap_or(false) {continue;}
+            let (Some(id),Some(rel))=(d["id"].as_str(),d["relPath"].as_str()) else {continue};
+            let rel=rel.replace('\\',"/").trim_start_matches("./").to_string();
+            if rel.is_empty() {continue;}
+            let root_id=d["rootId"].as_str().unwrap_or("").to_string();
+            adoptable.entry((root_id,rel)).or_default().push(id.to_string());
+        }
         for file in &files {
-            let path=file["path"].as_str().ok_or("missing inventory path")?;let key=path_key(Path::new(path));
+            let path=file["path"].as_str().ok_or("missing inventory path")?;
+            // The walker built this path from a canonical root, so the key needs no syscall.
+            let key=file["key"].as_str().ok_or("missing inventory key")?.to_string();
+            let owning_root=canonical_roots.iter().filter(|r|Path::new(path).starts_with(r)).max_by_key(|r|r.components().count()).cloned();
+            let mut owning_root_id=String::new();
+            let mut rel_path=String::new();
+            if let Some(root)=&owning_root {
+                let root_key=path_key(root);
+                let persisted=&persisted_roots;
+                owning_root_id=persisted.iter().chain(imported["roots"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter()).find(|r|r["path"].as_str().map(|p|path_key(Path::new(p))==root_key).unwrap_or(false)).and_then(|r|r["id"].as_str()).map(str::to_string).unwrap_or_else(||format!("root_{:x}",Sha256::digest(root_key.as_bytes())));
+                rel_path=Path::new(path).strip_prefix(root).unwrap_or(Path::new(path)).to_string_lossy().replace('\\',"/");
+            }
             let existing=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)));
             let (id,mut doc,rev)=match existing {
                 Ok((id,raw,rev))=>(id,serde_json::from_str::<Value>(&raw)?,rev),
                 Err(rusqlite::Error::QueryReturnedNoRows)=>{
-                    let id=format!("doc_{:x}",Sha256::digest(key.as_bytes()));
-                    (id.clone(),json!({"id":id,"versions":[],"custom":{},"tags":[],"notes":"","summary":"","native":true}),0)
+                    let adopted=if rel_path.is_empty() {None} else {
+                        match adoptable.get(&(owning_root_id.clone(),rel_path.clone())).filter(|c|c.len()==1).map(|c|c[0].clone()) {
+                            Some(candidate)=>{
+                                let taken:u64=tx.query_row("SELECT count(*) FROM live_documents WHERE id=?1",[&candidate],|r|r.get(0)).unwrap_or(0);
+                                let raw:Option<String>=tx.query_row("SELECT json FROM documents WHERE id=?1",[&candidate],|r|r.get(0)).ok();
+                                match raw {
+                                    Some(raw) if taken==0 && !present.contains(&candidate)=>Some((candidate,serde_json::from_str::<Value>(&raw)?)),
+                                    _=>None
+                                }
+                            },
+                            None=>None
+                        }
+                    };
+                    match adopted {
+                        Some((id,doc))=>(id,doc,0),
+                        None=>{
+                            let id=format!("doc_{:x}",Sha256::digest(key.as_bytes()));
+                            (id.clone(),json!({"id":id,"versions":[],"custom":{},"tags":[],"notes":"","summary":"","native":true}),0)
+                        }
+                    }
                 },
                 Err(e)=>return Err(e.into())
             };
@@ -234,14 +294,9 @@ impl Storage {
             let before=doc.clone();
             for field in ["path","name","size","mtime","cloudOnly"] {doc[field]=file[field].clone();}
             doc["missing"]=json!(false);
-            let owning_root=canonical_roots.iter().filter(|r|Path::new(path).starts_with(r)).max_by_key(|r|r.components().count());
-            if let Some(root)=owning_root {
-                let root_key=path_key(&root);
-                let persisted=&persisted_roots;
-                let root_id=persisted.iter().chain(imported["roots"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter()).find(|r|r["path"].as_str().map(|p|path_key(Path::new(p))==root_key).unwrap_or(false)).and_then(|r|r["id"].as_str()).map(str::to_string).unwrap_or_else(||format!("root_{:x}",Sha256::digest(root_key.as_bytes())));
-
-                doc["rootId"]=json!(root_id);
-                doc["relPath"]=json!(Path::new(path).strip_prefix(&root).unwrap_or(Path::new(path)).to_string_lossy().replace('\\',"/"));
+            if owning_root.is_some() {
+                doc["rootId"]=json!(owning_root_id);
+                doc["relPath"]=json!(rel_path);
                 doc["folder"]=json!(Path::new(doc["relPath"].as_str().unwrap_or("")).parent().map(|p|p.to_string_lossy().replace('\\',"/")).unwrap_or_default());
             }
             let ext=Path::new(path).extension().and_then(|s|s.to_str()).unwrap_or("").to_lowercase();
@@ -364,8 +419,11 @@ impl Storage {
         let mut stmt=self.conn.prepare("SELECT json,missing FROM inventory ORDER BY key LIMIT 1000")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
         let mut files=Vec::new();for (raw,missing) in rows {let mut f:Value=serde_json::from_str(&raw)?;f["missing"]=json!(missing);files.push(f);}
-        let total:u64=self.conn.query_row("SELECT count(*) FROM inventory",[],|r|r.get(0))?;
-        Ok(json!({"files":files,"total":total,"limit":1000}))
+        // `total` is what is on disk now: rows kept for missing files would inflate the count the
+        // user sees after a rename or a delete.
+        let present:u64=self.conn.query_row("SELECT count(*) FROM inventory WHERE missing=0",[],|r|r.get(0))?;
+        let missing:u64=self.conn.query_row("SELECT count(*) FROM inventory WHERE missing=1",[],|r|r.get(0))?;
+        Ok(json!({"files":files,"total":present,"missing":missing,"limit":1000}))
     }
     pub fn search(&self, query: &str, offset: usize, limit: usize) -> R<Value> {
         let q=crate::norm::normalize(query);let terms:Vec<&str>=q.split_whitespace().collect();
@@ -546,6 +604,34 @@ mod root_tests {
         assert_eq!(store.roots().unwrap()[0]["fileCount"],1);
         assert!(store.remove_root(r["id"].as_str().unwrap(),true).unwrap());assert!(store.roots().unwrap().is_empty());
         assert_eq!(store.search("",0,20).unwrap()["total"],0);assert!(root.join("report.txt").exists());
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+    #[test]
+    fn a_legacy_record_with_only_a_relative_path_keeps_its_identity_when_the_file_is_scanned() {
+        let base=std::env::temp_dir().join(format!("pg-adopt-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let root=base.join("library");fs::create_dir_all(root.join("bills")).unwrap();
+        fs::write(root.join("bills").join("invoice.txt"),"amount 250").unwrap();
+        let source=base.join("legacy");fs::create_dir(&source).unwrap();
+        fs::write(source.join("db.json"),serde_json::json!({"version":1,
+            "roots":[{"id":"r1","path":root.to_string_lossy()}],
+            "documents":[{"id":"legacy-1","name":"invoice.txt","relPath":"bills/invoice.txt","rootId":"r1",
+                          "tags":["Utilities"],"notes":"kept from the old library","versions":[{"n":1}]}]}).to_string()).unwrap();
+        let data=base.join("native");let mut store=Storage::open(&data,true).unwrap();store.import(&source).unwrap();
+        let scanned=store.scan(&[root.clone()]).unwrap();
+        assert_eq!(scanned["added"],serde_json::json!(1));
+        let doc=store.document("legacy-1").expect("the legacy record now carries the scanned file");
+        assert_eq!(doc["document"]["tags"],serde_json::json!(["Utilities"]),"the user's tags survive the scan");
+        assert_eq!(doc["document"]["notes"],serde_json::json!("kept from the old library"));
+        assert_eq!(doc["document"]["relPath"],serde_json::json!("bills/invoice.txt"));
+        let status=store.status().unwrap();
+        assert_eq!(status["documents"],serde_json::json!(1),"one document, not a duplicate");
+        assert_eq!(status["unlinkedImported"],serde_json::json!(0));
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }

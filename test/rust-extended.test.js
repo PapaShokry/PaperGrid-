@@ -175,7 +175,13 @@ test('Large library: 5,000-file scan and 5,000-document import stay fast and sma
       const t3 = Date.now();
       const status = ok('native-status', '--data-dir', data);
       console.log('native-status over 5000 docs: ' + (Date.now() - t3) + 'ms');
-      assert.equal(status.documents, 2 * N, 'imported documents plus scanned live documents');
+      // The fixture imports 5,000 records that carry no path and no relPath, so they cannot be
+      // matched to the 5,000 files: the library honestly holds both sets. Every file has exactly
+      // one live record, and a rescan must never inflate it.
+      assert.equal(status.onDisk, N, 'one live record per scanned file');
+      assert.equal(status.imported, N, 'the imported snapshot is untouched');
+      assert.equal(status.unlinkedImported, N, 'pathless imports stay visible, not silently dropped');
+      assert.equal(status.documents, 2 * N);
       assert.ok(Date.now() - t3 < 30000, 'native-status too slow');
       // Extract 300 files, then time full-text search latency.
       const t4 = Date.now();
