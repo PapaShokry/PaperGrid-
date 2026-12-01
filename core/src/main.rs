@@ -57,6 +57,8 @@ fn main() {
         // pgcore extract-rich --file PATH : builds an inventory-style record from the file and extracts PDF/Office text.
         let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let f = arg(&args, "--file").ok_or("--file required")?;
+            // Test hook: lets the service tests prove a stuck parser is killed. Never set in production.
+            if std::env::var("PAPERGRID_TEST_EXTRACT_HANG").as_deref() == Ok("1") { std::thread::sleep(std::time::Duration::from_secs(120)); }
             let md = std::fs::symlink_metadata(&f)?;
             let mtime = md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
             rich_extract::extract(&serde_json::json!({"path": f, "size": md.len(), "mtime": mtime}))

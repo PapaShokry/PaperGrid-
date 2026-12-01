@@ -21,11 +21,54 @@ pub fn supported(ext: &str) -> bool { matches!(ext, "pdf" | "docx" | "xlsx" | "p
 
 /// Extract from an inventory record {path,size,mtime,cloudOnly}. Returns {sha256,text,source,size,mtime,needsOcr?,pages?}.
 pub fn extract(record: &Value) -> R<Value> {
+    // A result prepared off-thread by the extraction queue is used once, for that path only.
+    if let Some(path) = record["path"].as_str() {
+        let taken = PREPARED.lock().ok().and_then(|mut g| match g.take() { Some((p, v)) if p == path => Some(v), other => { *g = other; None } });
+        if let Some(v) = taken { return Ok(v); }
+    }
     let (bytes, size, mtime, ext) = crate::native_extract::read_guarded(record, &supported, MAX_FILE)?;
     let sha = format!("{:x}", Sha256::digest(&bytes));
     let (text, source, extra) = extract_bytes(&ext, &bytes)?;
     let mut out = json!({"sha256": sha, "text": text, "source": source, "size": size, "mtime": mtime});
     if let Value::Object(m) = extra { for (k, v) in m { out[k] = v; } }
+    Ok(out)
+}
+
+/// One result parsed in a killable child process by the extraction queue, waiting for the loop to commit it.
+static PREPARED: std::sync::Mutex<Option<(String, Value)>> = std::sync::Mutex::new(None);
+pub fn set_prepared(path: &str, value: Value) { if let Ok(mut g) = PREPARED.lock() { *g = Some((path.to_string(), value)); } }
+pub fn clear_prepared() { if let Ok(mut g) = PREPARED.lock() { *g = None; } }
+
+/// Parses a PDF/Office file in a `pgcore extract-rich` child killed after `secs`. Runs off the service loop.
+pub fn extract_in_child(exe: &std::path::Path, path: &str, secs: u64) -> R<Value> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["extract-rich", "--file", path]);
+    let out = run_child(cmd, std::time::Duration::from_secs(secs))?;
+    serde_json::from_slice(&out).map_err(|_| err("extractor returned unreadable output"))
+}
+
+/// Runs a command to completion and returns its stdout; kills it at the deadline. Output is bounded.
+pub fn run_child(mut cmd: std::process::Command, limit: std::time::Duration) -> R<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdout = child.stdout.take().ok_or("no child output")?;
+    let reader = std::thread::spawn(move || { let mut buf = Vec::new(); let _ = (&mut stdout).take(24 * 1024 * 1024).read_to_end(&mut buf); buf });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(err("extraction timed out; the parser process was stopped"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() { return Err(err("the file could not be read by the native extractor")); }
     Ok(out)
 }
 
@@ -485,6 +528,16 @@ pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hanging_child_is_killed_at_the_limit_and_a_quick_one_returns_output() {
+        #[cfg(unix)] let hang = { let mut c = std::process::Command::new("sleep"); c.arg("30"); c };
+        #[cfg(windows)] let hang = { let mut c = std::process::Command::new("ping"); c.args(["-n", "30", "127.0.0.1"]); c };
+        let t = std::time::Instant::now();
+        let e = super::run_child(hang, std::time::Duration::from_millis(400)).unwrap_err().to_string();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "killed near the limit, not at the child's own end");
+        #[cfg(unix)] { let mut c = std::process::Command::new("echo"); c.arg("hi"); assert_eq!(super::run_child(c, std::time::Duration::from_secs(5)).unwrap(), b"hi\n"); }
+    }
     use super::*;
     use std::io::Write;
     fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
