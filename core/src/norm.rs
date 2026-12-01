@@ -1,10 +1,27 @@
 //! Text normalisation so Arabic and English search match loosely.
 //! Removes diacritics and tatweel, folds alef/ya/ta-marbuta variants, maps Arabic-Indic digits to ASCII, lowercases.
 
+#[path = "norm_forms.rs"]
+mod forms;
+
+/// Bump when normalize() changes what it indexes; the library re-indexes its stored text once on open.
+pub const NORM_VERSION: i64 = 2;
+
 pub fn normalize(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
+        if let Some(plain) = forms::presentation(c) {
+            out.push_str(&normalize(plain));
+            continue;
+        }
         match c {
+            '\u{0624}' => out.push('\u{0648}'),
+            '\u{0626}' => out.push('\u{064A}'),
+            '\u{0621}' => {}
+            '\u{06AF}' => out.push('\u{0643}'),
+            '\u{067E}' => out.push('\u{0628}'),
+            '\u{0686}' => out.push('\u{062C}'),
+            '\u{06A4}' | '\u{06A5}' => out.push('\u{0641}'),
             '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}' | '\u{06D6}'..='\u{06ED}' | '\u{200C}' | '\u{200D}' | '\u{200E}' | '\u{200F}' => {}
             '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'),
             '\u{0649}' | '\u{06CC}' => out.push('\u{064A}'),
@@ -17,6 +34,17 @@ pub fn normalize(input: &str) -> String {
         }
     }
     out
+}
+
+/// Full-text query for the index: every word literal and quoted, matched as a prefix so search-as-you-type
+/// works. A word without the Arabic article also matches with "ال" in front. Never passes FTS operators through.
+pub fn fts_query(query: &str) -> Option<String> {
+    let quote = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+    let terms: Vec<String> = normalize(query).split_whitespace().take(32).map(|t| {
+        if t.starts_with("\u{0627}\u{0644}") || t.chars().count() < 2 { format!("{}*", quote(t)) }
+        else { format!("({}* OR {}*)", quote(t), quote(&format!("\u{0627}\u{0644}{t}"))) }
+    }).collect();
+    if terms.is_empty() { None } else { Some(terms.join(" AND ")) }
 }
 
 /// A one-line excerpt of the ORIGINAL text around the first match of the query, with every match in the
@@ -67,6 +95,23 @@ pub fn snippet(original: &str, query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::normalize;
+    #[test]
+    fn presentation_forms_and_hamza_fold() {
+        // Text pulled from PDFs often uses presentation forms: ﺍﻟﺸﺮﻛﺔ must equal الشركة.
+        assert_eq!(normalize("\u{FE8D}\u{FEDD}\u{FEB5}\u{FEAD}\u{FED9}\u{FE93}"), normalize("الشركة"));
+        assert_eq!(normalize("\u{FEFB}"), normalize("لا"));
+        assert_eq!(normalize("مسؤول"), normalize("مسوول"));
+        assert_eq!(normalize("رئيس"), normalize("رييس"));
+        assert_eq!(normalize("جزء"), normalize("جز"));
+    }
+    #[test]
+    fn fts_query_quotes_words_and_prefixes_each_with_the_article_alternative() {
+        assert_eq!(super::fts_query("شرك عقد").unwrap(), "(\"شرك\"* OR \"الشرك\"*) AND (\"عقد\"* OR \"العقد\"*)");
+        assert_eq!(super::fts_query("a").unwrap(), "\"a\"*");
+        assert_eq!(super::fts_query("الشر").unwrap(), "\"الشر\"*");
+        assert!(super::fts_query("x\" NEAR").unwrap().contains("\"x\"\"\""));
+        assert!(super::fts_query("  ").is_none());
+    }
     #[test]
     fn arabic_folding() {
         assert_eq!(normalize("مُذَكِّرَة"), normalize("مذكره"));
