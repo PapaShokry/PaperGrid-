@@ -318,7 +318,8 @@ test('Scan failure cases: missing root, file root, data dir as root, symlinked f
   } finally { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); }
 });
 
-test('Store integrity: corrupted database fails loudly, lock excludes a second owner, noise files are skipped', () => {
+test('Store integrity: corrupted database fails loudly, lock excludes a second owner, noise files are skipped', async () => {
+  let child = null;
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-integrity-'));
   try {
     const data = makeLibrary(base, [{ id: 'a', name: 'x', versions: [] }]);
@@ -341,21 +342,21 @@ test('Store integrity: corrupted database fails loudly, lock excludes a second o
     // Hold the lock with a live service; a second opener must be refused.
     const tokenFile = path.join(base, 'token');
     fs.writeFileSync(tokenFile, crypto.randomBytes(32).toString('hex'));
-    const child = spawn(bin, ['native-serve', '--data-dir', data2, '--token-file', tokenFile, '--port', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    try {
-      let out = '';
-      const up = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('service did not start')), 10000);
-        child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve(); } });
-        child.once('exit', (c) => reject(new Error('service exited ' + c)));
-      });
-      return (async () => {
-        await up;
-        fail('native-status', '--data-dir', data2);
-        fail('native-scan', '--data-dir', data2, '--root', root);
-      })().finally(() => { child.kill(); });
-    } catch (e) { child.kill(); throw e; }
-  } finally { setTimeout(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }), 500); }
+    child = spawn(bin, ['native-serve', '--data-dir', data2, '--token-file', tokenFile, '--port', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    const up = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('service did not start')), 10000);
+      child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve(); } });
+      child.once('exit', (c) => reject(new Error('service exited ' + c)));
+    });
+    await up;
+    fail('native-status', '--data-dir', data2);
+    fail('native-scan', '--data-dir', data2, '--root', root);
+  } finally {
+    // Wait for the service to exit so Windows releases library.sqlite before the directory goes.
+    await require('./helpers/stop').stopChild(child);
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
 });
 
 test('HTTP service hardening: weak token files refused, unknown routes 404, methods checked, concurrent readers served', async () => {
