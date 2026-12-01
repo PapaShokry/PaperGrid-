@@ -4,6 +4,13 @@ use std::{fs,path::Path,io::Write};
 use tiny_http::{Header,Method,Response,Server,StatusCode};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 /// Paths the parity router answers: the table's own API surface.
+/// Only the five document file actions belong to the action route; any other sub-path stays an
+/// unknown route instead of being answered as a bad action.
+fn is_file_action(path:&str)->bool{
+    matches!(path["/api/docs/".len()..].split_once('/').map(|(_, action)| action),
+        Some("rename")|Some("move")|Some("trash")|Some("restore")|Some("reveal"))
+}
+
 fn is_parity_path(path:&str)->bool{
     matches!(path,"/api/settings"|"/api/registries"|"/api/fields"|"/api/views"|"/api/rules"|"/api/rules/test"|"/api/rules/plan"|"/api/schema"|"/api/folders"|"/api/stats"|"/api/export.csv"|"/api/docs")
         || path.starts_with("/api/registries/")||path.starts_with("/api/fields/")||path.starts_with("/api/views/")||path.starts_with("/api/rules/")
@@ -138,6 +145,8 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     // The parity store (settings, registries, fields, views, rules, the document query) lives in the
     // same library. The data directory is on the command line that started this service.
     let mut parity=crate::native_parity::Parity::open(lib.dir()).ok();
+    // Live updates for the embedded UI: every open tab holds a channel on this hub.
+    let hub=crate::native_boot::Hub::new();
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
     loop {
@@ -164,11 +173,61 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         let mut text_body:Option<String>=None;
         let mut event=match path.as_str(){"/api/health"=>"health","/api/status"=>"status","/api/docs"=>"documents","/api/doc"=>"document","/api/history"=>"history","/api/inventory"=>"inventory","/api/watch"=>"watch","/api/text-search"=>"text-search","/mcp"=>"mcp",_=>"unknown-route"};
         let authorized=crate::library::constant_eq(auth.as_bytes(),expected.as_bytes());
+        // The event stream takes over the connection, so it is answered before the request/response
+        // chain: the tab's own thread writes frames until the socket fails.
+        if path=="/api/events" && req.method()==&Method::Get && host_ok && authorized && !origin {
+            let socket=req.upgrade("sse",Response::from_string("").with_status_code(StatusCode(200))
+                .with_header(Header::from_bytes("Content-Type","text/event-stream; charset=utf-8").unwrap())
+                .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())
+                .with_header(Header::from_bytes("Connection","keep-alive").unwrap()));
+            let rx=hub.subscribe();
+            std::thread::spawn(move||crate::native_boot::stream(socket,rx));
+            let _=lib.log("events",200);
+            continue;
+        }
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}
         else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
-        else if path.starts_with("/api/docs/") && req.method()==&Method::Post {
+        else if req.method()==&Method::Get && path=="/api/bootstrap" {
+            event="bootstrap";
+            match parity.as_mut().map(|p|crate::native_boot::bootstrap(p,&roots,lib.dir())) {
+                Some(Ok(v))=>(200,v),
+                Some(Err(e))=>(500,json!({"error":e.to_string()})),
+                None=>(503,json!({"error":"the parity store is unavailable"}))
+            }
+        }
+        else if path=="/api/roots" && req.method()==&Method::Get {
+            event="roots";
+            (200,json!({"roots":crate::native_boot::roots(&roots)}))
+        }
+        else if path=="/api/roots" && req.method()==&Method::Post {
+            // Adding a folder at runtime needs the storage root list, which the storage owner is
+            // adding; until then the service states the limit instead of pretending to save it.
+            event="roots-add";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else {(501,json!({"error":"adding a folder at runtime is not available in the native service yet; start it with --root"}))}
+        }
+        else if req.method()==&Method::Post && path=="/api/scan" {
+            event="scan-requested";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else if roots.is_empty() {(409,json!({"error":"no watched folder is configured"}))}
+            else {
+                match lib.scan(&roots) {
+                    Ok(v)=>{
+                        let job=crate::native_boot::scan_job("done",&v,None);
+                        hub.broadcast("job",&job);
+                        (202,json!({"jobId":job["id"],"started":true,"alreadyRunning":false,"scan":v}))
+                    }
+                    Err(e)=>{
+                        let job=crate::native_boot::scan_job("failed",&Value::Null,Some(&e.to_string()));
+                        hub.broadcast("job",&job);
+                        (500,json!({"error":e.to_string()}))
+                    }
+                }
+            }
+        }
+        else if path.starts_with("/api/docs/") && req.method()==&Method::Post && is_file_action(&path) {
             event="file-action";
             if !allow_write {(403,json!({"error":"write access disabled"}))}
             else {

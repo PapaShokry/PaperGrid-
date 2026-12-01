@@ -169,7 +169,9 @@ test('Native service renames, moves, trashes and restores a document on disk and
     assert.equal(restored.document.trashed, false);
     assert.ok(fs.existsSync(path.join(root, 'bills', 'electricity bill.pdf')), 'the file came back to its folder');
 
-    assert.equal((await fetch(url + '/api/docs/' + id + '/frobnicate', { method: 'POST', headers, body: '{}' })).status, 404);
+    // An action name the service does not know is an unknown route, not a failed action.
+    const unknownAction = await fetch(url + '/api/docs/' + id + '/frobnicate', { method: 'POST', headers, body: '{}' });
+    assert.equal(unknownAction.status, 405);
     assert.equal((await fetch(url + '/api/docs/does-not-exist/rename', { method: 'POST', headers, body: JSON.stringify({ name: 'x.pdf' }) })).status, 404);
     const escape = await fetch(url + '/api/docs/' + id + '/rename', { method: 'POST', headers, body: JSON.stringify({ name: '..' }) });
     assert.equal(escape.status, 409, 'a name that escapes the folder is refused');
