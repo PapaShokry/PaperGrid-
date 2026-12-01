@@ -86,7 +86,7 @@ function fieldRow(doc, fieldId, label, type, value, extra) {
 
 function renderFieldsPane(body, doc) {
   const custom = (state.boot.fields || []).filter((f) => !f.builtin);
-  body.innerHTML = '<div class="pane">' +
+  body.innerHTML = '<div class="pane"><div id="needsBox"></div>' +
     '<div class="section-title">Metadata</div>' +
     fieldRow(doc, 'correspondent', 'Correspondent', 'text', doc.correspondent, 'list="dl-corr" placeholder="Who is it from?"') +
     fieldRow(doc, 'docType', 'Doc type', 'text', doc.docType, 'list="dl-type" placeholder="Invoice, Contract…"') +
@@ -113,6 +113,7 @@ function renderFieldsPane(body, doc) {
     '<div style="display:flex;gap:8px"><input class="field-input" id="renameInput" value="' + esc(doc.name) + '" style="border-color:var(--border)"><button class="ghost-btn" id="renameBtn">Rename file</button></div>' +
     '</div>';
 
+  loadNeeds(body, doc);
   $$('.field-input[data-field]', body).forEach((input) => {
     let committed = input.value;
     const commit = async () => {
@@ -249,4 +250,28 @@ function renderAiPane(body, doc) {
       e.target.textContent = 'Fill metadata with AI';
     }
   });
+}
+
+/** Shows "needs OCR" / "needs AI" prompts for the open file. Everything else works without them. */
+async function loadNeeds(body, doc) {
+  let info;
+  try { info = await api('/docs/' + doc.id + '/needs'); } catch (err) { return; }
+  const box = $('#needsBox', body);
+  if (!box || !info || !info.prompts || !info.prompts.length) return;
+  box.innerHTML = info.prompts.map((p) => '<div class="needs-prompt" data-kind="' + esc(p.kind) + '" style="border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px">' +
+    '<div>' + esc(p.message) + '</div>' +
+    (p.available ? '<button class="primary-btn" data-run="' + esc(p.kind) + '" style="margin-top:8px">' + (p.kind === 'ocr' ? 'Run OCR' : 'Run AI') + '</button>'
+      : '<div class="form-hint">' + esc(p.hint) + '</div><button class="ghost-btn" data-settings style="margin-top:8px">Open Settings</button>') +
+    '</div>').join('');
+  $$('[data-run]', box).forEach((btn) => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      await api('/docs/' + doc.id + (btn.dataset.run === 'ocr' ? '/ocr' : '/summarize'), { method: 'POST' });
+      toast(btn.dataset.run === 'ocr' ? 'OCR finished' : 'Summary written');
+      state.openDoc = await api('/docs/' + doc.id);
+      renderDrawer();
+      await loadDocs();
+    } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+  }));
+  $$('[data-settings]', box).forEach((btn) => btn.addEventListener('click', () => openSettingsModal()));
 }
