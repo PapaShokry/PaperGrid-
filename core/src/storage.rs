@@ -29,6 +29,7 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS roots (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS live_documents (id TEXT PRIMARY KEY, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS applied_model_results (dedupe TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS content_versions (id TEXT NOT NULL, n INTEGER NOT NULL, sha256 TEXT NOT NULL, bytes BLOB NOT NULL, at TEXT NOT NULL, PRIMARY KEY(id,n));
             CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE VIRTUAL TABLE IF NOT EXISTS text_search USING fts5(key UNINDEXED, path UNINDEXED, text);
@@ -313,7 +314,10 @@ impl Storage {
         let current=self.document(id)?;let mut doc=current["document"].clone();
         if !doc.is_object() || doc["missing"]==true || doc["sha256"].as_str()!=Some(expected_sha){return Err(error("model result is stale or document unavailable"));}
         let rev=current["revision"].as_u64().ok_or("missing revision")?;
+        let dedupe=format!("{id}:{kind}:{expected_sha}:{:x}",Sha256::digest(result.to_string().as_bytes()));
         let tx=self.conn.transaction()?;
+        let applied:u64=tx.query_row("SELECT count(*) FROM applied_model_results WHERE dedupe=?1",[&dedupe],|r|r.get(0))?;
+        if applied>0 {drop(tx);return self.document(id);}
         match kind {
             "summary"=>{doc["summary"]=json!(result["summary"].as_str().ok_or("summary missing")?);},
             "ocr"=>{
@@ -337,6 +341,7 @@ impl Storage {
         }
         tx.execute("UPDATE live_documents SET json=?2,revision=?3 WHERE id=?1",params![id,doc.to_string(),rev+1])?;
         tx.execute("INSERT INTO edit_history(id,before_json,after_json,at) VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",params![id,current["document"].to_string(),doc.to_string()])?;
+        tx.execute("INSERT INTO applied_model_results(dedupe) VALUES (?1)",[dedupe])?;
         tx.commit()?;self.document(id)
     }
     pub fn text_search(&self,query:&str,limit:usize)->R<Value>{
@@ -523,5 +528,24 @@ mod tests {
         drop(a);
         assert!(Storage::open(&dir, true).is_ok());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    #[test]
+    fn persisted_roots_scan_and_cleanup_without_source_deletion() {
+        let base=std::env::temp_dir().join(format!("pg-roots-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();let source=base.join("legacy");fs::create_dir(&source).unwrap();fs::write(source.join("db.json"),r#"{"version":1,"documents":[]}"#).unwrap();
+        let data=base.join("native");let mut store=Storage::open(&data,true).unwrap();store.import(&source).unwrap();
+        let root=base.join("files");fs::create_dir(&root).unwrap();fs::write(root.join("report.txt"),"hello").unwrap();
+        let r=store.add_root(&root,Some("Reports")).unwrap();assert_eq!(store.add_root(&root,None).unwrap(),r);
+        let sub=root.join("sub");fs::create_dir(&sub).unwrap();assert!(store.add_root(&sub,None).is_err());
+        assert_eq!(store.scan_roots().unwrap()["files"],1);
+        assert_eq!(store.roots().unwrap()[0]["fileCount"],1);
+        assert!(store.remove_root(r["id"].as_str().unwrap(),true).unwrap());assert!(store.roots().unwrap().is_empty());
+        assert_eq!(store.search("",0,20).unwrap()["total"],0);assert!(root.join("report.txt").exists());
+        drop(store);fs::remove_dir_all(base).unwrap();
     }
 }
