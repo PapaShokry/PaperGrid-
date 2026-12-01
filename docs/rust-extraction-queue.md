@@ -7,6 +7,10 @@ Guards: shared `native_extract::read_guarded` opens first, validates the opened 
 Plain text (`native_extract`) now also falls back to Windows-1256 for non-UTF-8 Arabic text files and reports `encoding`.
 CLI: `pgcore extract-rich --file PATH`.
 
+## Background text extraction (`core/src/extract_queue.rs`)
+
+A scan only records inventory: new or changed files are marked `textSource: "pending"` and the scan moves on, so scanning stays fast. After every successful scan (startup, watcher reconcile, `POST /api/scan`, adding a root) the service kicks the extraction queue, which extracts pending files one at a time through `Storage::extract`, at most one file per service pass and at least 100 ms between files. All writes go through `Storage::extract`: the native library lock admits exactly one writable Storage per data directory, so a second writer thread cannot commit on its own. Files that fail (binary content, a transient lock) are retried at most 3 times per content version and then parked until the file changes again; formats the native extractors cannot read (images, audio) are never queued. Libraries past 5000 files are not extracted automatically, so a first scan of a huge folder stays fast; `POST /api/docs/<id>/extract` extracts one document on demand and returns the updated document. OCR and the other model jobs still run through the model queue afterwards; extraction only prepares text.
+
 ## Model queue (`core/src/model_queue.rs`)
 One worker, one job at a time, for OCR, summaries and embeddings. Jobs are in `<data-dir>/model-queue.db` with its own exclusive lock; crashed `running` jobs return to `queued`. Transient failures (network, 429, 5xx) retry with 5 s, 20 s, 80 s backoff up to 4 attempts; other failures stop as `failed` until retried. `dedupe` keys stop duplicate jobs.
 Key sources are restricted: `apiKeyEnv` must be `PAPERGRID_*` or end in `_API_KEY`/`_KEY`; `apiKeyFile` must be a regular file under 4 KB holding one token. Config writes must stay behind allow_write.
