@@ -15,6 +15,10 @@ pub struct Ctx<'a> { pub lib: &'a mut Storage, pub parity: &'a mut Parity, pub r
 pub(crate) const BACKUP_LIMIT: usize = 300 * 1024 * 1024;
 const FORMAT: &str = "papergrid-backup";
 
+/// Set by /api/shutdown and /api/lite-quit; the service loop leaves when it sees it.
+pub static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn shutdown_requested() -> bool { SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) }
+
 pub fn is_ops_path(p: &str) -> bool {
     p.starts_with("/api/backup/") || p == "/api/drive/auth-url" || p == "/api/pick-folder"
         || p == "/api/library/check" || p == "/api/library/backup-data" || p == "/api/shutdown" || p == "/api/lite-quit"
@@ -336,8 +340,10 @@ pub fn handle(c: &mut Ctx, method: &str, path: &str, q: &[(String, String)], bod
         ("POST", "/api/backup/drive") | ("GET", "/api/backup/drive/list") | ("POST", "/api/backup/restore-drive") | ("POST", "/api/drive/auth-url") =>
             crate::native_drive::handle(c, method, path, body).unwrap_or_else(|| err(404, "not found")),
         ("POST", "/api/shutdown") | ("POST", "/api/lite-quit") => {
-            // The store commits every write in a transaction, so leaving after the reply loses nothing.
-            std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_millis(150)); std::process::exit(0); });
+            // A flag the service loop checks after it has sent this reply: it stops the remote listener and the model
+            // queue, closes the store and returns. The watchdog only covers a loop stuck in a long request.
+            SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(10)); std::process::exit(0); });
             ok(json!({"ok": true}))
         }
         ("POST", "/api/library/backup-data") => {

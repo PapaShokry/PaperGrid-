@@ -504,6 +504,17 @@ mod tests {
         // Nothing sensitive reached the log.
         let log = fs::read_to_string(dir.join("logs").join("papergrid.log")).unwrap_or_default();
         assert!(!log.contains("RT-SECRET-1") && !log.contains("AT2") && !log.contains("CSEC-1"));
+        // The refresh token is in no log, no response and no file other than the state file (which holds it protected).
+        fn walk(d: &Path, out: &mut Vec<PathBuf>) { if let Ok(rd) = fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { walk(&p, out); } else { out.push(p); } } } }
+        let mut files = Vec::new(); walk(&dir, &mut files);
+        assert!(files.len() > 3);
+        for f in files.iter().filter(|f| !f.ends_with("drive-auth.json")) {
+            let bytes = fs::read(f).unwrap();
+            assert!(!bytes.windows(11).any(|w| w == b"RT-SECRET-1"), "token found in {}", f.display());
+        }
+        for text in [&url, &ok.1, &bad.1, &shown] { assert!(!text.contains("RT-SECRET-1")); }
+        for r in [&first, &restored] { if let Out::Json(v) = &r.1 { assert!(!v.to_string().contains("RT-SECRET-1")); } }
+        assert!(!list.to_string().contains("RT-SECRET-1"));
         // Disconnect removes the stored sign-in.
         disconnect(&dir);
         assert_eq!(handle(&mut c, "POST", "/api/backup/drive", b"").unwrap().0, 400);

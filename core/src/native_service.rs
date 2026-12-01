@@ -876,7 +876,15 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         }
         let _=req.respond(response);
         if let Err(e)=lib.log(event,code){eprintln!("Operational logging unavailable: {e}");}
+        // Shutdown touch: leave cleanly after the reply, so the remote listener and queue worker stop and the store closes.
+        if crate::native_ops::shutdown_requested(){
+            if let Some(r)=remote.take(){r.stop();}
+            drop(models);
+            let _=lib.log("shutdown",200);
+            break;
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
