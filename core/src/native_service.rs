@@ -191,10 +191,12 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     for root in &roots{lib.add_root(root,None)?;}
     let mut watched:Vec<std::path::PathBuf>=lib.roots()?.iter().filter_map(|r|r["path"].as_str().map(std::path::PathBuf::from)).collect();
     let mut scan_status=Value::Null;
+    // Background text extraction: kicked after every successful scan, one file per loop pass.
+    let mut extractq=crate::extract_queue::Pending::new();
     // A saved folder that is not there right now (an unplugged drive, a moved OneDrive folder) must not
     // stop the service: its record stays, its documents are left alone, and it is simply not watched.
     for root in &watched{if let Err(e)=watcher.watch(root,RecursiveMode::Recursive){eprintln!("Not watching a saved folder: {e}");}}
-    if !watched.is_empty(){scan_status=lib.scan_roots()?;}
+    if !watched.is_empty(){scan_status=lib.scan_roots()?;if scan_status.get("error").is_none(){extractq.kick(lib.dir(),scan_status["files"].as_u64().unwrap_or(0));}}
     if let Err(e)=lib.log("service-start",200){eprintln!("Operational logging unavailable: {e}");}
     let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
     let mut pending:Option<std::time::Instant>=None;
@@ -231,6 +233,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
+            if scan_status.get("error").is_none(){extractq.kick(lib.dir(),scan_status["files"].as_u64().unwrap_or(0));}
             pending=None;last_reconcile=std::time::Instant::now();
         }
         if let Some(p)=parity.as_mut() {
@@ -238,6 +241,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if hooks_tick.elapsed()>=std::time::Duration::from_secs(2) { hooks_tick=std::time::Instant::now(); hooks.tick(&lib,p); }
         }
         if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib,parity.as_mut());} }
+        if allow_write { extractq.step(&mut lib); }
         if allow_write { if let Some(p)=parity.as_mut(){ let mut ctx=crate::native_ops::Ctx{lib:&mut lib,parity:p,roots:&roots,port:bound_app_port}; drive.pump(&mut ctx); } }
         // Remote MCP follows the saved agent settings: off by default, started or stopped within two seconds of a change.
         if remote_check.elapsed()>=std::time::Duration::from_secs(2){
@@ -344,7 +348,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                             let pb=std::path::PathBuf::from(root["path"].as_str().unwrap_or(""));
                             if !watched.iter().any(|w|w==&pb) { let _=watcher.watch(&pb,RecursiveMode::Recursive); watched.push(pb); }
                             // Index the new folder now so the query and the counts see it.
-                            if let Ok(v)=lib.scan_roots(){let job=crate::native_boot::scan_job("done",&v,None);hub.broadcast("job",&job);}
+                            if let Ok(v)=lib.scan_roots(){let job=crate::native_boot::scan_job("done",&v,None);hub.broadcast("job",&job);extractq.kick(lib.dir(),v["files"].as_u64().unwrap_or(0));}
                             (201,root)
                         }
                         Err(e)=>(400,json!({"error":e.to_string()}))
@@ -379,6 +383,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     Ok(v)=>{
                         let job=crate::native_boot::scan_job("done",&v,None);
                         hub.broadcast("job",&job);
+                        extractq.kick(lib.dir(),v["files"].as_u64().unwrap_or(0));
                         (202,json!({"jobId":job["id"],"started":true,"alreadyRunning":false,"scan":v}))
                     }
                     Err(e)=>{
@@ -403,6 +408,32 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     }
                 }
             } }
+        }
+        // On-demand extraction for one document. Background extraction (kick after each scan,
+        // one file per pass) covers the common case; this route answers a UI click right away.
+        else if req.method()==&Method::Post && path.starts_with("/api/docs/") && path["/api/docs/".len()..].split_once('/').map(|(_,a)|a)==Some("extract") {
+            event="doc-extract";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else {
+                let id=path["/api/docs/".len()..].split('/').next().unwrap_or("");
+                match lib.document(id) {
+                    Err(_)=>(404,json!({"error":"document not found"})),
+                    Ok(current)=>{
+                        let doc=current["document"].clone();
+                        let p=doc["path"].as_str().unwrap_or("").to_string();
+                        if p.is_empty() {(409,json!({"error":"this document has no file path"}))}
+                        else if doc["missing"]==true {(409,json!({"error":"the file is missing"}))}
+                        else if doc["trashed"]==true {(409,json!({"error":"the file is in the trash"}))}
+                        else { match lib.extract(std::path::Path::new(&p)) {
+                            Ok(_)=>match lib.document(id) {
+                                Ok(d)=>(200,json!({"ok":true,"document":d["document"],"revision":d["revision"],"textLen":d["document"]["textLen"],"textSource":d["document"]["textSource"]})),
+                                Err(_)=>(200,json!({"ok":true}))
+                            },
+                            Err(e)=>(422,json!({"ok":false,"error":e.to_string()}))
+                        } }
+                    }
+                }
+            }
         }
         else if path.starts_with("/api/docs/") && req.method()==&Method::Post && is_file_action(&path) {
             event="file-action";

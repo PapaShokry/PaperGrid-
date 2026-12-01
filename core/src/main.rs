@@ -19,6 +19,7 @@ mod native_system;
 mod native_docs;
 mod native_files;
 mod native_extract;
+mod extract_queue;
 mod rich_extract;
 mod model_queue;
 mod model_apply;
