@@ -1,8 +1,8 @@
 'use strict';
 // Builds PaperGrid Native (Rust core + WebView2 window, no Node at runtime) and its installer, then tests them.
 // Outputs (names match the existing release upload glob PaperGrid-Portable-*.exe; NOT in latest.yml):
-//   dist-desktop/PaperGrid-Portable-Native-<version>.exe        single-file app
-//   dist-desktop/PaperGrid-Portable-Native-Setup-<version>.exe  per-user installer
+//   dist-desktop/PaperGrid-Portable-Rust-<version>.exe        single-file app
+//   dist-desktop/PaperGrid-Setup-Rust-<version>.exe  per-user installer
 const { spawnSync } = require('child_process');
 const fs = require('fs'); const os = require('os'); const path = require('path');
 const root = path.join(__dirname, '..');
@@ -15,7 +15,7 @@ run('cargo', ['build', '--release'], { cwd: path.join(root, 'native'), shell: tr
 const built = path.join(root, 'native', 'target', 'release', 'papergrid-native.exe');
 const out = path.join(root, 'dist-desktop');
 fs.mkdirSync(out, { recursive: true });
-const portable = path.join(out, 'PaperGrid-Portable-Native-' + version + '.exe');
+const portable = path.join(out, 'PaperGrid-Portable-Rust-' + version + '.exe');
 fs.copyFileSync(built, portable);
 console.log('Built ' + portable + ' (' + (fs.statSync(portable).size / 1048576).toFixed(1) + ' MB)');
 
@@ -51,7 +51,7 @@ try { for (const d of fs.readdirSync(cache)) { cands.push(path.join(cache, d, 'B
 let nsis = cands.find(p => fs.existsSync(p));
 if (!nsis) { console.log('NSIS not found, installing with choco'); spawnSync('choco', ['install', 'nsis', '-y', '--no-progress'], { stdio: 'inherit', shell: true }); nsis = cands.find(p => fs.existsSync(p)); }
 if (!nsis) { console.error('makensis not available; cannot build the Native installer'); process.exit(1); }
-const setup = path.join(out, 'PaperGrid-Portable-Native-Setup-' + version + '.exe');
+const setup = path.join(out, 'PaperGrid-Setup-Rust-' + version + '.exe');
 run(nsis, ['/V2', '-DVERSION=' + version, '-DEXE=' + built, '-DOUT=' + setup, path.join(__dirname, 'native.nsi')], { cwd: __dirname });
 console.log('Built ' + setup + ' (' + (fs.statSync(setup).size / 1048576).toFixed(1) + ' MB)');
 // Silent install into a temp folder, self test the installed app, uninstall, confirm files are gone.
