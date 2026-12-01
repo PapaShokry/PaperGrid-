@@ -15,3 +15,8 @@ Next: report SHAs to main, cherry-pick to rust-standalone through the release ow
 - On main: dbb73cb files copy, 1a82830 fileops backend, f751fdb tree/transfer UI, 7370b8e index status + needs filter.
 - CI on 7370b8e (Windows): 132 pass, 2 fail. Mine: transfer test asserted clip cleared before the UI finished (fixed by waiting). Other failure is the rename UI test (parity owner).
 - Next: confirm CI green on the fix, then hand the head to the release owner for rust-standalone.
+
+## STATUS 00:46 EET (enhancement agent)
+- 78fba2a CI: 133 pass, 2 fail. Mine was the transfer drag test picking the wrong same-named b.txt on Windows (test-only, fixed in this push). The rename UI test is parity's.
+- Product code for tree, cut/copy/move and index status is unchanged and passing. All 16 UI suites pass locally in parallel.
+- Next: confirm CI on this head, then hand the head to the release owner for rust-standalone.
