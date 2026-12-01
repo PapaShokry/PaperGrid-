@@ -58,9 +58,10 @@ test('Native service serves the bootstrap payload, the watched folders, a scan a
 
     const roots = await (await fetch(url + '/api/roots', { headers })).json();
     assert.deepEqual(roots.roots, boot.roots, 'the folder list matches the payload');
+    // Adding the folder the service already watches is idempotent and returns the same record.
     const added = await fetch(url + '/api/roots', { method: 'POST', headers, body: JSON.stringify({ path: root }) });
-    assert.equal(added.status, 501, 'adding a folder at runtime says it is not available yet');
-    assert.match((await added.json()).error, /--root/);
+    assert.equal(added.status, 201);
+    assert.equal((await added.json()).id, boot.roots[0].id);
 
     // The live stream opens and carries the scan's job record.
     const stream = await fetch(url + '/api/events', { headers });

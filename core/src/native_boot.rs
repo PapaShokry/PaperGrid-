@@ -38,7 +38,7 @@ pub fn roots(paths: &[PathBuf]) -> Vec<Value> {
 /// The start-up payload: settings without secrets, the schema, registries, rules, the current
 /// counts and the watched folders. Fields the native engine does not implement yet are present
 /// with honest empty values so the UI can render without special cases.
-pub fn bootstrap(parity: &mut Parity, paths: &[PathBuf], data_dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+pub fn bootstrap(parity: &mut Parity, roots: &[Value], data_dir: &Path) -> Result<Value, Box<dyn std::error::Error>> {
     let view = parity.settings()?;
     let settings = view["settings"].clone();
     let docs = parity.documents()?;
@@ -56,7 +56,7 @@ pub fn bootstrap(parity: &mut Parity, paths: &[PathBuf], data_dir: &Path) -> Res
         "dataDir": data_dir.to_string_lossy(),
         "platform": platform,
         "settings": settings,
-        "roots": roots(paths),
+        "roots": roots,
         "fields": fields,
         "views": views,
         "tags": registries["tags"],

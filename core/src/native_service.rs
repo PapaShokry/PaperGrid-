@@ -135,9 +135,13 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     use notify::{Watcher,RecursiveMode};
     let (tx,rx)=std::sync::mpsc::channel();
     let mut watcher=notify::recommended_watcher(move |event:Result<notify::Event,notify::Error>|{let _=tx.send(event);})?;
+    // Command-line folders join the persisted root list (imported roots are already there), and
+    // the persisted list is what the watcher and every scan use from then on.
+    for root in &roots{lib.add_root(root,None)?;}
+    let mut watched:Vec<std::path::PathBuf>=lib.roots()?.iter().filter_map(|r|r["path"].as_str().map(std::path::PathBuf::from)).collect();
     let mut scan_status=Value::Null;
-    for root in &roots{watcher.watch(root,RecursiveMode::Recursive)?;}
-    if !roots.is_empty(){scan_status=lib.scan(&roots)?;}
+    for root in &watched{watcher.watch(root,RecursiveMode::Recursive)?;}
+    if !watched.is_empty(){scan_status=lib.scan_roots()?;}
     if let Err(e)=lib.log("service-start",200){eprintln!("Operational logging unavailable: {e}");}
     let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
     let mut pending:Option<std::time::Instant>=None;
@@ -155,7 +159,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if relevant && pending.is_none(){pending=Some(std::time::Instant::now());}
         }
         if !roots.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
-            scan_status=match lib.scan(&roots){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
+            scan_status=match lib.scan_roots(){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
             pending=None;last_reconcile=std::time::Instant::now();
         }
@@ -191,7 +195,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
         else if req.method()==&Method::Get && path=="/api/bootstrap" {
             event="bootstrap";
-            match parity.as_mut().map(|p|crate::native_boot::bootstrap(p,&roots,lib.dir())) {
+            match parity.as_mut().map(|p|crate::native_boot::bootstrap(p,&lib.roots().unwrap_or_default(),lib.dir())) {
                 Some(Ok(v))=>(200,v),
                 Some(Err(e))=>(500,json!({"error":e.to_string()})),
                 None=>(503,json!({"error":"the parity store is unavailable"}))
@@ -199,21 +203,53 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         }
         else if path=="/api/roots" && req.method()==&Method::Get {
             event="roots";
-            (200,json!({"roots":crate::native_boot::roots(&roots)}))
+            match lib.roots(){Ok(list)=>(200,json!({"roots":list})),Err(e)=>(500,json!({"error":e.to_string()}))}
         }
         else if path=="/api/roots" && req.method()==&Method::Post {
-            // Adding a folder at runtime needs the storage root list, which the storage owner is
-            // adding; until then the service states the limit instead of pretending to save it.
-            event="roots-add";
+            event="root-add";
             if !allow_write {(403,json!({"error":"write access disabled"}))}
-            else {(501,json!({"error":"adding a folder at runtime is not available in the native service yet; start it with --root"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => {
+                    let body=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
+                    let folder=body["path"].as_str().unwrap_or("");
+                    if folder.is_empty() {(400,json!({"error":"a folder path is required"}))}
+                    else { match lib.add_root(std::path::Path::new(folder),body["label"].as_str()) {
+                        Ok(root)=>{
+                            let pb=std::path::PathBuf::from(root["path"].as_str().unwrap_or(""));
+                            if !watched.iter().any(|w|w==&pb) { let _=watcher.watch(&pb,RecursiveMode::Recursive); watched.push(pb); }
+                            // Index the new folder now so the query and the counts see it.
+                            if let Ok(v)=lib.scan_roots(){let job=crate::native_boot::scan_job("done",&v,None);hub.broadcast("job",&job);}
+                            (201,root)
+                        }
+                        Err(e)=>(400,json!({"error":e.to_string()}))
+                    } }
+                }
+            } }
+        }
+        else if path.starts_with("/api/roots/") && req.method()==&Method::Delete {
+            event="root-remove";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else {
+                let id=&path["/api/roots/".len()..];
+                let keep=param("keep")==Some("1");
+                let gone_path=lib.roots().ok().and_then(|list|list.into_iter().find(|r|r["id"].as_str()==Some(id))).and_then(|r|r["path"].as_str().map(str::to_string));
+                match lib.remove_root(id,!keep) {
+                    Ok(true)=>{
+                        if let Some(p)=gone_path { let pb=std::path::PathBuf::from(&p); let _=watcher.unwatch(std::path::Path::new(&p)); watched.retain(|w|w!=&pb); }
+                        (200,json!({"ok":true}))
+                    }
+                    Ok(false)=>(404,json!({"ok":false})),
+                    Err(e)=>(500,json!({"error":e.to_string()}))
+                }
+            }
         }
         else if req.method()==&Method::Post && path=="/api/scan" {
             event="scan-requested";
             if !allow_write {(403,json!({"error":"write access disabled"}))}
-            else if roots.is_empty() {(409,json!({"error":"no watched folder is configured"}))}
+            else if watched.is_empty() {(409,json!({"error":"no watched folder is configured"}))}
             else {
-                match lib.scan(&roots) {
+                match lib.scan_roots() {
                     Ok(v)=>{
                         let job=crate::native_boot::scan_job("done",&v,None);
                         hub.broadcast("job",&job);
@@ -237,7 +273,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     None => (413,json!({"error":"known body size up to 1 MiB required"})),
                     Some(bytes) => {
                         let body=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
-                        doc_action(&mut lib,&roots,id,action,&body)
+                        doc_action(&mut lib,&watched,id,action,&body)
                     }
                 }
             }
