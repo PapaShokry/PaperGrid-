@@ -256,8 +256,8 @@ fn run_job(kind: &str, input: &Value, resolve: Resolver) -> Result<Value, CallEr
             let images: Vec<Vec<u8>> = if ext == "pdf" {
                 let b = fs::read(path).map_err(|e| perm(e.into()))?;
                 if b.len() as u64 > crate::rich_extract::MAX_FILE { return Err(perm(err("PDF larger than 50 MiB"))); }
-                let v = crate::rich_extract::pdf_page_jpegs(&b, input["maxPages"].as_u64().unwrap_or(40).min(200) as usize).map_err(perm)?;
-                if v.is_empty() { return Err(perm(err("no scanned page images found in this PDF (vector page rendering is not supported yet)"))); }
+                let v = crate::rich_extract::pdf_page_images(&b, input["maxPages"].as_u64().unwrap_or(40).min(200) as usize).map_err(perm)?;
+                if v.is_empty() { return Err(perm(err("no scanned page images found in this PDF (a PDF page with only vector text or drawings cannot be rendered to an image natively yet)"))); }
                 v
             } else { vec![read_image(path).map_err(perm)?] };
             let mut pages = Vec::new();
@@ -650,5 +650,38 @@ mod tests {
         let bad = dir.join("a.png"); fs::write(&bad, b"not an image").unwrap();
         let p = load_provider(&{ std::env::set_var("PAPERGRID_TEST_KEY", "secret-key-123"); cfg("http://127.0.0.1:9", "ollama") }, "ocr").unwrap();
         assert!(build_generate(&p, "x", None, Some(&fs::read(&bad).unwrap())).is_err());
+    }
+
+    #[test]
+    fn a_scanned_pdf_with_flate_pages_reaches_the_ocr_model_as_png_and_the_arabic_text_comes_back() {
+        use lopdf::Object;
+        let dir = tmp("flatepdf");
+        // A 16 x 8 one-bit page scan stored as Flate (no JPEG anywhere in the file).
+        let pdf = crate::rich_extract::test_pdf_with_image(vec![("Width", 16.into()), ("Height", 8.into()), ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+            ("BitsPerComponent", 1.into()), ("Filter", Object::Name(b"FlateDecode".to_vec()))], crate::rich_extract::zlib(&[0x5au8; 16]));
+        let path = dir.join("scan.pdf"); fs::write(&path, &pdf).unwrap();
+        let (base, log) = mock(false);
+        let q = Queue::open(&tmp("flatepdf-q")).unwrap();
+        let id = q.enqueue("ocr", Some("doc1"), None, &json!({"path": path.to_str().unwrap()}), 0).unwrap();
+        assert_eq!(q.run_next(&cfg(&base, "ollama")).unwrap(), Some(id));
+        let job = q.job(id).unwrap().unwrap();
+        assert_eq!(job["status"], "done", "{job}");
+        assert_eq!(job["result"]["text"], "نص مستخرج");
+        assert_eq!(job["result"]["pages"], 1);
+        let sent = log.lock().unwrap()[0].2["messages"][0]["images"][0].as_str().unwrap().to_string();
+        let raw = base64::engine::general_purpose::STANDARD.decode(sent).unwrap();
+        let (w, h, depth, ct, rows) = crate::rich_extract::test_png_rows(&raw);
+        assert_eq!((w, h, depth, ct), (16, 8, 1, 0), "the model received the page as a PNG of the right size");
+        assert_eq!(rows.len(), 8 * 3);
+        // An unsupported scan format fails the job with a permanent, named error instead of retrying.
+        let ccitt = crate::rich_extract::test_pdf_with_image(vec![("Width", 8.into()), ("Height", 8.into()), ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+            ("BitsPerComponent", 1.into()), ("Filter", Object::Name(b"CCITTFaxDecode".to_vec()))], vec![0; 8]);
+        let path2 = dir.join("fax.pdf"); fs::write(&path2, &ccitt).unwrap();
+        let id2 = q.enqueue("ocr", Some("doc2"), None, &json!({"path": path2.to_str().unwrap()}), 0).unwrap();
+        q.run_next(&cfg(&base, "ollama")).unwrap();
+        let j2 = q.job(id2).unwrap().unwrap();
+        assert_eq!(j2["status"], "failed");
+        assert!(j2["error"].as_str().unwrap().contains("CCITTFaxDecode"), "{j2}");
+        assert_eq!(log.lock().unwrap().len(), 1, "no model call is made for a format that cannot be read");
     }
 }

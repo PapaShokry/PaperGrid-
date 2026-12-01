@@ -281,21 +281,197 @@ fn pdf(bytes: &[u8]) -> R<(String, u32)> {
     }
 }
 
-/// Embedded JPEG page images of a scanned PDF (DCTDecode), for the OCR queue. Bounded count and size.
-pub fn pdf_page_jpegs(bytes: &[u8], max_images: usize) -> R<Vec<Vec<u8>>> {
+/// Scanned page images of a PDF for the OCR queue, as bytes a vision model accepts (JPEG or PNG).
+/// JPEG (DCTDecode) streams pass through. Flate-compressed 1, 2, 4 or 8 bit gray and 8 bit RGB
+/// images are re-wrapped as PNG without decoding pixels. Anything else (CCITT, JBIG2, JPEG 2000,
+/// LZW, indexed or CMYK colour, TIFF predictors) is reported by name instead of being guessed at.
+/// One image per page (the largest usable one); bounded count and size.
+pub fn pdf_page_images(bytes: &[u8], max_images: usize) -> R<Vec<Vec<u8>>> {
     let doc = lopdf::Document::load_mem(bytes).map_err(|e| err(&format!("unreadable PDF: {e}")))?;
     if doc.is_encrypted() { return Err(err("encrypted PDF; refusing")); }
     let mut out = Vec::new();
-    for (_n, page_id) in doc.get_pages() {
+    let mut problems: Vec<String> = Vec::new();
+    for (n, page_id) in doc.get_pages() {
         let images = match doc.get_page_images(page_id) { Ok(i) => i, Err(_) => continue };
-        // First JPEG image on each page is treated as the scan.
+        let mut best: Option<(i64, Vec<u8>)> = None;
         for img in images {
-            let is_jpeg = img.filters.as_ref().map(|f| f.iter().any(|x| x == "DCTDecode")).unwrap_or(false);
-            if is_jpeg && img.content.len() < 20 * 1024 * 1024 { out.push(img.content.to_vec()); break; }
+            let area = img.width.saturating_mul(img.height);
+            if area <= 0 || best.as_ref().map(|b| b.0 >= area).unwrap_or(false) { continue; }
+            match image_for_vision(&doc, &img) {
+                Ok(data) => best = Some((area, data)),
+                Err(why) => { if problems.len() < 5 { problems.push(format!("page {n}: {why}")); } }
+            }
         }
+        if let Some((_, data)) = best { out.push(data); }
         if out.len() >= max_images { break; }
     }
+    if out.is_empty() && !problems.is_empty() {
+        return Err(err(&format!("this scanned PDF uses an image format that cannot be read natively ({})", problems.join("; "))));
+    }
     Ok(out)
+}
+
+const MAX_PIXELS: i64 = 120_000_000;
+const MAX_INFLATED: u64 = 256 * 1024 * 1024;
+
+fn names(o: &lopdf::Object) -> Vec<String> {
+    match o {
+        lopdf::Object::Name(n) => vec![String::from_utf8_lossy(n).to_string()],
+        lopdf::Object::Array(a) => a.iter().filter_map(|x| x.as_name().ok().map(|n| String::from_utf8_lossy(n).to_string())).collect(),
+        _ => vec![],
+    }
+}
+
+fn image_for_vision(doc: &lopdf::Document, img: &lopdf::xobject::PdfImage) -> Result<Vec<u8>, String> {
+    if img.content.len() > 40 * 1024 * 1024 { return Err("image larger than 40 MiB".into()); }
+    if img.width <= 0 || img.height <= 0 || img.width.saturating_mul(img.height) > MAX_PIXELS { return Err("image dimensions out of range".into()); }
+    let filters = img.filters.clone().unwrap_or_default();
+    match filters.as_slice() {
+        [f] if f == "DCTDecode" => {
+            let cs = img.color_space.clone().unwrap_or_default();
+            if cs == "DeviceCMYK" { return Err("CMYK JPEG is not supported".into()); }
+            return Ok(img.content.to_vec());
+        }
+        [f] if f == "FlateDecode" => {}
+        [] => return Err("uncompressed image data is not supported".into()),
+        other => return Err(format!("{} image data is not supported", other.join("+"))),
+    }
+    let dict = img.origin_dict;
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let is_mask = dict.get(b"ImageMask").ok().and_then(|o| o.as_bool().ok()).unwrap_or(false);
+    let bpc = if is_mask { 1 } else { img.bits_per_component.unwrap_or(8) } as usize;
+    // Colour components: gray 1, RGB 3. ICCBased reads N from its profile stream.
+    let cs_obj = dict.get(b"ColorSpace").ok().cloned();
+    let comps = if is_mask { 1 } else {
+        let (name, extra) = match &cs_obj {
+            Some(lopdf::Object::Name(n)) => (String::from_utf8_lossy(n).to_string(), None),
+            Some(lopdf::Object::Reference(r)) => match doc.get_object(*r) {
+                Ok(lopdf::Object::Name(n)) => (String::from_utf8_lossy(n).to_string(), None),
+                Ok(lopdf::Object::Array(a)) => (a.first().and_then(|x| x.as_name().ok()).map(|n| String::from_utf8_lossy(n).to_string()).unwrap_or_default(), a.get(1).cloned()),
+                _ => (String::new(), None),
+            },
+            Some(lopdf::Object::Array(a)) => (a.first().and_then(|x| x.as_name().ok()).map(|n| String::from_utf8_lossy(n).to_string()).unwrap_or_default(), a.get(1).cloned()),
+            _ => (String::new(), None),
+        };
+        match name.as_str() {
+            "DeviceGray" | "CalGray" | "G" => 1,
+            "DeviceRGB" | "CalRGB" | "RGB" => 3,
+            "ICCBased" => {
+                let n = extra.and_then(|o| match o { lopdf::Object::Reference(r) => doc.get_object(r).ok().cloned(), other => Some(other) })
+                    .and_then(|o| o.as_stream().ok().and_then(|s| s.dict.get(b"N").ok().and_then(|n| n.as_i64().ok())));
+                match n { Some(1) => 1, Some(3) => 3, other => return Err(format!("ICC colour profile with {} components is not supported", other.map(|n| n.to_string()).unwrap_or("unknown".into()))) }
+            }
+            "" => return Err("image has no colour space".into()),
+            other => return Err(format!("{other} colour space is not supported")),
+        }
+    };
+    if !(matches!(bpc, 1 | 2 | 4 | 8) && (comps == 1 || bpc == 8)) { return Err(format!("{bpc}-bit, {comps}-component images are not supported")); }
+    // Decode parameters: only PNG predictors (10 to 15) or none.
+    let parms = dict.get(b"DecodeParms").or_else(|_| dict.get(b"DP")).ok().and_then(|o| match o {
+        lopdf::Object::Dictionary(d) => Some(d.clone()),
+        lopdf::Object::Array(a) => a.first().and_then(|x| x.as_dict().ok().cloned()),
+        lopdf::Object::Reference(r) => doc.get_object(*r).ok().and_then(|x| x.as_dict().ok().cloned()),
+        _ => None,
+    });
+    let get_i = |d: &Option<lopdf::Dictionary>, k: &[u8], default: i64| d.as_ref().and_then(|d| d.get(k).ok()).and_then(|o| o.as_i64().ok()).unwrap_or(default);
+    let predictor = get_i(&parms, b"Predictor", 1);
+    let row = (w * comps * bpc + 7) / 8;
+    // Inflate with a ceiling so a zip bomb cannot exhaust memory.
+    let mut inflated = Vec::new();
+    {
+        use std::io::Read;
+        let mut d = flate2::read::ZlibDecoder::new(img.content).take(MAX_INFLATED + 1);
+        d.read_to_end(&mut inflated).map_err(|_| "image data is corrupt".to_string())?;
+        if inflated.len() as u64 > MAX_INFLATED { return Err("image data is too large".into()); }
+    }
+    let rows: Vec<u8> = if predictor >= 10 {
+        if get_i(&parms, b"Colors", 1) as usize != comps || get_i(&parms, b"BitsPerComponent", 8) as usize != bpc || get_i(&parms, b"Columns", 1) as usize != w {
+            return Err("predictor parameters do not match the image".into());
+        }
+        if inflated.len() < (row + 1) * h { return Err("image data is shorter than its size".into()); }
+        inflated[..(row + 1) * h].to_vec()
+    } else if predictor == 1 {
+        if inflated.len() < row * h { return Err("image data is shorter than its size".into()); }
+        let invert = comps == 1 && dict.get(b"Decode").ok().and_then(|o| o.as_array().ok()).map(|a| a.len() == 2 && a[0].as_float().unwrap_or(0.0) > a[1].as_float().unwrap_or(1.0)).unwrap_or(false);
+        let mut v = Vec::with_capacity((row + 1) * h);
+        for r in 0..h { v.push(0u8); v.extend(inflated[r * row..(r + 1) * row].iter().map(|b| if invert { !b } else { *b })); }
+        v
+    } else {
+        return Err(format!("predictor {predictor} (TIFF) is not supported"));
+    };
+    // ImageMask pixels: 0 paints (black), which is the PNG gray reading too.
+    Ok(png_from_rows(w as u32, h as u32, bpc as u8, if comps == 3 { 2 } else { 0 }, &rows))
+}
+
+/// A PNG whose scanlines are `rows` (each already starting with its filter byte).
+pub fn png_from_rows(w: u32, h: u32, bit_depth: u8, color_type: u8, rows: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind); crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes()); ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(rows).expect("in-memory write");
+    chunk(&mut out, b"IDAT", &z.finish().expect("in-memory compression"));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Test fixture: a one-page PDF holding one image XObject with the given dictionary entries and stream bytes.
+#[cfg(test)]
+pub(crate) fn test_pdf_with_image(entries: Vec<(&str, lopdf::Object)>, data: Vec<u8>) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut d = lopdf::Dictionary::new();
+    d.set("Type", "XObject"); d.set("Subtype", "Image");
+    for (k, v) in entries { d.set(k, v); }
+    let img = doc.add_object(Stream::new(d, data));
+    let page = doc.add_object(dictionary! {"Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Resources" => dictionary! {"XObject" => dictionary! {"Im0" => img}}});
+    doc.objects.insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1}));
+    let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+/// Test helper: the raw scanline bytes of a PNG made by `png_from_rows`, plus width, height, bit depth, colour type.
+#[cfg(test)]
+pub(crate) fn test_png_rows(png: &[u8]) -> (u32, u32, u8, u8, Vec<u8>) {
+    use std::io::Read;
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let (mut i, mut idat, mut hdr) = (8usize, Vec::new(), (0, 0, 0, 0));
+    while i + 8 <= png.len() {
+        let len = u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as usize;
+        let kind = &png[i + 4..i + 8];
+        let body = &png[i + 8..i + 8 + len];
+        if kind == b"IHDR" { hdr = (u32::from_be_bytes(body[0..4].try_into().unwrap()), u32::from_be_bytes(body[4..8].try_into().unwrap()), body[8], body[9]); }
+        if kind == b"IDAT" { idat.extend_from_slice(body); }
+        i += 12 + len;
+    }
+    let mut rows = Vec::new();
+    flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut rows).unwrap();
+    (hdr.0, hdr.1, hdr.2, hdr.3, rows)
+}
+
+#[cfg(test)]
+pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(data).unwrap();
+    z.finish().unwrap()
 }
 
 #[cfg(test)]
@@ -368,7 +544,7 @@ mod tests {
         assert_eq!(m["needsOcr"], false);
         let (_, _, m2) = extract_bytes("pdf", &minimal_pdf("")).unwrap();
         assert_eq!(m2["needsOcr"], true);
-        assert_eq!(pdf_page_jpegs(&minimal_pdf("x"), 5).unwrap().len(), 0);
+        assert_eq!(pdf_page_images(&minimal_pdf("x"), 5).unwrap().len(), 0);
     }
     #[test]
     fn rejects_garbage_and_missing_parts() {
@@ -382,5 +558,48 @@ mod tests {
         let z = make_zip(&[("word/document.xml", &big)]);
         // malformed XML body is tolerated or errors, but never panics
         let _ = extract_bytes("docx", &z);
+    }
+
+    #[test]
+    fn flate_gray_scan_becomes_a_png_and_decode_inversion_is_applied() {
+        use lopdf::Object;
+        // 10 x 2, 1 bit per pixel: two bytes per row.
+        let raw = vec![0b1010_1010, 0b1100_0000, 0b0000_1111, 0b0100_0000];
+        let pdf = test_pdf_with_image(vec![("Width", 10.into()), ("Height", 2.into()), ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+            ("BitsPerComponent", 1.into()), ("Filter", Object::Name(b"FlateDecode".to_vec())), ("Decode", vec![1.into(), 0.into()].into())], zlib(&raw));
+        let imgs = pdf_page_images(&pdf, 5).unwrap();
+        assert_eq!(imgs.len(), 1);
+        let (w, h, depth, ct, rows) = test_png_rows(&imgs[0]);
+        assert_eq!((w, h, depth, ct), (10, 2, 1, 0));
+        assert_eq!(rows, vec![0, !0b1010_1010, !0b1100_0000, 0, !0b0000_1111, !0b0100_0000]);
+    }
+
+    #[test]
+    fn flate_rgb_with_a_png_predictor_keeps_its_filtered_rows() {
+        use lopdf::{dictionary, Object};
+        // 2 x 2 RGB, predictor 15: each row starts with its filter byte (here Sub = 1 and None = 0).
+        let rows = vec![1u8, 10, 20, 30, 1, 1, 1, 0, 40, 50, 60, 70, 80, 90];
+        let pdf = test_pdf_with_image(vec![("Width", 2.into()), ("Height", 2.into()), ("ColorSpace", Object::Name(b"DeviceRGB".to_vec())),
+            ("BitsPerComponent", 8.into()), ("Filter", Object::Name(b"FlateDecode".to_vec())),
+            ("DecodeParms", Object::Dictionary(dictionary! {"Predictor" => 15, "Colors" => 3, "BitsPerComponent" => 8, "Columns" => 2}))], zlib(&rows));
+        let imgs = pdf_page_images(&pdf, 5).unwrap();
+        let (w, h, depth, ct, got) = test_png_rows(&imgs[0]);
+        assert_eq!((w, h, depth, ct), (2, 2, 8, 2));
+        assert_eq!(got, rows);
+    }
+
+    #[test]
+    fn unsupported_scan_formats_are_named_not_guessed() {
+        use lopdf::Object;
+        let ccitt = test_pdf_with_image(vec![("Width", 8.into()), ("Height", 8.into()), ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+            ("BitsPerComponent", 1.into()), ("Filter", Object::Name(b"CCITTFaxDecode".to_vec()))], vec![0; 16]);
+        let e = pdf_page_images(&ccitt, 5).unwrap_err().to_string();
+        assert!(e.contains("CCITTFaxDecode") && e.contains("page 1"), "{e}");
+        let cmyk = test_pdf_with_image(vec![("Width", 2.into()), ("Height", 2.into()), ("ColorSpace", Object::Name(b"DeviceCMYK".to_vec())),
+            ("BitsPerComponent", 8.into()), ("Filter", Object::Name(b"FlateDecode".to_vec()))], zlib(&[0u8; 16]));
+        assert!(pdf_page_images(&cmyk, 5).unwrap_err().to_string().contains("DeviceCMYK"));
+        let short = test_pdf_with_image(vec![("Width", 100.into()), ("Height", 100.into()), ("ColorSpace", Object::Name(b"DeviceGray".to_vec())),
+            ("BitsPerComponent", 8.into()), ("Filter", Object::Name(b"FlateDecode".to_vec()))], zlib(&[0u8; 10]));
+        assert!(pdf_page_images(&short, 5).unwrap_err().to_string().contains("shorter"));
     }
 }

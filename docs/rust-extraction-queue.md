@@ -31,3 +31,9 @@ Tested against local mock servers for each provider API shape, not against real 
 - `POST /api/ask` and `POST /api/v1/ask` (embed the question, cosine over stored embeddings plus FTS hits, then a queued answer)
 
 One model call runs at a time across the whole service, including the Settings tests. OCR jobs run first, then summaries and metadata, then embeddings. When the queue drains, the worker releases the Ollama models it used with `keep_alive: 0`. Slow routes answer from their own thread so the service loop stays free.
+
+## Scanned PDFs and Ask chunks
+
+OCR of a PDF takes one image per page. JPEG (DCTDecode) streams go to the model unchanged. Flate-compressed 1, 2, 4 and 8 bit gray and 8 bit RGB images (including ICC gray/RGB and image masks, with or without PNG predictors) are wrapped as PNG without decoding pixels. CCITT, JBIG2, JPEG 2000, LZW, run-length, indexed, CMYK, 16 bit and TIFF-predictor images fail the job with an error that names the format and the page, and no model call is made. Pages with only vector text or drawings still cannot be rendered to an image natively.
+
+Ask splits each candidate document into 1200 character chunks with 200 characters of overlap and sends the chunks that share the most question terms (Arabic spelling variants folded as in search). Embeddings are still stored per document; per-chunk vectors need a storage table owned by the core agent.

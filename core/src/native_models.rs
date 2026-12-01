@@ -74,6 +74,39 @@ fn doc_text(c: &Connection, id: &str) -> Option<String> {
     let raw: String = c.query_row("SELECT e.json FROM live_documents d JOIN extracted e ON e.key=d.path_key WHERE d.id=?1", [id], |r| r.get(0)).ok()?;
     serde_json::from_str::<Value>(&raw).ok()?["text"].as_str().map(|s| s.to_string())
 }
+/// Splits text into overlapping chunks on character boundaries, preferring to break at whitespace.
+pub(crate) fn chunk_text(text: &str, size: usize, overlap: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= size { return if text.trim().is_empty() { vec![] } else { vec![text.trim().to_string()] }; }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut end = (start + size).min(chars.len());
+        if end < chars.len() {
+            if let Some(back) = chars[start + size / 2..end].iter().rposition(|c| c.is_whitespace()) { end = start + size / 2 + back + 1; }
+        }
+        let piece: String = chars[start..end].iter().collect();
+        if !piece.trim().is_empty() { out.push(piece.trim().to_string()); }
+        if end >= chars.len() { break; }
+        start = end.saturating_sub(overlap).max(start + 1);
+    }
+    out
+}
+
+/// The `n` chunks of a document that share the most distinct question terms (Arabic spelling variants are
+/// folded the same way search folds them), returned in reading order. Ties keep the earlier chunk.
+pub(crate) fn best_chunks(text: &str, question: &str, n: usize) -> Vec<String> {
+    let chunks = chunk_text(text, 1200, 200);
+    let q = crate::norm::normalize(question);
+    let mut terms: Vec<&str> = q.split_whitespace().filter(|t| t.chars().count() >= 2).collect();
+    terms.sort(); terms.dedup();
+    let mut scored: Vec<(usize, usize)> = chunks.iter().enumerate().map(|(i, c)| { let nc = crate::norm::normalize(c); (terms.iter().filter(|t| nc.contains(**t)).count(), i) }).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut keep: Vec<usize> = scored.into_iter().take(n).map(|(_, i)| i).collect();
+    keep.sort();
+    keep.into_iter().map(|i| chunks[i].clone()).collect()
+}
+
 fn valid_base(url: &str) -> bool {
     let rest = url.split("://").nth(1).unwrap_or("");
     let host = rest.split('/').next().unwrap_or("");
@@ -449,7 +482,8 @@ fn ask(dir: &Path, queue: &Queue, question: &str, max: usize, hits: Vec<Value>, 
                     for (score, id) in scored.into_iter().take(max).filter(|(s, _)| *s > 0.2) {
                         let _ = score;
                         let text = doc_text(&c, id).unwrap_or_default();
-                        if !text.is_empty() { picked.push((id.clone(), text.chars().take(1200).collect())); }
+                        let best = best_chunks(&text, question, 2).join("\n...\n");
+                        if !best.is_empty() { picked.push((id.clone(), best)); }
                     }
                 }
             }
@@ -460,7 +494,9 @@ fn ask(dir: &Path, queue: &Queue, question: &str, max: usize, hits: Vec<Value>, 
         let key = h["key"].as_str().unwrap_or("");
         let Ok(id) = c.query_row("SELECT id FROM live_documents WHERE path_key=?1", [key], |r| r.get::<_, String>(0)) else { continue };
         if picked.iter().any(|(p, _)| *p == id) { continue; }
-        let snippet = h["snippet"].as_str().unwrap_or("").replace(['[', ']'], "");
+        // The best-matching chunks of the whole document beat the short search snippet; keep the snippet when there is no text.
+        let best = doc_text(&c, &id).map(|t| best_chunks(&t, question, 2).join("\n...\n")).unwrap_or_default();
+        let snippet = if best.is_empty() { h["snippet"].as_str().unwrap_or("").replace(['[', ']'], "") } else { best };
         if !snippet.is_empty() { picked.push((id, snippet)); }
     }
     picked.retain(|(id, _)| doc_row(&c, id).map(|(d, _)| d["trashed"] != true && d["missing"] != true).unwrap_or(false));
@@ -508,5 +544,23 @@ mod tests {
         assert_eq!(v["docType"], "Invoice");
         assert_eq!(v["amount"], 12.5);
         assert!(model_queue::parse_json_loose("no object here").is_none());
+    }
+
+    #[test]
+    fn long_text_is_split_into_overlapping_chunks_and_ask_picks_the_matching_ones() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(120);
+        let text = format!("{filler}فاتورة الكهرباء لشهر مارس المبلغ 1200 جنيه. {filler}warranty expires in June. {filler}");
+        let chunks = chunk_text(&text, 1200, 200);
+        assert!(chunks.len() >= 5, "{}", chunks.len());
+        assert!(chunks.iter().all(|c| c.chars().count() <= 1200));
+        // consecutive chunks overlap
+        assert!(chunks.windows(2).all(|w| { let head: String = w[1].chars().take(20).collect(); w[0].contains(&head) }), "each chunk starts inside the end of the previous one");
+        let arabic = best_chunks(&text, "كم مبلغ فاتورة الكهرباء", 1);
+        assert_eq!(arabic.len(), 1);
+        assert!(arabic[0].contains("1200 جنيه"), "{}", arabic[0]);
+        let english = best_chunks(&text, "when does the warranty expire", 1);
+        assert!(english[0].contains("warranty expires in June"));
+        assert!(chunk_text("   ", 1200, 200).is_empty());
+        assert_eq!(chunk_text("short", 1200, 200), vec!["short".to_string()]);
     }
 }
