@@ -569,7 +569,11 @@ pub fn webhooks_get(parity: &Parity) -> (u16, Value) {
 }
 
 pub fn webhook_add(parity: &mut Parity, body: &Value) -> (u16, Value) {
-    if body["url"].as_str().map(|u| u.is_empty()).unwrap_or(true) { return (400, json!({"error": "A webhook URL is required"})); }
+    let url = body["url"].as_str().unwrap_or("");
+    if url.is_empty() { return (400, json!({"error": "A webhook URL is required"})); }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return (400, json!({"error": "Webhook URLs must be http or https"}));
+    }
     let hook = json!({"id": new_id("hook"), "name": body["name"].as_str().unwrap_or(""), "url": body["url"],
         "format": body["format"].as_str().unwrap_or("json"), "secret": body["secret"].as_str().unwrap_or(""),
         "events": if body["events"].is_array() { body["events"].clone() } else { json!(["scan", "doc"]) }, "active": true,

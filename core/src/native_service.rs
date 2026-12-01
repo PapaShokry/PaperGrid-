@@ -302,9 +302,10 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if !allow_write {(403,json!({"error":"write access disabled"}))}
             else {
                 let id=&path["/api/roots/".len()..];
-                let keep=param("keep")==Some("1");
+                // Kept by default: only an explicit purge drops the documents with the folder.
+                let purge=param("purge")==Some("1");
                 let gone_path=lib.roots().ok().and_then(|list|list.into_iter().find(|r|r["id"].as_str()==Some(id))).and_then(|r|r["path"].as_str().map(str::to_string));
-                match lib.remove_root(id,!keep) {
+                match lib.remove_root(id,purge) {
                     Ok(true)=>{
                         if let Some(p)=gone_path { let pb=std::path::PathBuf::from(&p); let _=watcher.unwatch(std::path::Path::new(&p)); watched.retain(|w|w!=&pb); }
                         (200,json!({"ok":true}))

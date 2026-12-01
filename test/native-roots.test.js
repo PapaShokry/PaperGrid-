@@ -78,23 +78,23 @@ test('Native root routes: imported roots survive, folders can be added and remov
     const noPath = await fetch(url + '/api/roots', { method: 'POST', headers, body: '{}' });
     assert.equal(noPath.status, 400);
 
-    // Removing a folder drops its documents; removing with keep=1 keeps them.
+    // Removing a folder keeps its documents by default; ?purge=1 drops them with the folder.
     const removed = await (await fetch(url + '/api/roots/' + madeRoot.id, { method: 'DELETE', headers })).json();
     assert.equal(removed.ok, true);
     roots = await (await fetch(url + '/api/roots', { headers })).json();
     assert.equal(roots.roots.length, 2);
     page = await (await fetch(url + '/api/docs?q=extra', { headers })).json();
-    assert.equal(page.total, 0, 'its documents left with the folder');
+    assert.equal(page.total, 1, 'the documents stay by default, with their tags and notes');
     assert.ok(fs.existsSync(path.join(extra, 'extra.txt')), 'the file on disk is never touched');
     assert.equal((await fetch(url + '/api/roots/' + madeRoot.id, { method: 'DELETE', headers })).status, 404, 'removing twice says so');
 
     const remade = await (await fetch(url + '/api/roots', { method: 'POST', headers, body: JSON.stringify({ path: extra }) })).json();
     page = await (await fetch(url + '/api/docs?q=extra', { headers })).json();
     assert.equal(page.total, 1);
-    const kept = await (await fetch(url + '/api/roots/' + remade.id + '?keep=1', { method: 'DELETE', headers })).json();
-    assert.equal(kept.ok, true);
+    const purged = await (await fetch(url + '/api/roots/' + remade.id + '?purge=1', { method: 'DELETE', headers })).json();
+    assert.equal(purged.ok, true);
     page = await (await fetch(url + '/api/docs?q=extra', { headers })).json();
-    assert.equal(page.total, 1, 'keep=1 leaves the documents behind');
+    assert.equal(page.total, 0, 'purge=1 drops the documents with the folder');
   } finally {
     if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
     fs.rmSync(base, { recursive: true, force: true });
