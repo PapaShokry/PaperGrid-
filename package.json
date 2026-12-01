@@ -1,6 +1,6 @@
 {
   "name": "papergrid",
-  "version": "1.8.0-preview.1",
+  "version": "1.8.0-preview.2",
   "private": true,
   "description": "PaperGrid - local document manager, Rust end to end (preview)",
   "scripts": {

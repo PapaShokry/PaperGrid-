@@ -1,6 +1,6 @@
 # PaperGrid
 
-> **Rust standalone preview (1.8.0-preview.1, branch `rust-standalone`).** This branch is the app end to end in Rust: native window, Rust service and stdio MCP. No Node engine, no Electron. It installs side by side with 1.7.x (separate folder and data). Known gaps: it has had no testing on a real Windows PC or real library; there is no auto-update; the browser UI tests of the old engine were removed with it; remote MCP is plain HTTP (use a VPN or SSH tunnel); Node remains only as build and CI glue, not shipped. The stable 1.7.x line lives on `main`.
+> **Rust standalone preview (1.8.0-preview.2, branch `rust-standalone`).** This branch is the app end to end in Rust: native window, Rust service and stdio MCP. No Node engine, no Electron. It installs side by side with 1.7.x (separate folder and data). Known gaps: it has had no testing on a real Windows PC or real library; there is no auto-update; the browser UI tests of the old engine were removed with it; remote MCP is plain HTTP (use a VPN or SSH tunnel); Node remains only as build and CI glue, not shipped. The stable 1.7.x line lives on `main`.
 
 A local document manager for Windows that looks and works like an Airtable table, with the parts of Paperless-ngx that matter: folder indexing, OCR, tags, correspondents, document types, full-text search and saved views. AI summaries and metadata filling are built in and work with any OpenAI-compatible API.
 
