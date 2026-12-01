@@ -35,7 +35,7 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
       proc.once('exit', (c) => { clearTimeout(timer); reject(new Error('exited ' + c + ' ' + err)); });
       proc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve({ proc, url: 'http://' + JSON.parse(out.trim()).address }); } });
     });
-    const stop = () => new Promise((resolve) => { child.once('exit', resolve); child.kill('SIGKILL'); });
+    const stop = () => stopChild(child);
     let running = await start();
     child = running.proc;
     let url = running.url;
