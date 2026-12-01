@@ -176,6 +176,7 @@ pub fn query(docs: &[(Value, u64)], opts: &Value) -> Value {
     let folder = opts["folder"].as_str().unwrap_or("").trim_matches('/').replace('\\', "/");
     let filters: Vec<&Value> = opts["filters"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     let terms: Vec<String> = crate::norm::normalize(opts["q"].as_str().unwrap_or("")).split_whitespace().map(str::to_string).collect();
+    let text_hits = opts["textHits"].as_object().cloned().unwrap_or_default();
     let mut picked: Vec<&(Value, u64)> = docs.iter().filter(|(doc, _)| {
         if !include_trashed && doc["trashed"] == true { return false; }
         if !include_missing && doc["missing"] == true { return false; }
@@ -184,7 +185,11 @@ pub fn query(docs: &[(Value, u64)], opts: &Value) -> Value {
             let rel = doc["relPath"].as_str().unwrap_or("").replace('\\', "/");
             if !rel.starts_with(&format!("{folder}/")) { return false; }
         }
-        if !terms.is_empty() { let hay = haystack(doc); if !terms.iter().all(|t| hay.contains(t)) { return false; } }
+        if !terms.is_empty() {
+            let hay = haystack(doc);
+            let in_text = doc["path"].as_str().map(|p| text_hits.get(p).is_some()).unwrap_or(false);
+            if !in_text && !terms.iter().all(|t| hay.contains(t)) { return false; }
+        }
         filters.iter().all(|f| matches_filter(doc, f))
     }).collect();
 
@@ -216,6 +221,7 @@ pub fn query(docs: &[(Value, u64)], opts: &Value) -> Value {
         out.remove("versions");
         out.remove("history");
         out.remove("text");
+        if let Some(snippet) = doc["path"].as_str().and_then(|p| text_hits.get(p)) { out.insert("snippet".into(), snippet.clone()); }
         out.insert("versionCount".into(), json!(doc["versions"].as_array().map(|v| v.len()).unwrap_or(0)));
         out.insert("revision".into(), json!(revision));
         Value::Object(out)
