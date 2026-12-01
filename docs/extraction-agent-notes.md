@@ -8,3 +8,9 @@
 
 ## Design
 Text indexing (extract_queue.rs) never needs a model. OCR and AI jobs run only on request (mode ask) or when switched to auto. A file that needs one shows a prompt; with the provider off the prompt says how to enable it and nothing else breaks.
+
+## STATUS 1:15 AM EET (final from this agent)
+- Done on main: indexing status/needs routes, indexing.ocr/ai modes, queue order, auto queue with rate limit, drawer prompts, Settings selects, image hashing fix for OCR. Last SHA of mine: 69f6ddc. Windows run 46755374909 on it: all extraction/indexing/OCR tests passed; the only failure was the parity agent's native-ui-rename test.
+- Tests of mine: test/native-indexing, native-ui-needs, native-ocr-auto, native-extract*, plus unit tests in native_index.rs.
+- Open: no real Ollama/cloud/Arabic-OCR run (mock servers only); scanned-PDF OCR over HTTP not covered by a node test; auto-mode rate limit not asserted by a test; images now store a content version like PDFs.
+- Next for a successor: add a node test for scanned PDF -> needs OCR over HTTP; assert the 5-minute auto batch limit with a failing mock.
