@@ -147,6 +147,12 @@ pub fn handle(parity: &mut Parity, method: &str, path: &str, query: &[(String, S
             }
             match parity.documents() {
                 Ok(docs) => {
+                    // Keyword search also reads the extracted text, like the Node engine did.
+                    let q = opts["q"].as_str().unwrap_or("").to_string();
+                    if !q.trim().is_empty() {
+                        let hits = parity.text_hits(&q);
+                        if !hits.is_empty() { opts["textHits"] = json!(hits); }
+                    }
                     let mut page = crate::native_query::query(&docs, &opts);
                     if param("mode").map(|m| m != "keyword").unwrap_or(false) {
                         page["note"] = json!("Semantic search is not available in the native engine yet; showing keyword results.");

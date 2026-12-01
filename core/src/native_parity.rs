@@ -470,6 +470,18 @@ impl Parity {
     // ---------- documents (read only) ----------
     /// Current merged documents. Reads the lifecycle owner's live table when it exists, else the
     /// imported snapshot plus its edit overlay. Never writes either.
+    /// Documents whose extracted text matches every word of the query: path -> snippet. Literal words only,
+    /// Arabic-folded like the index. An empty map when there is no text index yet.
+    pub fn text_hits(&self, query: &str) -> std::collections::HashMap<String, String> {
+        let terms: Vec<String> = crate::norm::normalize(query).split_whitespace().take(32).map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
+        let mut out = std::collections::HashMap::new();
+        if terms.is_empty() { return out; }
+        let Ok(mut stmt) = self.conn.prepare("SELECT path, snippet(text_search,2,'[',']','...',24) FROM text_search WHERE text_search MATCH ?1 ORDER BY bm25(text_search) LIMIT 5000") else { return out };
+        if let Ok(rows) = stmt.query_map([terms.join(" AND ")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() { out.entry(row.0).or_insert(row.1); }
+        }
+        out
+    }
     pub fn documents(&self) -> R<Vec<(Value, u64)>> {
         let live: Option<String> = self.conn.query_row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'live_documents'", [], |r| r.get(0)).optional()?;
         let sql = if live.is_some() {
