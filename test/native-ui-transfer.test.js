@@ -48,6 +48,7 @@ test('Rust UI: tree, cut/paste with confirm, undo, drag-drop with clash handling
     await page.screenshot(path.join(os.tmpdir(), 'transfer-confirm.png'));
     await page.eval("document.querySelector('#xferGo').click()");
     assert.ok(await poll(async () => exists(F + '/a.txt') && !exists('a.txt'), 10000), 'moved after confirm');
+    await page.waitFor("state.clip === null", 25000);
     assert.equal(await page.eval("state.clip"), null, 'a cut is used up once pasted');
 
     // Undo from the toast
