@@ -110,11 +110,11 @@ impl Storage {
     }
     pub fn status(&self) -> R<Value> {
         self.verify()?;
-        let raw: String = self.conn.query_row("SELECT value FROM meta WHERE key='legacy_json'", [], |r| r.get(0))?;
-        let db: Value = serde_json::from_str(&raw)?;
-        let docs = db["documents"].as_array().ok_or("documents array missing")?;
-        Ok(json!({"engine":"rust","phase":2,"storage":"sqlite","documents":docs.len(),
-            "versions":docs.iter().map(|d| d["versions"].as_array().map_or(0, |v| v.len())).sum::<usize>(),"verified":true}))
+        let mut stmt=self.conn.prepare("SELECT json FROM live_documents UNION ALL SELECT json FROM documents WHERE id NOT IN (SELECT id FROM live_documents)")?;
+        let mut rows=stmt.query([])?;let mut documents=0usize;let mut versions=0usize;
+        while let Some(row)=rows.next()?{let d:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;documents+=1;versions+=d["versions"].as_array().map_or(0,Vec::len);}
+        Ok(json!({"engine":"rust","phase":2,"storage":"sqlite","documents":documents,
+            "versions":versions,"verified":true}))
     }
     pub fn backup(&self, backup: &Path) -> R<Value> {
         self.verify()?;
