@@ -33,7 +33,13 @@ test('columns can be resized and reordered, and both are saved', { skip: !findCh
     })()`);
     const after = await page.eval("document.querySelector('#tablewrap thead th[data-field]').getBoundingClientRect().width");
     assert.ok(after >= before + 70, 'column got wider: ' + before + ' -> ' + after);
-    const saved = (await (await fetch(app.url + 'api/bootstrap')).json()).fields.find((f) => f.id === first);
+    // The save is a request fired after the drag ends: poll for it instead of reading once.
+    let saved;
+    for (let i = 0; i < 50; i++) {
+      saved = (await (await fetch(app.url + 'api/bootstrap')).json()).fields.find((f) => f.id === first);
+      if (saved.width >= Math.round(before) + 70) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
     assert.ok(saved.width >= Math.round(before) + 70, 'width saved: ' + saved.width);
     // drag the first column after the last one
     await page.eval(`(() => {
@@ -48,8 +54,12 @@ test('columns can be resized and reordered, and both are saved', { skip: !findCh
     const cols2 = await page.eval("Array.from(document.querySelectorAll('#tablewrap thead th[data-field]')).map((t) => t.dataset.field)");
     assert.strictEqual(cols2[cols2.length - 1], first);
     assert.strictEqual(cols2[0], cols[1]);
-    await page.sleep(300);
-    const fields = (await (await fetch(app.url + 'api/bootstrap')).json()).fields.slice().sort((a, b) => a.order - b.order).map((f) => f.id);
+    let fields = [];
+    for (let i = 0; i < 50; i++) {
+      fields = (await (await fetch(app.url + 'api/bootstrap')).json()).fields.slice().sort((a, b) => a.order - b.order).map((f) => f.id);
+      if (fields.indexOf(first) > fields.indexOf(last)) break;
+      await page.sleep(200);
+    }
     assert.ok(fields.indexOf(first) > fields.indexOf(last), 'order saved on the server');
     assert.deepStrictEqual(page.errors, []);
   } finally {

@@ -42,7 +42,12 @@ test('add tag, bulk tag and bulk correspondent work without window.prompt, and e
       await page.sleep(600);
       if (kind === 'tag') await page.eval("document.querySelector('#checkAll') && !document.querySelector('.row-check:checked') && document.querySelector('#checkAll').click()");
     }
-    const r = await (await fetch(app.url + 'api/docs')).json();
+    let r;
+    for (let i = 0; i < 50; i++) {
+      r = await (await fetch(app.url + 'api/docs')).json();
+      if (r.docs.every((d) => (d.tags || []).includes('alpha') && d.correspondent === 'Bob')) break;
+      await page.sleep(200);
+    }
     assert.ok(r.docs.every((d) => (d.tags || []).includes('alpha')), 'bulk tag applied');
     assert.ok(r.docs.every((d) => d.correspondent === 'Bob'), 'bulk correspondent applied');
     assert.deepStrictEqual(page.errors.filter((e) => /prompt/.test(e)), []);
