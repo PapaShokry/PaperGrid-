@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/main.js",
-    "test": "node --test",
+    "test": "node --test --test-timeout=300000 --test-force-exit",
     "selftest": "node src/main.js --selftest",
     "build:linux": "node build/build.js linux",
     "build:win": "node build/build.js win",

@@ -21,16 +21,17 @@ test('model queue CLI runs OCR, summary and embedding jobs one at a time against
   const b=ok('queue-enqueue','--data-dir',data,'--kind','summary','--input-file',put('b.json',{text:'مستند'})).id;
   const c=ok('queue-enqueue','--data-dir',data,'--kind','embedding','--dedupe','e1','--input-file',put('c.json',{text:'hi'})).id;
   assert.equal(ok('queue-enqueue','--data-dir',data,'--kind','embedding','--dedupe','e1','--input-file',put('c.json',{text:'hi'})).id,c);
-  const r=await new Promise(res=>{const p=spawn(bin,['queue-run','--data-dir',data,'--providers',cfg],{encoding:'utf8'});let o='';p.stdout.on('data',d=>o+=d);p.on('close',code=>res({code,o}));});
+  const r=await runChild(['queue-run','--data-dir',data,'--providers',cfg]);
   assert.equal(r.code,0);assert.equal(JSON.parse(r.o).done,3);
   assert.equal(maxActive,1,'one provider call at a time');
   assert.equal(ok('queue-job','--data-dir',data,'--id',String(a)).result.text,'نص من الصورة');
   assert.equal(ok('queue-job','--data-dir',data,'--id',String(b)).result.summary,'ملخص');
   assert.deepEqual(ok('queue-job','--data-dir',data,'--id',String(c)).result.vector,[1,2,3]);
- }finally{server.close();fs.rmSync(base,{recursive:true,force:true});}
+ }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true});}
 });
 
-const okAsync=(...args)=>new Promise(res=>{const p=spawn(bin,args);let o='',e='';p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('close',code=>{assert.equal(code,0,e);res(JSON.parse(o));});});
+const runChild=(args,ms=60000)=>new Promise((res,rej)=>{const p=spawn(bin,args);let o='',e='';const t=setTimeout(()=>{p.kill('SIGKILL');rej(new Error('child timed out: '+args[0]));},ms);p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('error',err=>{clearTimeout(t);rej(err);});p.on('close',code=>{clearTimeout(t);res({code,o,e});});});
+const okAsync=async(...args)=>{const r=await runChild(args);assert.equal(r.code,0,r.e);return JSON.parse(r.o);};
 test('queue results are applied to the native library through Storage and refused after the document changes',async()=>{
  const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-queue-apply-'));
  const server=http.createServer((req,res)=>{let b='';req.on('data',d=>b+=d);req.on('end',()=>{res.setHeader('Content-Type','application/json');
@@ -55,5 +56,5 @@ test('queue results are applied to the native library through Storage and refuse
   ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','summary','--text-file',txt);
   await okAsync('queue-pump','--data-dir',data,'--providers',cfg);
   assert.equal(ok('native-get','--data-dir',data,'--id','doc-1').document.summary,'ملخص التقرير');
- }finally{server.close();fs.rmSync(base,{recursive:true,force:true});}
+ }finally{server.close();if(server.closeAllConnections)server.closeAllConnections();fs.rmSync(base,{recursive:true,force:true});}
 });
