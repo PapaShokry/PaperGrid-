@@ -84,7 +84,16 @@ function settingsAiSection(s) {
 function settingsIndexingSection(s) {
   return '<div class="section-title">Indexing</div>' +
       '<label class="check-row"><input type="checkbox" id="setWatch" ' + (s.watch ? 'checked' : '') + '> Watch folders and re-index when files change</label>' +
-      '<label class="check-row"><input type="checkbox" id="setScanOnStart" ' + (s.scanOnStart ? 'checked' : '') + '> Scan every folder when PaperGrid starts</label>'
+      '<label class="check-row"><input type="checkbox" id="setScanOnStart" ' + (s.scanOnStart ? 'checked' : '') + '> Scan every folder when PaperGrid starts</label>' +
+      '<div class="form-hint">Text indexing always runs and needs no AI. OCR and AI are optional: Ask shows a prompt on the file, Auto runs them when the model is on, Off hides the prompt.</div>' +
+      '<div class="form-row"><label>OCR (scans and photos)</label><select id="setIdxOcr">' + idxOptions((s.indexing || {}).ocr) + '</select></div>' +
+      '<div class="form-row"><label>AI summaries and metadata</label><select id="setIdxAi">' + idxOptions((s.indexing || {}).ai) + '</select></div>'
+}
+
+/** Options for an indexing mode select; an unset or unknown mode shows as Ask. */
+function idxOptions(cur) {
+  const mode = ['off', 'auto'].includes(cur) ? cur : 'ask';
+  return [['ask', 'Ask me per file'], ['auto', 'Run automatically'], ['off', 'Off']].map((o) => '<option value="' + o[0] + '"' + (o[0] === mode ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('');
 }
 
 /** Library health and reset. */
@@ -295,6 +304,7 @@ function bindSaveSettings(wrap) {
       ocrCliTemplate: $('#setCli', wrap).value.trim(),
       ocrApiUrl: $('#setOcrApi', wrap).value.trim(),
       ocrApiKey: $('#setOcrKey', wrap).value,
+      indexing: { ocr: $('#setIdxOcr', wrap).value, ai: $('#setIdxAi', wrap).value },
       watch: $('#setWatch', wrap).checked,
       scanOnStart: $('#setScanOnStart', wrap).checked,
       ai: {
