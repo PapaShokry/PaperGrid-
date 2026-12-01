@@ -136,6 +136,29 @@ function pathKey(p) {
   return process.platform === 'win32' ? r.toLowerCase() : r;
 }
 
+// Copy a folder tree. Windows can fail fs.cpSync with ENOENT on the extended-length form of a short
+// (8.3) temp path, so create the destination first, resolve both paths, and fall back to a plain
+// recursive copy if cpSync still throws ENOENT.
+function copyTree(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  let from = src; let to = dest;
+  try { from = fs.realpathSync.native(src); to = fs.realpathSync.native(dest); } catch (e) { /* keep the given paths */ }
+  try {
+    fs.cpSync(from, to, { recursive: true });
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw e;
+    const walk = (a, b) => {
+      fs.mkdirSync(b, { recursive: true });
+      for (const entry of fs.readdirSync(a, { withFileTypes: true })) {
+        const x = path.join(a, entry.name); const y = path.join(b, entry.name);
+        if (entry.isDirectory()) walk(x, y);
+        else { try { fs.copyFileSync(x, y); } catch (err) { if (err.code !== 'ENOENT') throw err; } }
+      }
+    };
+    walk(from, to);
+  }
+}
+
 class Store {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -572,7 +595,7 @@ class Store {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const dest = path.join(path.dirname(path.resolve(this.dataDir)), path.basename(path.resolve(this.dataDir)) + '-backup-' + stamp);
     this.saveNow();
-    fs.cpSync(this.dataDir, dest, { recursive: true });
+    copyTree(this.dataDir, dest);
     this._lastBackup = { at: Date.now(), dest };
     return dest;
   }
