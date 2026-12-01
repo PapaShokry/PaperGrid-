@@ -32,7 +32,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     assert.ok(await page.eval("Array.from(document.querySelectorAll('.doc-snippet')).some((s) => s.textContent.includes('<img'))"), 'literal <img shows as text');
     assert.equal(await page.eval('typeof window.__xss'), 'undefined');
     assert.ok(await page.eval("Array.from(document.querySelectorAll('.doc-snippet')).every((s) => !!s.querySelector('mark'))"));
-    await page.screenshot('/tmp/snippets-before-toggle.png');
+    await page.screenshot(require('path').join(require('os').tmpdir(), 'snippets-before-toggle.png'));
 
     // Arabic hit with dir=auto
     await search(page, '\u0644\u0634\u0631\u0643\u0629', 1);

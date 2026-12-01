@@ -20,6 +20,7 @@ test('Rust UI: Settings has pages, lists Ollama models, saves a pick per task, a
       const set = await ui.api('api/ollama/host', { method: 'POST', body: { host: 'http://127.0.0.1:' + fport } });
       assert.equal(set.status, 200, set.text);
       await page.waitFor("document.querySelectorAll('#sidebar [data-v15]').length > 0");
+      await page.waitFor('!!(state.boot && state.boot.settings)');
       await page.eval('openSettingsModal()');
       await page.waitFor("document.querySelectorAll('#ollamaPick-ai option').length >= 3");
       const tabs = await page.eval("Array.from(document.querySelectorAll('.set-tab')).map((t) => t.textContent).join(',')");
