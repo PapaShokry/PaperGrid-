@@ -1,6 +1,6 @@
 # PaperGrid
 
-> **Rust standalone preview (1.8.0-preview.3, branch `rust-standalone`).** This branch is the app end to end in Rust: native window, Rust service and stdio MCP. No Node engine, no Electron. It installs side by side with 1.7.x (separate folder and data). Known gaps: it has had no testing on a real Windows PC or real library; there is no auto-update; the browser UI tests of the old engine were removed with it; remote MCP is plain HTTP (use a VPN or SSH tunnel); Node remains only as build and CI glue, not shipped. The stable 1.7.x line lives on `main`.
+> **Rust standalone preview (1.8.0-preview.4, branch `rust-standalone`).** This branch is the app end to end in Rust: native window, Rust service and stdio MCP. No Node engine, no Electron. It installs side by side with 1.7.x (separate folder and data). Known gaps: it has had no testing on a real Windows PC or real library; there is no auto-update; the browser UI tests of the old engine were removed with it; remote MCP is plain HTTP (use a VPN or SSH tunnel); Node remains only as build and CI glue, not shipped. The stable 1.7.x line lives on `main`.
 
 A local document manager for Windows that looks and works like an Airtable table, with the parts of Paperless-ngx that matter: folder indexing, OCR, tags, correspondents, document types, full-text search and saved views. AI summaries and metadata filling are built in and work with any OpenAI-compatible API.
 
@@ -32,10 +32,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the code layout and rules, 
 
 ## Run it
 
-**Rust standalone preview (`1.8.0-preview.3`, this branch).** From the [preview.3 release](https://github.com/PapaShokry/PaperGrid-/releases/tag/v1.8.0-preview.3) download one of:
+**Rust standalone preview (`1.8.0-preview.4`, this branch).** From the [preview.4 release](https://github.com/PapaShokry/PaperGrid-/releases/tag/v1.8.0-preview.4) download one of:
 
-- `PaperGrid-Setup-Rust-1.8.0-preview.3.exe`: per-user installer, installs to `%LOCALAPPDATA%\Programs\PaperGrid Native`, Start menu shortcut, no admin rights.
-- `PaperGrid-Portable-Rust-1.8.0-preview.3.exe`: one file, no install. Run it from any folder.
+- `PaperGrid-Setup-Rust-1.8.0-preview.4.exe`: per-user installer, installs to `%LOCALAPPDATA%\Programs\PaperGrid Native`, Start menu shortcut, no admin rights.
+- `PaperGrid-Portable-Rust-1.8.0-preview.4.exe`: one file, no install. Run it from any folder.
 
 It is the whole app in Rust: native window, Rust service and a stdio MCP. No Node, no Electron, no browser tab. It is a **preview**: it has had no testing on a real Windows PC or a real library yet, and it has no auto-update. It installs **side by side** with the 1.7.x app and does not replace it.
 
