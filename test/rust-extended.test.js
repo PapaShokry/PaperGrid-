@@ -384,3 +384,86 @@ test('HTTP service hardening: weak token files refused, unknown routes 404, meth
     await new Promise((r) => child.once('exit', r));
   } finally { if (child && !child.killed) child.kill(); fs.rmSync(base, { recursive: true, force: true }); }
 });
+
+// Minimal real Office/PDF fixtures (generated once, embedded so CI needs no tools).
+const FIXTURES = {
+  docx: { name: 'محضر.docx', b64: 'UEsDBBQAAAAAADkQgV0XmADXsgEAALIBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbDw/eG1sIHZlcnNpb249IjEuMCIgZW5jb2Rpbmc9IlVURi04IiBzdGFuZGFsb25lPSJ5ZXMiPz4KPFR5cGVzIHhtbG5zPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvcGFja2FnZS8yMDA2L2NvbnRlbnQtdHlwZXMiPgo8RGVmYXVsdCBFeHRlbnNpb249InJlbHMiIENvbnRlbnRUeXBlPSJhcHBsaWNhdGlvbi92bmQub3BlbnhtbGZvcm1hdHMtcGFja2FnZS5yZWxhdGlvbnNoaXBzK3htbCIvPgo8RGVmYXVsdCBFeHRlbnNpb249InhtbCIgQ29udGVudFR5cGU9ImFwcGxpY2F0aW9uL3htbCIvPgo8T3ZlcnJpZGUgUGFydE5hbWU9Ii93b3JkL2RvY3VtZW50LnhtbCIgQ29udGVudFR5cGU9ImFwcGxpY2F0aW9uL3ZuZC5vcGVueG1sZm9ybWF0cy1vZmZpY2Vkb2N1bWVudC53b3JkcHJvY2Vzc2luZ21sLmRvY3VtZW50Lm1haW4reG1sIi8+CjwvVHlwZXM+UEsDBBQAAAAAADkQgV0/rf76LAEAACwBAAALAAAAX3JlbHMvLnJlbHM8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+CjxSZWxhdGlvbnNoaXBzIHhtbG5zPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvcGFja2FnZS8yMDA2L3JlbGF0aW9uc2hpcHMiPgo8UmVsYXRpb25zaGlwIElkPSJySWQxIiBUeXBlPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvb2ZmaWNlRG9jdW1lbnQvMjAwNi9yZWxhdGlvbnNoaXBzL29mZmljZURvY3VtZW50IiBUYXJnZXQ9IndvcmQvZG9jdW1lbnQueG1sIi8+CjwvUmVsYXRpb25zaGlwcz5QSwMEFAAAAAAAORCBXeXYOmynAQAApwEAABEAAAB3b3JkL2RvY3VtZW50LnhtbDw/eG1sIHZlcnNpb249IjEuMCIgZW5jb2Rpbmc9IlVURi04IiBzdGFuZGFsb25lPSJ5ZXMiPz4KPHc6ZG9jdW1lbnQgeG1sbnM6dz0iaHR0cDovL3NjaGVtYXMub3BlbnhtbGZvcm1hdHMub3JnL3dvcmRwcm9jZXNzaW5nbWwvMjAwNi9tYWluIj48dzpib2R5Pgo8dzpwPjx3OnI+PHc6dD7Zhdit2LbYsSDYp9is2KrZhdin2Lkg2YXYrNmE2LMg2KfZhNil2K/Yp9ix2Kk8L3c6dD48L3c6cj48L3c6cD4KPHc6cD48dzpyPjx3OnQ+UXVhcnRlcmx5IHJldmVudWUgaW5jcmVhc2VkIGJ5IDEyIHBlcmNlbnQ8L3c6dD48L3c6cj48L3c6cD4KPHc6cD48dzpyPjx3OnQ+2KfZhNio2YbYryDYp9mE2KvYp9mE2Ks6INin2YTZhdmI2KfYstmG2Kkg2KfZhNiz2YbZiNmK2Kkg2aLZoNmi2aY8L3c6dD48L3c6cj48L3c6cD4KPC93OmJvZHk+PC93OmRvY3VtZW50PlBLAQIUAxQAAAAAADkQgV0XmADXsgEAALIBAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQDFAAAAAAAORCBXT+t/vosAQAALAEAAAsAAAAAAAAAAAAAAIAB4wEAAF9yZWxzLy5yZWxzUEsBAhQDFAAAAAAAORCBXeXYOmynAQAApwEAABEAAAAAAAAAAAAAAIABOAMAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAADAAMAuQAAAA4FAAAAAA==' },
+  xlsx: { name: 'فواتير.xlsx', b64: 'UEsDBBQAAAAAADkQgV0LMsoAvAIAALwCAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbDw/eG1sIHZlcnNpb249IjEuMCIgZW5jb2Rpbmc9IlVURi04IiBzdGFuZGFsb25lPSJ5ZXMiPz4KPFR5cGVzIHhtbG5zPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvcGFja2FnZS8yMDA2L2NvbnRlbnQtdHlwZXMiPgo8RGVmYXVsdCBFeHRlbnNpb249InJlbHMiIENvbnRlbnRUeXBlPSJhcHBsaWNhdGlvbi92bmQub3BlbnhtbGZvcm1hdHMtcGFja2FnZS5yZWxhdGlvbnNoaXBzK3htbCIvPgo8RGVmYXVsdCBFeHRlbnNpb249InhtbCIgQ29udGVudFR5cGU9ImFwcGxpY2F0aW9uL3htbCIvPgo8T3ZlcnJpZGUgUGFydE5hbWU9Ii94bC93b3Jrc2hlZXRzL3NoZWV0MS54bWwiIENvbnRlbnRUeXBlPSJhcHBsaWNhdGlvbi92bmQub3BlbnhtbGZvcm1hdHMtb2ZmaWNlZG9jdW1lbnQuc3ByZWFkc2hlZXRtbC53b3Jrc2hlZXQreG1sIi8+CjxPdmVycmlkZSBQYXJ0TmFtZT0iL3hsL3NoYXJlZFN0cmluZ3MueG1sIiBDb250ZW50VHlwZT0iYXBwbGljYXRpb24vdm5kLm9wZW54bWxmb3JtYXRzLW9mZmljZWRvY3VtZW50LnNwcmVhZHNoZWV0bWwuc2hhcmVkU3RyaW5ncyt4bWwiLz4KPE92ZXJyaWRlIFBhcnROYW1lPSIveGwvd29ya2Jvb2sueG1sIiBDb250ZW50VHlwZT0iYXBwbGljYXRpb24vdm5kLm9wZW54bWxmb3JtYXRzLW9mZmljZWRvY3VtZW50LnNwcmVhZHNoZWV0bWwuc2hlZXQubWFpbit4bWwiLz4KPC9UeXBlcz5QSwMEFAAAAAAAORCBXX5vwIUqAQAAKgEAAAsAAABfcmVscy8ucmVsczw/eG1sIHZlcnNpb249IjEuMCIgZW5jb2Rpbmc9IlVURi04IiBzdGFuZGFsb25lPSJ5ZXMiPz4KPFJlbGF0aW9uc2hpcHMgeG1sbnM9Imh0dHA6Ly9zY2hlbWFzLm9wZW54bWxmb3JtYXRzLm9yZy9wYWNrYWdlLzIwMDYvcmVsYXRpb25zaGlwcyI+CjxSZWxhdGlvbnNoaXAgSWQ9InJJZDEiIFR5cGU9Imh0dHA6Ly9zY2hlbWFzLm9wZW54bWxmb3JtYXRzLm9yZy9vZmZpY2VEb2N1bWVudC8yMDA2L3JlbGF0aW9uc2hpcHMvb2ZmaWNlRG9jdW1lbnQiIFRhcmdldD0ieGwvd29ya2Jvb2sueG1sIi8+CjwvUmVsYXRpb25zaGlwcz5QSwMEFAAAAAAAORCBXQMald4nAQAAJwEAAA8AAAB4bC93b3JrYm9vay54bWw8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+Cjx3b3JrYm9vayB4bWxucz0iaHR0cDovL3NjaGVtYXMub3BlbnhtbGZvcm1hdHMub3JnL3NwcmVhZHNoZWV0bWwvMjAwNi9tYWluIiB4bWxuczpyPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvb2ZmaWNlRG9jdW1lbnQvMjAwNi9yZWxhdGlvbnNoaXBzIj4KPHNoZWV0cz48c2hlZXQgbmFtZT0i2KfZhNmF2KjZiti52KfYqiIgc2hlZXRJZD0iMSIgcjppZD0icklkMSIvPjwvc2hlZXRzPjwvd29ya2Jvb2s+UEsDBBQAAAAAADkQgV0v048puQEAALkBAAAaAAAAeGwvX3JlbHMvd29ya2Jvb2sueG1sLnJlbHM8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+CjxSZWxhdGlvbnNoaXBzIHhtbG5zPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvcGFja2FnZS8yMDA2L3JlbGF0aW9uc2hpcHMiPgo8UmVsYXRpb25zaGlwIElkPSJySWQxIiBUeXBlPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvb2ZmaWNlRG9jdW1lbnQvMjAwNi9yZWxhdGlvbnNoaXBzL3dvcmtzaGVldCIgVGFyZ2V0PSJ3b3Jrc2hlZXRzL3NoZWV0MS54bWwiLz4KPFJlbGF0aW9uc2hpcCBJZD0icklkMiIgVHlwZT0iaHR0cDovL3NjaGVtYXMub3BlbnhtbGZvcm1hdHMub3JnL29mZmljZURvY3VtZW50LzIwMDYvcmVsYXRpb25zaGlwcy9zaGFyZWRTdHJpbmdzIiBUYXJnZXQ9InNoYXJlZFN0cmluZ3MueG1sIi8+CjwvUmVsYXRpb25zaGlwcz5QSwMEFAAAAAAAORCBXXkLQD46AQAAOgEAABgAAAB4bC93b3Jrc2hlZXRzL3NoZWV0MS54bWw8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCIgc3RhbmRhbG9uZT0ieWVzIj8+Cjx3b3Jrc2hlZXQgeG1sbnM9Imh0dHA6Ly9zY2hlbWFzLm9wZW54bWxmb3JtYXRzLm9yZy9zcHJlYWRzaGVldG1sLzIwMDYvbWFpbiI+PHNoZWV0RGF0YT4KPHJvdyByPSIxIj48YyByPSJBMSIgdD0icyI+PHY+MDwvdj48L2M+PGMgcj0iQjEiIHQ9InMiPjx2PjE8L3Y+PC9jPjwvcm93Pgo8cm93IHI9IjIiPjxjIHI9IkEyIiB0PSJzIj48dj4yPC92PjwvYz48YyByPSJCMiI+PHY+NTQwMDwvdj48L2M+PC9yb3c+Cjwvc2hlZXREYXRhPjwvd29ya3NoZWV0PlBLAwQUAAAAAAA5EIFdeYsUChYBAAAWAQAAFAAAAHhsL3NoYXJlZFN0cmluZ3MueG1sPD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiIHN0YW5kYWxvbmU9InllcyI/Pgo8c3N0IHhtbG5zPSJodHRwOi8vc2NoZW1hcy5vcGVueG1sZm9ybWF0cy5vcmcvc3ByZWFkc2hlZXRtbC8yMDA2L21haW4iIGNvdW50PSIzIiB1bmlxdWVDb3VudD0iMyI+CjxzaT48dD7Zgdin2KrZiNix2Kkg2KfZhNmF2LTYqtix2YrYp9iqPC90Pjwvc2k+PHNpPjx0Pkludm9pY2UgdG90YWwgNTQwMDwvdD48L3NpPjxzaT48dD7Yp9mE2LbYsdmK2KjYqSDZodmk2ao8L3Q+PC9zaT48L3NzdD5QSwECFAMUAAAAAAA5EIFdCzLKALwCAAC8AgAAEwAAAAAAAAAAAAAAgAEAAAAAW0NvbnRlbnRfVHlwZXNdLnhtbFBLAQIUAxQAAAAAADkQgV1+b8CFKgEAACoBAAALAAAAAAAAAAAAAACAAe0CAABfcmVscy8ucmVsc1BLAQIUAxQAAAAAADkQgV0DGpXeJwEAACcBAAAPAAAAAAAAAAAAAACAAUAEAAB4bC93b3JrYm9vay54bWxQSwECFAMUAAAAAAA5EIFdL9OPKbkBAAC5AQAAGgAAAAAAAAAAAAAAgAGUBQAAeGwvX3JlbHMvd29ya2Jvb2sueG1sLnJlbHNQSwECFAMUAAAAAAA5EIFdeQtAPjoBAAA6AQAAGAAAAAAAAAAAAAAAgAGFBwAAeGwvd29ya3NoZWV0cy9zaGVldDEueG1sUEsBAhQDFAAAAAAAORCBXXmLFAoWAQAAFgEAABQAAAAAAAAAAAAAAIAB9QgAAHhsL3NoYXJlZFN0cmluZ3MueG1sUEsFBgAAAAAGAAYAhwEAAD0KAAAAAA==' },
+  pdf: { name: 'contract.pdf', b64: 'JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA2MTIgNzkyXSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA1IDAgUiA+PiA+PiAvQ29udGVudHMgNCAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCA2MyA+PgpzdHJlYW0KQlQgL0YxIDI0IFRmIDcyIDcyMCBUZCAoQW5udWFsIE1haW50ZW5hbmNlIENvbnRyYWN0IDIwMjYpIFRqIEVUCmVuZHN0cmVhbQplbmRvYmoKNSAwIG9iago8PCAvVHlwZSAvRm9udCAvU3VidHlwZSAvVHlwZTEgL0Jhc2VGb250IC9IZWx2ZXRpY2EgPj4KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU4IDAwMDAwIG4gCjAwMDAwMDAxMTUgMDAwMDAgbiAKMDAwMDAwMDI0MSAwMDAwMCBuIAowMDAwMDAwMzU0IDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNiAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKNDI0CiUlRU9G' }
+};
+
+test('Rich extraction extras: full-validity fixtures, OCR flag, garbage refused and never indexed', () => {
+  // native-rich-extract.test.js owns the format matrix; this adds adversarial and flag checks.
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-rich-e2e-'));
+  try {
+    const data = makeLibrary(base, [{ id: 'a', name: 'x', versions: [] }]);
+    const root = path.join(base, 'مستندات');
+    fs.mkdirSync(root);
+    for (const f of Object.values(FIXTURES)) fs.writeFileSync(path.join(root, f.name), Buffer.from(f.b64, 'base64'));
+    fs.writeFileSync(path.join(root, 'fake.docx'), 'this is not a zip archive at all');
+    fs.writeFileSync(path.join(root, 'fake.pdf'), '%%PDF-1.4 but garbage body');
+    ok('native-scan', '--data-dir', data, '--root', root);
+    // A text-layer PDF is extracted without asking for OCR.
+    const pdf = ok('native-extract', '--data-dir', data, '--path', path.join(root, FIXTURES.pdf.name));
+    assert.equal(pdf.source, 'native-pdf');
+    assert.equal(pdf.needsOcr, false);
+    assert.ok(pdf.text.includes('Annual Maintenance Contract 2026'));
+    // Garbage with a plausible extension is refused cleanly, never crashes.
+    fail('native-extract', '--data-dir', data, '--path', path.join(root, 'fake.docx'));
+    fail('native-extract', '--data-dir', data, '--path', path.join(root, 'fake.pdf'));
+    // Full-validity DOCX: Arabic-Indic digits in the document match an ASCII query through folding.
+    ok('native-extract', '--data-dir', data, '--path', path.join(root, FIXTURES.docx.name));
+    const hits = ok('native-text-search', '--data-dir', data, '--query', 'الموازنة 2026').hits;
+    assert.ok(hits.some((h) => h.path.endsWith(FIXTURES.docx.name)), 'Arabic-Indic digits matched by ASCII query');
+    // Refused garbage never lands in the search index.
+    assert.equal(ok('native-text-search', '--data-dir', data, '--query', 'garbage zip').hits.length, 0);
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('Content-version lifecycle: scan merge and extraction bump revisions once, rescans stay stable', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-lifecycle-'));
+  try {
+    const root = path.join(base, 'docs');
+    fs.mkdirSync(root);
+    const f = path.join(root, 'عقد.txt');
+    fs.writeFileSync(f, 'عقد صيانة سنوي');
+    const data = makeLibrary(base, [{ id: 'a', name: 'عقد.txt', path: f, versions: [{ n: 1, sha256: 'orig' }] }]);
+    let doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 0);
+    // First scan merges live metadata and bumps the revision exactly once.
+    ok('native-scan', '--data-dir', data, '--root', root);
+    doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 1, 'scan merge bumps revision once');
+    assert.equal(doc.document.size, fs.statSync(f).size);
+    // Unchanged rescans never bump again.
+    ok('native-scan', '--data-dir', data, '--root', root);
+    doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 1, 'unchanged rescan does not bump');
+    // An mtime change conservatively bumps the revision (content may have changed) but adds no content version.
+    const t = new Date();
+    fs.utimesSync(f, t, t);
+    ok('native-scan', '--data-dir', data, '--root', root);
+    doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 2, 'mtime change bumps revision conservatively');
+    assert.equal(doc.document.versions.length, 1, 'no content version for an mtime-only change');
+    // Extraction stores a native content version and bumps again.
+    ok('native-extract', '--data-dir', data, '--path', f);
+    doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 3, 'extraction bumps revision');
+    const versions = doc.document.versions;
+    assert.equal(versions.length, 2);
+    assert.equal(versions[1].nativeStored, true);
+    // A user edit stacks on the current revision; a stale one conflicts.
+    const p = path.join(base, 'p.json');
+    fs.writeFileSync(p, JSON.stringify({ notes: 'reviewed' }));
+    assert.equal(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', '2', '--patch-file', p).status !== 0, true, 'stale revision refused');
+    assert.equal(run('native-edit', '--data-dir', data, '--id', 'a', '--revision', '3', '--patch-file', p).status, 0);
+    doc = ok('native-get', '--data-dir', data, '--id', 'a');
+    assert.equal(doc.revision, 4);
+    assert.equal(doc.document.notes, 'reviewed');
+    // History records the user edit; lifecycle bumps do not add history rows.
+    const hist = ok('native-history', '--data-dir', data, '--id', 'a').history;
+    assert.ok(hist.length >= 1, 'edit recorded');
+    assert.equal(hist[0].after.notes, 'reviewed');
+  } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
