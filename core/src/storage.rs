@@ -662,6 +662,11 @@ impl Storage {
         if terms.is_empty(){return Ok(json!({"hits":[],"source":"native-fts5"}));}
         let mut stmt=self.conn.prepare("SELECT key,path,snippet(text_search,2,'[',']','...',24),bm25(text_search) FROM text_search WHERE text_search MATCH ?1 ORDER BY bm25(text_search) LIMIT ?2")?;
         let rows=stmt.query_map(params![terms.join(" AND "),limit.clamp(1,200) as u64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+        let rows:Vec<_>=rows.into_iter().map(|(key,path,snippet,rank)|{
+            // The index holds normalized text; show the document's own words.
+            let original=self.conn.query_row("SELECT json FROM extracted WHERE key=?1",[&key],|r|r.get::<_,String>(0)).ok().and_then(|j|serde_json::from_str::<Value>(&j).ok()).and_then(|v|v["text"].as_str().map(str::to_string));
+            let snippet=original.and_then(|t|crate::norm::snippet(&t,query)).unwrap_or(snippet);
+            (key,path,snippet,rank)}).collect();
         Ok(json!({"hits":rows.into_iter().map(|(key,path,snippet,rank)|json!({"key":key,"path":path,"snippet":snippet,"rank":rank})).collect::<Vec<_>>(),"source":"native-fts5"}))
     }
     pub fn export_version(&self,id:&str,n:u64,file:&Path)->R<Value>{

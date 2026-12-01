@@ -22,6 +22,7 @@ test('GET /api/docs?q= finds words inside extracted text, with a snippet, Arabic
     fs.writeFileSync(path.join(root, 'two.txt'), 'Acme invoice for services.');
     fs.writeFileSync(path.join(root, 'three.txt'), 'Nothing relevant here at all.');
     fs.writeFileSync(path.join(root, 'عربي.txt'), 'تقرير سنوي عن الكهرباء');
+    fs.writeFileSync(path.join(root, 'mixed.txt'), 'وقعت الشركة العقد مع Globex Holdings في يناير.');
     run('native-scan', '--data-dir', data, '--root', root);
     for (const f of fs.readdirSync(root)) run('native-extract', '--data-dir', data, '--path', path.join(root, f));
     const token = crypto.randomBytes(32).toString('hex');
@@ -36,7 +37,7 @@ test('GET /api/docs?q= finds words inside extracted text, with a snippet, Arabic
     const get = async (q) => (await fetch(url + '/api/docs?' + q, { headers })).json();
     const hit = await get('q=Acme');
     assert.equal(hit.total, 2, JSON.stringify(hit));
-    assert.ok(hit.docs.every((d) => /\[Acme\]/i.test(d.snippet)), 'each hit carries a snippet');
+    assert.ok(hit.docs.every((d) => /\[Acme\]/.test(d.snippet)), 'each hit carries a snippet');
     assert.equal((await get('q=Acme&limit=1')).docs.length, 1);
     assert.equal((await get('q=Acme&limit=1')).total, 2, 'paging keeps the full total');
     assert.equal((await get('q=Acme&limit=1&offset=1')).docs.length, 1);
@@ -44,7 +45,13 @@ test('GET /api/docs?q= finds words inside extracted text, with a snippet, Arabic
     assert.equal((await get('q=nonexistentword')).total, 0);
     assert.equal((await get('q=' + encodeURIComponent('تَقْرِير'))).total, 1, 'Arabic folding');
     assert.equal((await get('q=Acme&folder=nowhere')).total, 0, 'filters still apply');
-    assert.equal((await get('')).total, 4);
+    assert.equal((await get('')).total, 5);
+    const mixed = await get('q=' + encodeURIComponent('الشركه globex'));
+    assert.equal(mixed.total, 1);
+    assert.match(mixed.docs[0].snippet, /\[الشركة\]/, 'Arabic keeps its taa marbuta');
+    assert.match(mixed.docs[0].snippet, /\[Globex\] Holdings/, 'English keeps its case');
+    const ts = await (await fetch(url + '/api/text-search?q=globex', { headers })).json();
+    assert.match(ts.hits[0].snippet, /\[Globex\]/);
   } finally {
     if (child) { child.kill(); await new Promise((r) => (child.exitCode !== null ? r() : child.once('exit', r))); }
     fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
