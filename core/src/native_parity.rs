@@ -473,14 +473,22 @@ impl Parity {
     /// Documents whose extracted text matches every word of the query: path -> snippet. Literal words only,
     /// Arabic-folded like the index. An empty map when there is no text index yet.
     pub fn text_hits(&self, query: &str) -> std::collections::HashMap<String, String> {
-        let terms: Vec<String> = crate::norm::normalize(query).split_whitespace().take(32).map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect();
+        // Every word matches as a prefix, so search-as-you-type works ("كهرب" finds "الكهرباء"). A word that
+        // does not start with the Arabic article also matches the same word with "ال" in front.
+        let quote = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+        let terms: Vec<String> = crate::norm::normalize(query).split_whitespace().take(32).map(|t| {
+            if t.starts_with("\u{0627}\u{0644}") || t.chars().count() < 2 { format!("{}*", quote(t)) }
+            else { format!("({}* OR {}*)", quote(t), quote(&format!("\u{0627}\u{0644}{t}"))) }
+        }).collect();
         let mut out = std::collections::HashMap::new();
         if terms.is_empty() { return out; }
         let Ok(mut stmt) = self.conn.prepare("SELECT path, snippet(text_search,2,'[',']','...',24), key FROM text_search WHERE text_search MATCH ?1 ORDER BY bm25(text_search) LIMIT 5000") else { return out };
         if let Ok(rows) = stmt.query_map([terms.join(" AND ")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
             let rows: Vec<_> = rows.flatten().collect();
-            for (path, fallback, key) in rows {
-                // The index holds normalized text; show the document's own words.
+            for (rank, (path, fallback, key)) in rows.into_iter().enumerate() {
+                // The index holds normalized text; show the document's own words. Only the best 200 hits
+                // pay for re-reading the full text; the rest keep the index snippet.
+                if rank >= 200 { out.entry(path).or_insert(fallback); continue; }
                 let original = self.conn.query_row("SELECT json FROM extracted WHERE key=?1", [&key], |r| r.get::<_, String>(0)).ok()
                     .and_then(|j| serde_json::from_str::<Value>(&j).ok()).and_then(|v| v["text"].as_str().map(str::to_string));
                 let snip = original.and_then(|t| crate::norm::snippet(&t, query)).unwrap_or(fallback);
