@@ -50,6 +50,8 @@ pub fn handle(parity: &mut Parity, method: &str, path: &str, query: &[(String, S
             match parity.patch_settings(&patch, revision) { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) }
         }
         ("GET", ["api", "registries"]) => match parity.registries() { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) },
+        // One kind on its own, the way the UI's registry screens ask for it.
+        ("GET", ["api", "registries", kind]) => match parity.registry_rows(kind) { Ok(v) => reply(200, json!({"entries": v})), Err(e) => refused(&e.to_string()) },
         ("POST", ["api", "registries", kind]) => {
             let parsed = match body() { Ok(v) => v, Err(e) => return refused(&e) };
             let name = parsed["name"].as_str().unwrap_or("");

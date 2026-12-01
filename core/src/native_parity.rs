@@ -250,7 +250,7 @@ impl Parity {
     }
 
     // ---------- registries ----------
-    fn registry_rows(&self, kind: &str) -> R<Vec<Value>> {
+    pub fn registry_rows(&self, kind: &str) -> R<Vec<Value>> {
         let mut stmt = self.conn.prepare("SELECT json FROM parity_registries WHERE kind = ?1 ORDER BY rowid")?;
         let rows = stmt.query_map([kind], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows.into_iter().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())

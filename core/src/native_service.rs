@@ -11,6 +11,13 @@ fn is_file_action(path:&str)->bool{
         Some("rename")|Some("move")|Some("trash")|Some("restore")|Some("reveal"))
 }
 
+/// Split `/api/docs/<id>` and `/api/docs/<id>/<sub...>` into the id and the sub-route.
+fn doc_route(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/api/docs/")?;
+    let (id, sub) = match rest.split_once('/') { Some((a, b)) => (a, b), None => (rest, "") };
+    if id.is_empty() { None } else { Some((id.to_string(), sub.to_string())) }
+}
+
 fn is_parity_path(path:&str)->bool{
     matches!(path,"/api/settings"|"/api/registries"|"/api/fields"|"/api/views"|"/api/rules"|"/api/rules/test"|"/api/rules/plan"|"/api/schema"|"/api/folders"|"/api/stats"|"/api/export.csv"|"/api/docs")
         || path.starts_with("/api/registries/")||path.starts_with("/api/fields/")||path.starts_with("/api/views/")||path.starts_with("/api/rules/")
@@ -281,6 +288,18 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }
+        // The bulk bar: one patch across the selected ids.
+        else if path == "/api/docs/bulk" && req.method()==&Method::Post {
+            event="doc-bulk";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_docs::bulk(&mut lib, p, &serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
         else if path.starts_with("/api/docs/") && req.method()==&Method::Post && is_file_action(&path) {
             event="file-action";
             if !allow_write {(403,json!({"error":"write access disabled"}))}
@@ -317,6 +336,43 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                     None=>(503,json!({"error":"settings store unavailable"}))
                 }
             } }
+        }
+        // One document, its edits, versions and history.
+        else if let Some((doc_id, sub)) = doc_route(&path) {
+            if sub.is_empty() && req.method()==&Method::Get {
+                event="doc-get";
+                crate::native_docs::get(&lib, &doc_id)
+            } else if sub.is_empty() && req.method()==&Method::Patch {
+                event="doc-edit";
+                if !allow_write {(403,json!({"error":"write access disabled"}))}
+                else { match read_bounded(&mut req,1024*1024) {
+                    None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                    Some(bytes) => match parity.as_mut() {
+                        Some(p) => crate::native_docs::patch(&mut lib, p, &doc_id, &serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                        None => (503,json!({"error":"parity store unavailable"}))
+                    }
+                } }
+            } else if sub == "versions" && req.method()==&Method::Get {
+                event="doc-versions";
+                crate::native_docs::versions(&lib, &doc_id)
+            } else if sub == "history" && req.method()==&Method::Get {
+                event="doc-history";
+                crate::native_docs::history(&lib, &doc_id)
+            } else if sub.starts_with("versions/") && sub.ends_with("/restore") && req.method()==&Method::Post {
+                event="version-restore";
+                crate::native_docs::version_restore()
+            } else if sub.starts_with("versions/") && sub.ends_with("/file") && req.method()==&Method::Get {
+                let n:u64=sub.trim_start_matches("versions/").trim_end_matches("/file").trim_matches('/').parse().unwrap_or(0);
+                let (status,bytes,mime)=crate::native_docs::version_file(&lib,&doc_id,n);
+                let response=Response::from_data(bytes).with_status_code(StatusCode(status))
+                    .with_header(Header::from_bytes("Content-Type".as_bytes(),mime.as_bytes()).unwrap())
+                    .with_header(Header::from_bytes("Cache-Control","no-store").unwrap());
+                let _=req.respond(response);
+                if let Err(e)=lib.log("version-file",status){eprintln!("Operational logging unavailable: {e}");}
+                continue;
+            } else {
+                (405,json!({"error":"method unavailable"}))
+            }
         }
         else if is_parity_path(&path) {
             event="parity";
