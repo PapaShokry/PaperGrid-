@@ -101,7 +101,7 @@ test('Native settings, registries, fields, views, rules and file actions work on
     assert.equal(plan.changed, 1);
     assert.equal(plan.items[0].id, 'a');
     assert.equal(plan.items[0].patch.docType, 'Invoice');
-    assert.deepEqual(plan.items[0].patch.addTags, ['bills', '2026']);
+    assert.deepEqual(plan.items[0].patch.tags, ['Utilities', 'bills', '2026'], 'the plan carries the merged tag list the edit path stores');
     assert.equal(plan.items[0].revision, 0);
     assert.match(plan.items[0].patch.expiryDate, /^2026-03-02T00:00:00\.000Z$/);
     const arabic = ok('parity-rule-test', '--data-dir', data, '--body-file', json('r3', {

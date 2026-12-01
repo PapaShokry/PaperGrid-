@@ -240,7 +240,10 @@ pub fn plan(doc: &Value, rule: &Value) -> Value {
     }
     if !add.is_empty() {
         notes.push(format!("tags: +{}", add.join(", +")));
-        patch.insert("addTags".into(), json!(add));
+        // The metadata edit path stores the whole tag list, so the plan carries the merged one.
+        let mut merged: Vec<Value> = doc["tags"].as_array().cloned().unwrap_or_default();
+        for name in &add { merged.push(json!(name)); }
+        patch.insert("tags".into(), Value::Array(merged));
     }
     let expiry = a["expiryDays"].as_i64().unwrap_or(0);
     if expiry > 0 && doc["expiryDate"].is_null() {
@@ -335,7 +338,7 @@ mod tests {
         let p = plan(&doc(), &r);
         assert_eq!(p["patch"]["correspondent"], json!("شركة الكهرباء"));
         assert_eq!(p["patch"]["docType"], json!("Invoice"));
-        assert_eq!(p["patch"]["addTags"], json!(["utilities"]));
+        assert_eq!(p["patch"]["tags"], json!(["utilities"]));
         assert_eq!(p["patch"]["expiryDate"], json!("2026-03-02T00:00:00.000Z"));
         let mut labelled = doc();
         labelled["docType"] = json!("Receipt");
