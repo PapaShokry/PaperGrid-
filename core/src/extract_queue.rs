@@ -39,11 +39,27 @@ fn child_exe() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok().filter(|e| e.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with("pgcore")).unwrap_or(false))
 }
 
+type Prepared = std::sync::mpsc::Receiver<Result<crate::storage::PreparedExtraction, String>>;
+
 struct OnDemand {
     req: tiny_http::Request,
     id: String,
-    path: String,
-    rx: std::sync::mpsc::Receiver<Result<serde_json::Value, String>>,
+    rx: Prepared,
+}
+
+/// Looks the file up on the loop, then reads and parses it on a worker thread. PDF and Office files
+/// are parsed in a `pgcore extract-rich` child killed after `secs` (when running as pgcore).
+fn spawn_prepare(lib: &crate::storage::Storage, path: &str, secs: u64) -> Result<Prepared, String> {
+    let found = lib.find_inventory(Path::new(path)).map_err(|e| e.to_string())?;
+    let child = child_exe().map(|e| (e, secs));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("extract-prepare".into()).spawn(move || {
+        crate::rich_extract::use_child_on_this_thread(child);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::storage::Storage::prepare_extraction(found).map_err(|e| e.to_string())))
+            .unwrap_or_else(|_| Err("the extractor failed on this file".to_string()));
+        let _ = tx.send(r);
+    }).map_err(|e| e.to_string())?;
+    Ok(rx)
 }
 
 fn on_demand_reply(lib: &crate::storage::Storage, id: &str, outcome: Result<(), String>) -> (u16, serde_json::Value) {
@@ -111,7 +127,7 @@ pub struct Pending {
     /// User-requested extractions of PDF/Office files: the HTTP request waits here while the child
     /// parses, so the loop stays free; the reply goes out when the result is committed.
     on_demand: Vec<OnDemand>,
-    inflight: Option<(Item, std::sync::mpsc::Receiver<Result<serde_json::Value, String>>)>,
+    inflight: Option<(Item, Prepared)>,
 }
 
 impl Pending {
@@ -146,9 +162,10 @@ impl Pending {
         }
     }
 
-    /// Advance extraction by at most one small step per loop pass. Plain text is read and committed
-    /// directly. PDF and Office files are parsed in a killable child process on a helper thread; the
-    /// loop only commits the finished result, so a bad file never blocks HTTP, the UI or the watcher.
+    /// Advance extraction by at most one small step per loop pass. The loop finds the inventory row,
+    /// a worker thread reads and parses the file (PDF and Office in a killable child process) through
+    /// `Storage::prepare_extraction`, and the loop only runs the short `commit_extraction` transaction.
+    /// A bad file therefore never blocks HTTP, the UI or the watcher.
     pub fn step(&mut self, lib: &mut crate::storage::Storage) {
         let mut i = 0;
         while i < self.on_demand.len() {
@@ -159,27 +176,14 @@ impl Pending {
             };
             let Some(result) = done else { i += 1; continue };
             let job = self.on_demand.remove(i);
-            let outcome = match result {
-                Ok(value) => {
-                    crate::rich_extract::set_prepared(&job.path, value);
-                    let o = lib.extract(Path::new(&job.path)).map(|_| ()).map_err(|e| e.to_string());
-                    crate::rich_extract::clear_prepared();
-                    o
-                }
-                Err(e) => Err(e),
-            };
+            let outcome = result.and_then(|p| lib.commit_extraction(p).map(|_| ()).map_err(|e| e.to_string()));
             let (code, body) = on_demand_reply(lib, &job.id, outcome);
             let _ = job.req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(tiny_http::StatusCode(code))
                 .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap()));
         }
         if let Some((item, rx)) = self.inflight.take() {
             match rx.try_recv() {
-                Ok(Ok(value)) => {
-                    crate::rich_extract::set_prepared(&item.path, value);
-                    let outcome = lib.extract(Path::new(&item.path));
-                    crate::rich_extract::clear_prepared();
-                    self.finish(lib, item, outcome.map(|_| ()));
-                }
+                Ok(Ok(prepared)) => { let outcome = lib.commit_extraction(prepared).map(|_| ()); self.finish(lib, item, outcome); }
                 Ok(Err(e)) => self.finish(lib, item, Err(e.into())),
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.inflight = Some((item, rx)),
                 Err(_) => self.finish(lib, item, Err("extraction helper stopped".into())),
@@ -191,39 +195,25 @@ impl Pending {
         }
         let Some(item) = self.queue.pop_front() else { return };
         self.queued.remove(&item.path);
-        let ext = Path::new(&item.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        let exe = std::env::current_exe().ok().filter(|e| e.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with("pgcore")).unwrap_or(false));
-        if let (true, Some(exe)) = (crate::rich_extract::supported(&ext), exe) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (path, secs) = (item.path.clone(), auto_wait_secs());
-            let spawned = std::thread::Builder::new().name("extract-child".into()).spawn(move || { let _ = tx.send(crate::rich_extract::extract_in_child(&exe, &path, secs).map_err(|e| e.to_string())); });
-            match spawned {
-                Ok(_) => self.inflight = Some((item, rx)),
-                Err(e) => self.finish(lib, item, Err(e.into())),
-            }
-            return;
+        match spawn_prepare(lib, &item.path, auto_wait_secs()) {
+            Ok(rx) => self.inflight = Some((item, rx)),
+            Err(e) => self.finish(lib, item, Err(e.into())),
         }
-        let outcome = lib.extract(Path::new(&item.path));
-        self.finish(lib, item, outcome.map(|_| ()));
     }
 
-    /// True when a user-requested extraction of this file should run in a killable child (PDF/Office,
+    /// True when a user-requested extraction of this file should be held off the loop (PDF/Office,
     /// running as pgcore, room in the on-demand list). Everything else is extracted inline.
     pub fn can_defer(&self, path: &str) -> bool {
         let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         crate::rich_extract::supported(&ext) && self.on_demand.len() < 8 && child_exe().is_some()
     }
 
-    /// Hands the request to a child (90 s limit) and keeps it until the result is committed.
-    pub fn defer_on_demand(&mut self, req: tiny_http::Request, id: &str, path: &str) {
-        let Some(exe) = child_exe() else { let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"extraction unavailable\"}").with_status_code(tiny_http::StatusCode(503))); return };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let p = path.to_string();
-        if std::thread::Builder::new().name("extract-child".into()).spawn(move || { let _ = tx.send(crate::rich_extract::extract_in_child(&exe, &p, 90).map_err(|e| e.to_string())); }).is_err() {
-            let _ = req.respond(tiny_http::Response::from_string("{\"error\":\"extraction unavailable\"}").with_status_code(tiny_http::StatusCode(503)));
-            return;
+    /// Prepares on a worker (90 s child limit) and keeps the HTTP request until the loop commits it.
+    pub fn defer_on_demand(&mut self, req: tiny_http::Request, lib: &crate::storage::Storage, id: &str, path: &str) {
+        match spawn_prepare(lib, path, 90) {
+            Ok(rx) => self.on_demand.push(OnDemand { req, id: id.to_string(), rx }),
+            Err(e) => { let _ = req.respond(tiny_http::Response::from_string(serde_json::json!({"ok":false,"error":e}).to_string()).with_status_code(tiny_http::StatusCode(422))); }
         }
-        self.on_demand.push(OnDemand { req, id: id.to_string(), path: path.to_string(), rx });
     }
 
     fn finish(&mut self, lib: &mut crate::storage::Storage, item: Item, outcome: Result<(), Box<dyn std::error::Error>>) {
@@ -278,6 +268,16 @@ mod tests {
         d["document"]["textSource"].as_str().unwrap_or("").to_string()
     }
 
+    /// Steps until the queue is empty and nothing is in flight (bounded).
+    fn drain(q: &mut Pending, lib: &mut Storage) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while (!q.queue.is_empty() || q.inflight.is_some()) && Instant::now() < deadline {
+            q.last = None;
+            q.step(lib);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn scanned_text_files_are_extracted_one_at_a_time_and_become_searchable() {
         let (dir, root, legacy) = library("basic");
@@ -292,13 +292,10 @@ mod tests {
         q.kick(&dir, scan["files"].as_u64().unwrap());
         assert_eq!(q.queue.len(), 2);
         q.step(&mut lib);
-        assert_eq!(q.queue.len(), 1, "one file per step");
-        let left = q.queue.front().unwrap().path.clone();
-        q.step(&mut lib);
-        assert_eq!(q.queue.len(), 1, "steps are throttled");
-        q.last = None;
-        q.step(&mut lib);
-        assert!(q.queue.is_empty(), "{left} extracted on the next pass");
+        assert_eq!(q.queue.len(), 1, "one file is taken per step");
+        assert!(q.inflight.is_some(), "its parse runs on a worker, off the loop");
+        drain(&mut q, &mut lib);
+        assert!(q.queue.is_empty() && q.inflight.is_none(), "both files extracted");
         assert_eq!(text_source(&lib, "meter.txt"), "native-text");
         assert_eq!(text_source(&lib, "warranty.txt"), "native-text");
         let hits = lib.text_search("الكهرباء", 10).unwrap();
@@ -325,10 +322,7 @@ mod tests {
         q.kick(&dir, scan["files"].as_u64().unwrap());
         assert_eq!(q.queue.len(), 2);
         for _ in 0..MAX_ATTEMPTS {
-            q.last = None;
-            q.step(&mut lib);
-            q.last = None;
-            q.step(&mut lib);
+            drain(&mut q, &mut lib);
             assert!(q.queue.is_empty());
             q.kick(&dir, scan["files"].as_u64().unwrap());
         }

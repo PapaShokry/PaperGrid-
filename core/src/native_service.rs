@@ -323,7 +323,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let id=path["/api/docs/".len()..].split('/').next().unwrap_or("").to_string();
             let target=lib.document(&id).ok().map(|c|c["document"].clone()).filter(|d|d["missing"]!=true&&d["trashed"]!=true).and_then(|d|d["path"].as_str().map(str::to_string));
             if let Some(p)=target.filter(|p|extractq.can_defer(p)) {
-                extractq.defer_on_demand(req,&id,&p);
+                extractq.defer_on_demand(req,&lib,&id,&p);
                 let _=lib.log("doc-extract",200);
                 continue;
             }
