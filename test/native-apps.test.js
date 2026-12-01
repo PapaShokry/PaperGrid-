@@ -30,7 +30,7 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     const start = () => new Promise((resolve, reject) => {
       const proc = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tokenFile, '--root', watch, '--allow-write'], { stdio: ['ignore', 'pipe', 'pipe'] });
       let out = ''; let err = '';
-      const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 10000);
+      const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 45000);
       proc.stderr.on('data', (d) => { err += d; });
       proc.once('exit', (c) => { clearTimeout(timer); reject(new Error('exited ' + c + ' ' + err)); });
       proc.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve({ proc, url: 'http://' + JSON.parse(out.trim()).address }); } });

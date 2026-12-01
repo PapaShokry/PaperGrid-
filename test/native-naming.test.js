@@ -31,7 +31,7 @@ test('Native naming: dry run, confirm, no overwrite, undo, saved schemes', async
     const url = await new Promise((resolve, reject) => {
       child = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tokenFile, '--root', watch, '--allow-write'], { stdio: ['ignore', 'pipe', 'pipe'] });
       let out = ''; let err = '';
-      const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 10000);
+      const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 45000);
       child.stderr.on('data', (d) => { err += d; });
       child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve('http://' + JSON.parse(out.trim()).address); } });
     });

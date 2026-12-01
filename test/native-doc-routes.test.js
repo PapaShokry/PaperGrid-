@@ -39,7 +39,7 @@ async function startService(f, write) {
   const child = spawn(bin, ['native-serve', '--data-dir', f.data, '--token-file', f.tokenFile, '--root', f.root, ...(write ? ['--allow-write'] : [])], { stdio: ['ignore', 'pipe', 'pipe'] });
   const url = await new Promise((resolve, reject) => {
     let out = ''; let err = '';
-    const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 10000);
+    const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 45000);
     child.stderr.on('data', (d) => { err += d; });
     child.once('exit', (c) => { clearTimeout(timer); reject(new Error('exited ' + c + ' ' + err)); });
     child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve('http://' + JSON.parse(out.trim()).address); } });

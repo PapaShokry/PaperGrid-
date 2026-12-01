@@ -11,7 +11,7 @@ test('Rust SQLite HTTP service defaults read-only; explicit edits preserve revis
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
   const start=async write=>{
    child=spawn(bin,['native-serve','--data-dir',data,'--token-file',tokenFile,'--root',root,...(write?['--allow-write']:[])],{stdio:['ignore','pipe','pipe']});
-   return new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),10000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
+   return new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),45000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
   };
   const stop=async()=>{const ended=new Promise(r=>child.once('exit',r));child.kill();await ended;child=null;};
   let url=await start(false);

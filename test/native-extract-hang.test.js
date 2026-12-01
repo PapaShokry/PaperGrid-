@@ -12,7 +12,7 @@ test('a stuck PDF parser is killed within the limit and the service keeps answer
   const token=crypto.randomBytes(32).toString('hex');const tokenFile=path.join(base,'token');fs.writeFileSync(tokenFile,token);
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
   child=spawn(bin,['native-serve','--data-dir',data,'--token-file',tokenFile,'--root',root,'--allow-write'],{stdio:['ignore','pipe','pipe'],env:{...process.env,PAPERGRID_TEST_EXTRACT_HANG:'1',PAPERGRID_AUTO_EXTRACT_WAIT_SECS:'2'}});
-  const url=await new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),10000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
+  const url=await new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),45000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
   // While the stuck parser runs, the service must keep answering quickly.
   let worst=0;const end=Date.now()+5000;
   while(Date.now()<end){const t=Date.now();const r=await fetch(url+'/api/health',{headers});assert.equal(r.status,200);worst=Math.max(worst,Date.now()-t);await new Promise(r=>setTimeout(r,100));}

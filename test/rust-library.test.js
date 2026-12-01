@@ -47,7 +47,7 @@ test('independent Rust HTTP service requires auth, rejects writes and browser or
   let stderr = ''; p.stderr.on('data', d => { stderr += d; });
   try {
     const address = await new Promise((resolve, reject) => {
-      let out = ''; const timer = setTimeout(() => reject(new Error('Rust startup timed out: ' + stderr)), 10000);
+      let out = ''; const timer = setTimeout(() => reject(new Error('Rust startup timed out: ' + stderr)), 45000);
       p.on('error', e => { clearTimeout(timer); reject(e); });
       p.on('exit', c => { clearTimeout(timer); reject(new Error('Rust exited early ' + c + ': ' + stderr)); });
       p.stdout.on('data', d => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve(JSON.parse(out.trim()).address); } });

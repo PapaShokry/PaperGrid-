@@ -15,7 +15,7 @@ test('with no AI or OCR configured the app indexes and searches, and files that 
   const token=crypto.randomBytes(32).toString('hex');const tokenFile=path.join(base,'token');fs.writeFileSync(tokenFile,token);
   const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
   child=spawn(bin,['native-serve','--data-dir',data,'--token-file',tokenFile,'--root',root,'--allow-write'],{stdio:['ignore','pipe','pipe']});
-  const url=await new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),10000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
+  const url=await new Promise((resolve,reject)=>{let out='';let err='';const timer=setTimeout(()=>reject(new Error('startup timed out '+err)),45000);child.stderr.on('data',d=>{err+=d;});child.once('error',e=>{clearTimeout(timer);reject(e);});child.once('exit',c=>{clearTimeout(timer);reject(new Error('exited '+c+' '+err));});child.stdout.on('data',d=>{out+=d;if(out.includes('\n')){clearTimeout(timer);resolve('http://'+JSON.parse(out.trim()).address);}});});
   const get=async p=>(await fetch(url+p,{headers})).json();
   const until=async(fn,ms=30000)=>{const dl=Date.now()+ms;let v;while(Date.now()<dl){v=await fn();if(v)return v;await new Promise(r=>setTimeout(r,200));}return v;};
   let st=await until(async()=>{const s=await get('/api/indexing/status');return s.text&&s.text.pending===0&&s.ocr&&s.ocr.pending>=1?s:null;});

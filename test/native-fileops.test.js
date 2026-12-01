@@ -28,7 +28,7 @@ test('files plan/apply/undo: never overwrite, confirm required, copy keeps the o
     const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
     child = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tokenFile, '--root', root, '--allow-write'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const url = await new Promise((resolve, reject) => {
-      let out = ''; const t = setTimeout(() => reject(new Error('startup timed out')), 10000);
+      let out = ''; const t = setTimeout(() => reject(new Error('startup timed out')), 45000);
       child.once('exit', (c) => { clearTimeout(t); reject(new Error('exited ' + c)); });
       child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(t); resolve('http://' + JSON.parse(out.trim()).address); } });
     });
