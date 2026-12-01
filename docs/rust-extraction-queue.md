@@ -9,7 +9,11 @@ CLI: `pgcore extract-rich --file PATH`.
 
 ## Model queue (`core/src/model_queue.rs`)
 One worker, one job at a time, for OCR, summaries and embeddings. Jobs are in `<data-dir>/model-queue.db` with its own exclusive lock; crashed `running` jobs return to `queued`. Transient failures (network, 429, 5xx) retry with 5 s, 20 s, 80 s backoff up to 4 attempts; other failures stop as `failed` until retried. `dedupe` keys stop duplicate jobs.
+Key sources are restricted: `apiKeyEnv` must be `PAPERGRID_*` or end in `_API_KEY`/`_KEY`; `apiKeyFile` must be a regular file under 4 KB holding one token. Config writes must stay behind allow_write.
 Providers: `ollama`, `openai` (any OpenAI-compatible endpoint), `gemini`. Config JSON: `{"ocr":"id","summary":"id","embedding":"id","providers":[{"id","kind","baseUrl","model","apiKeyEnv"|"apiKeyFile","timeoutSecs"}]}`. Keys are read from the named env var or file, sent only in headers, never stored, logged or returned. Non-local providers must be https. Redirects are not followed.
 OCR input: `{"path": image or scanned PDF}` (PNG/JPEG/WebP up to 20 MiB). Summary/embedding input: `{"text": ...}`.
 CLI: `queue-enqueue --data-dir D --kind K --input-file F [--doc KEY] [--dedupe KEY]`, `queue-run --data-dir D --providers F [--forever]`, `queue-status`, `queue-job --id N`, `queue-retry`.
 Tested against local mock servers for each provider API shape, not against real Gemini/OpenAI/Ollama services or a real Arabic page.
+
+## Library wiring (`core/src/model_apply.rs`)
+`enqueue_for_document` pins each job to the document's current `sha256` (dedupe key `kind:id:sha`, so unchanged content is never redone). `apply_done` applies finished jobs only through `Storage::apply_model_result`; results for changed documents are refused (`apply_error`) and never written. CLI: `queue-enqueue-doc --data-dir D --id ID --kind K [--text-file F]`, `queue-pump --data-dir D --providers F` (the library must not be owned by another process). Service loops call `pump_once`.

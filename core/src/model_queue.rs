@@ -39,9 +39,20 @@ pub fn load_provider(config: &Value, job_kind: &str) -> R<Provider> {
     let base = p["baseUrl"].as_str().unwrap_or(default_base).trim_end_matches('/').to_string();
     if !(base.starts_with("https://") || (base.starts_with("http://") && is_loopback(&base))) { return Err(err("provider URL must be https, or http on this computer only")); }
     let model = p["model"].as_str().filter(|m| !m.is_empty()).ok_or_else(|| err("provider model missing"))?.to_string();
-    let key = if let Some(env) = p["apiKeyEnv"].as_str() { std::env::var(env).ok().filter(|k| !k.trim().is_empty()) }
-        else if let Some(f) = p["apiKeyFile"].as_str() { fs::read_to_string(f).ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) }
-        else { None };
+    // Keys may only come from a dedicated key variable or a small single-line file, so a config can never be
+    // pointed at arbitrary environment values or arbitrary local files and sent to a remote host.
+    let key = if let Some(env) = p["apiKeyEnv"].as_str() {
+        let ok_name = env.len() <= 64 && env.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && (env.starts_with("PAPERGRID_") || env.ends_with("_API_KEY") || env.ends_with("_KEY") && env != "SSH_AUTH_KEY");
+        if !ok_name { return Err(err("apiKeyEnv must be PAPERGRID_* or end in _API_KEY or _KEY")); }
+        std::env::var(env).ok().filter(|k| !k.trim().is_empty())
+    } else if let Some(f) = p["apiKeyFile"].as_str() {
+        let md = fs::symlink_metadata(f).map_err(|_| err("API key file not readable"))?;
+        if !md.is_file() || md.len() > 4096 { return Err(err("API key file must be a regular file under 4 KB")); }
+        let raw = fs::read_to_string(f).map_err(|_| err("API key file not readable"))?;
+        let t = raw.trim().to_string();
+        if t.is_empty() || t.contains(char::is_whitespace) { return Err(err("API key file must hold a single-token key")); }
+        Some(t)
+    } else { None };
     if kind != "ollama" && key.is_none() { return Err(err("API key not available (set the key environment variable or key file)")); }
     Ok(Provider { id: want.to_string(), kind: kind.to_string(), base_url: base, model, key, timeout: p["timeoutSecs"].as_u64().unwrap_or(180).clamp(5, 900) })
 }
@@ -363,13 +374,13 @@ mod tests {
     }
     fn tmp(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("pgq-{}-{}-{}", name, std::process::id(), now_ms())); fs::create_dir_all(&d).unwrap(); d }
     fn cfg(base: &str, kind: &str) -> Value {
-        json!({"ocr": "p", "summary": "p", "embedding": "p", "providers": [{"id": "p", "kind": kind, "baseUrl": base, "model": "m1", "apiKeyEnv": "PG_TEST_KEY", "timeoutSecs": 10}]})
+        json!({"ocr": "p", "summary": "p", "embedding": "p", "providers": [{"id": "p", "kind": kind, "baseUrl": base, "model": "m1", "apiKeyEnv": "PAPERGRID_TEST_KEY", "timeoutSecs": 10}]})
     }
     fn png() -> Vec<u8> { let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]; v.extend_from_slice(&[0u8; 32]); v }
 
     #[test]
     fn all_three_providers_ocr_summary_embedding() {
-        std::env::set_var("PG_TEST_KEY", "secret-key-123");
+        std::env::set_var("PAPERGRID_TEST_KEY", "secret-key-123");
         let dir = tmp("all");
         let img = dir.join("scan.png"); fs::write(&img, png()).unwrap();
         for (kind, ocr_text, emb_dims) in [("ollama", "نص مستخرج", 3usize), ("openai", "openai text", 2), ("gemini", "gemini text", 4)] {
@@ -433,7 +444,7 @@ mod tests {
         let dir = tmp("perm");
         let q = Queue::open(&dir).unwrap();
         let id = q.enqueue("ocr", None, None, &json!({"path": dir.join("missing.png").to_str().unwrap()}), 0).unwrap();
-        std::env::set_var("PG_TEST_KEY", "secret-key-123");
+        std::env::set_var("PAPERGRID_TEST_KEY", "secret-key-123");
         q.run_next(&cfg("http://127.0.0.1:9", "ollama")).unwrap();
         let j = q.job(id).unwrap().unwrap();
         assert_eq!(j["status"], "failed"); assert_eq!(j["attempts"], 1);
@@ -442,8 +453,15 @@ mod tests {
         assert!(load_provider(&cfg("http://example.com", "openai"), "ocr").is_err());
         assert!(load_provider(&cfg("https://example.com/v1", "openai"), "ocr").is_ok());
         assert!(load_provider(&cfg("http://localhost:11434", "ollama"), "ocr").is_ok());
-        let mut missing = cfg("https://example.com", "openai"); missing["providers"][0]["apiKeyEnv"] = json!("PG_NO_SUCH_KEY_ENV");
+        let mut missing = cfg("https://example.com", "openai"); missing["providers"][0]["apiKeyEnv"] = json!("PAPERGRID_NO_SUCH_KEY");
         assert!(load_provider(&missing, "ocr").is_err());
+        let mut sneaky = cfg("https://example.com", "openai"); sneaky["providers"][0]["apiKeyEnv"] = json!("HOME");
+        assert!(load_provider(&sneaky, "ocr").is_err(), "arbitrary env vars are not allowed as keys");
+        let mut passwd = cfg("https://example.com", "openai"); passwd["providers"][0].as_object_mut().unwrap().remove("apiKeyEnv"); passwd["providers"][0]["apiKeyFile"] = json!("/etc/passwd");
+        assert!(load_provider(&passwd, "ocr").is_err(), "multi-token files are not keys");
+        let kf = dir.join("k.txt"); fs::write(&kf, "abc123\n").unwrap();
+        let mut good = passwd.clone(); good["providers"][0]["apiKeyFile"] = json!(kf.to_str().unwrap());
+        assert_eq!(load_provider(&good, "ocr").unwrap().key.as_deref(), Some("abc123"));
         assert!(q.enqueue("shell", None, None, &json!({}), 0).is_err());
     }
 
@@ -451,7 +469,7 @@ mod tests {
     fn rejects_non_image_and_oversize_inputs() {
         let dir = tmp("img");
         let bad = dir.join("a.png"); fs::write(&bad, b"not an image").unwrap();
-        let p = load_provider(&{ std::env::set_var("PG_TEST_KEY", "secret-key-123"); cfg("http://127.0.0.1:9", "ollama") }, "ocr").unwrap();
+        let p = load_provider(&{ std::env::set_var("PAPERGRID_TEST_KEY", "secret-key-123"); cfg("http://127.0.0.1:9", "ollama") }, "ocr").unwrap();
         assert!(build_generate(&p, "x", None, Some(&fs::read(&bad).unwrap())).is_err());
     }
 }
