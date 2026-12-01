@@ -10,7 +10,7 @@ const bridge = require('../src/core-bridge');
 const bin = bridge.binaryPath();
 // the Rust unit tests run here too, so CI on Windows covers them
 test('rust core unit tests pass', { skip: require('child_process').spawnSync('cargo', ['--version'], { shell: process.platform === 'win32' }).status !== 0 && 'cargo missing' }, () => {
-  const r = require('child_process').spawnSync('cargo', ['test', '--release'], { cwd: path.join(__dirname, '..', 'core'), encoding: 'utf8', shell: process.platform === 'win32' });
+  const r = require('child_process').spawnSync('cargo', ['test', '--release'], { cwd: path.join(__dirname, '..', 'core'), encoding: 'utf8', shell: process.platform === 'win32', timeout: 600000 });
   assert.strictEqual(r.status, 0, r.stdout + r.stderr);
 });
 
