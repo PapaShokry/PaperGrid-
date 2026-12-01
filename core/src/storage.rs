@@ -1,6 +1,6 @@
 //! Phase 2: isolated SQLite storage. Never overwrite or migrate a working legacy library in place.
 use fs2::FileExt;
-use rusqlite::{params, Connection, DatabaseName};
+use rusqlite::{params, Connection, DatabaseName, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
@@ -119,6 +119,9 @@ pub fn path_key_lexical(path:&Path)->String {
     if cfg!(windows){raw.to_lowercase()}else{raw}
 }
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+/// A parsed file waiting to be committed. Holds no database handle.
+pub struct PreparedExtraction { key: String, inventory: Value, extracted: Value, source_bytes: Vec<u8> }
+
 pub struct Storage { conn: Connection, _lock: File, dir: PathBuf }
 impl Storage {
     pub fn open(dir: &Path, create: bool) -> R<Self> {
@@ -532,7 +535,8 @@ impl Storage {
         tx.commit()?;
         Ok(json!({"engine":"rust","files":files.len(),"added":added,"updated":updated,"unchanged":unchanged,"missing":missing,"sourceFilesOpened":0}))
     }
-    pub fn extract(&mut self, path: &Path) -> R<Value> {
+    /// Looks the file up in the current inventory. Cheap read; holds the connection only for the query.
+    pub fn find_inventory(&self, path: &Path) -> R<(String,Value)> {
         let mut stmt=self.conn.prepare("SELECT key,json FROM inventory WHERE missing=0")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
         drop(stmt);
@@ -546,11 +550,29 @@ impl Storage {
             } else { p==canonical };
             if same {Some((key,value))}else{None}
         }).ok_or("file is not present in current inventory")?;
+        Ok(found)
+    }
+    /// Reads and parses the file. Touches no database, so it can run on any thread while the
+    /// service keeps its connection free. Hand the result to `commit_extraction`.
+    pub fn prepare_extraction(found: (String,Value)) -> R<PreparedExtraction> {
+        let path=PathBuf::from(found.1["path"].as_str().ok_or("inventory path missing")?);
         let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_lowercase();
         let extracted=if crate::rich_extract::supported(&ext){crate::rich_extract::extract(&found.1)?}else{crate::native_extract::extract(&found.1)?};
         let (source_bytes,_,_,_)=crate::native_extract::read_guarded(&found.1,&|_|true,crate::rich_extract::MAX_FILE)?;
         if digest(&source_bytes)!=extracted["sha256"].as_str().unwrap_or(""){return Err(error("source changed before version commit"));}
+        Ok(PreparedExtraction{key:found.0,inventory:found.1,extracted,source_bytes})
+    }
+    /// Writes a prepared extraction in one transaction. Refuses if the inventory row changed or went
+    /// missing since `find_inventory`, so a result for an old version of the file is never stored.
+    pub fn commit_extraction(&mut self, prepared: PreparedExtraction) -> R<Value> {
+        let PreparedExtraction{key,inventory,extracted,source_bytes}=prepared;
+        let found=(key,inventory);
         let tx=self.conn.transaction()?;
+        let current:Option<(String,bool)>=tx.query_row("SELECT json,missing FROM inventory WHERE key=?1",[&found.0],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match current{
+            Some((raw,false)) if serde_json::from_str::<Value>(&raw).ok().as_ref()==Some(&found.1) => {}
+            _ => return Err(error("file changed during extraction")),
+        }
         let doc_key=path_key(Path::new(found.1["path"].as_str().ok_or("inventory path missing")?));
         let (id,raw,rev):(String,String,u64)=tx.query_row("SELECT id,json,revision FROM live_documents WHERE path_key=?1",[&doc_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let mut doc:Value=serde_json::from_str(&raw)?;
@@ -571,6 +593,12 @@ impl Storage {
         tx.execute("INSERT INTO text_search(key,path,text) VALUES (?1,?2,?3)",params![found.0,found.1["path"].as_str(),crate::norm::normalize(extracted["text"].as_str().unwrap_or(""))])?;
         tx.commit()?;
         Ok(extracted)
+    }
+    /// Finds, parses and commits in one call (the old single-step behavior).
+    pub fn extract(&mut self, path: &Path) -> R<Value> {
+        let found=self.find_inventory(path)?;
+        let prepared=Self::prepare_extraction(found)?;
+        self.commit_extraction(prepared)
     }
     pub fn apply_model_result(&mut self,id:&str,kind:&str,result:&Value,expected_sha:&str)->R<Value>{
         let current=self.document(id)?;let mut doc=current["document"].clone();
@@ -964,6 +992,23 @@ mod library_ops_tests {
         assert!(store.document(&id).is_err(),"the left file's record is gone");
         assert_eq!(store.inventory_list().unwrap()["total"],serde_json::json!(0));
         assert_eq!(store.status().unwrap()["documents"],serde_json::json!(0));
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prepare_runs_off_the_connection_and_commit_refuses_a_changed_file() {
+        let (base,root,mut store,_id)=seeded_library();
+        let found=store.find_inventory(&root.join("invoice.txt")).unwrap();
+        // Parsing needs no database handle, so it can run on another thread.
+        let prepared=std::thread::spawn(move||Storage::prepare_extraction(found).map_err(|e|e.to_string())).join().unwrap().unwrap();
+        let out=store.commit_extraction(prepared).unwrap();
+        assert!(out["text"].as_str().unwrap().contains("invoice"));
+        assert_eq!(store.text_search("invoice",10).unwrap()["hits"].as_array().unwrap().len(),1);
+        // A result prepared for an older version of the file is refused.
+        let found=store.find_inventory(&root.join("invoice.txt")).unwrap();
+        let mut stale=Storage::prepare_extraction(found).unwrap();
+        stale.inventory["mtime"]=serde_json::json!(1);
+        assert!(store.commit_extraction(stale).is_err());
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 
