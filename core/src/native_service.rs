@@ -189,6 +189,9 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         if reject_window.elapsed()>=std::time::Duration::from_secs(60){rejected=0;reject_window=std::time::Instant::now();}
         let mut content_type="application/json; charset=utf-8".to_string();
         let mut text_body:Option<String>=None;
+        let mut bytes_body:Option<Vec<u8>>=None;
+        let mut disposition:Option<String>=None;
+        let method_label=req.method().as_str().to_string();
         let mut event=match path.as_str(){"/api/health"=>"health","/api/status"=>"status","/api/docs"=>"documents","/api/doc"=>"document","/api/history"=>"history","/api/inventory"=>"inventory","/api/watch"=>"watch","/api/text-search"=>"text-search","/mcp"=>"mcp",_=>"unknown-route"};
         let authorized=crate::library::constant_eq(auth.as_bytes(),expected.as_bytes());
         // The event stream takes over the connection, so it is answered before the request/response
@@ -293,6 +296,28 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }
+        else if crate::native_ops::is_ops_path(&path) {
+            event="parity";
+            let method=method_label.clone();
+            let payload=if method=="GET"{Some(Vec::new())}else{read_bounded(&mut req,crate::native_ops::body_limit(&path))};
+            if !allow_write && method!="GET" && path!="/api/debug/client-error" {(403,json!({"error":"write access disabled"}))}
+            else { match payload {
+                None=>(413,json!({"error":"request body is too large or has no known size"})),
+                Some(bytes)=>match parity.as_mut() {
+                    Some(p)=>{
+                        let port=server.server_addr().to_ip().map(|a|a.port()).unwrap_or(0);
+                        let mut ctx=crate::native_ops::Ctx{lib:&mut lib,parity:p,roots:&roots,port};
+                        let (code,out)=crate::native_ops::handle(&mut ctx,&method,&path,&params,&bytes);
+                        match out {
+                            crate::native_ops::Out::Json(v)=>(code,v),
+                            crate::native_ops::Out::Text(ct,t)=>{content_type=ct;text_body=Some(t);(code,Value::Null)},
+                            crate::native_ops::Out::Bytes(ct,b,d)=>{content_type=ct;bytes_body=Some(b);disposition=d;(code,Value::Null)}
+                        }
+                    },
+                    None=>(503,json!({"error":"settings store unavailable"}))
+                }
+            } }
+        }
         else if is_parity_path(&path) {
             event="parity";
             let method=req.method().as_str().to_string();
@@ -357,11 +382,18 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }else{event="method-rejected";(405,json!({"error":"method unavailable"}))};
-        let payload=text_body.unwrap_or_else(||body.to_string());
-        let response=Response::from_string(payload).with_status_code(StatusCode(code))
+        let mut response=match bytes_body{
+            Some(b)=>Response::from_data(b).with_status_code(StatusCode(code)),
+            None=>Response::from_string(text_body.unwrap_or_else(||body.to_string())).with_status_code(StatusCode(code)),
+        }
             .with_header(Header::from_bytes("Content-Type".as_bytes(),content_type.as_bytes()).unwrap())
             .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())
             .with_header(Header::from_bytes("X-Content-Type-Options","nosniff").unwrap());
+        if let Some(d)=disposition{if let Ok(h)=Header::from_bytes("Content-Disposition".as_bytes(),d.as_bytes()){response=response.with_header(h);}}
+        if method_label!="GET" && path.starts_with("/api/") && !path.starts_with("/api/debug/") {
+            let masked:String=path.split('/').map(|seg| if seg.starts_with("doc_")||seg.starts_with("root_")||seg.starts_with("tag_")||seg.starts_with("view_")||seg.starts_with("rule_"){"*"}else{seg}).collect::<Vec<_>>().join("/");
+            crate::native_ops::applog(lib.dir(),"audit","action",&format!("{} {} -> {}",method_label,masked,code),None);
+        }
         let _=req.respond(response);
         if let Err(e)=lib.log(event,code){eprintln!("Operational logging unavailable: {e}");}
     }

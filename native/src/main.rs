@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod assets;
 mod migrate;
+mod pick;
 mod service;
 #[cfg(windows)]
 mod gui;

@@ -19,6 +19,8 @@ lopdf = { version = "0.34", default-features = false }
 ureq = "2"
 encoding_rs = "0.8"
 base64 = "0.22"
+flate2 = "1"
+getrandom = "0.2"
 regex = "1"
 
 [profile.release]

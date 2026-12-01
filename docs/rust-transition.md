@@ -122,3 +122,13 @@ File actions: `POST /api/docs/<id>/rename|move|trash|restore|reveal` act on the 
 Query and export: `GET /api/docs` pages the document query (with `docs` and `documents` keys), `GET /api/folders` lists folder paths, `GET /api/stats` reports counts, and `GET /api/export.csv` writes CSV with a byte order mark and formula-injection escaping.
 
 Not yet served natively: the AI, OCR, reminder, webhook, chart, backup, duplicate and version routes, plus the file watcher's own `/api/watch` control beyond the current status route. Those still belong to the Node engine. Filter matching also diverges deliberately in one place: the native engine implements `startswith` and returns no match for an unknown operator, where the Node engine has no `startswith` and treats an unknown operator as a match.
+
+## Operations routes (native_ops.rs)
+
+Mounted in `native_service.rs`: `/api/backup/{download,local,local/list,restore,restore-local}`, `/api/agent/{status,config,token,log}`, `/api/debug/{log,diagnostics,client-error}`, and `/api/pick-folder` (answered by the native window, which opens the Windows folder dialog; the bare service returns `{path:null,unsupported:true}`).
+
+Backups are the Node `papergrid-backup` v2 gzip JSON: settings (secrets never included), schema, registries, rules and document metadata. Restore merges: settings key by key (never host, port, Drive, API tokens or secrets), missing fields/views/rules/labels, and document metadata only where the current value is empty, through revision-checked edits. Original files, stored version bytes and transcripts are not in a backup.
+
+Not available yet, by design and reported honestly: Google Drive backup and `/api/drive/auth-url` return 501 (the OAuth callback needs an unauthenticated loopback route, which the service does not have); the remote MCP listener (settings are saved, `listening` is false with an explanation); agent-token MCP at `/api/agent/mcp` (agents use the stdio program shown in Agent access). The UI-only guard on agent routes is not enforced because the window proxy always sends the service token.
+
+The debug log is `logs/papergrid.log` in the library folder: JSON lines, rotated at 5 MB with 3 older files, secret-looking keys hidden, mutating requests audited by masked path only.

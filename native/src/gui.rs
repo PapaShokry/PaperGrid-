@@ -26,7 +26,10 @@ pub fn run(svc: Service, root: &Path) -> ! {
             let s3 = s2.clone();
             std::thread::spawn(move || {
                 let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
-                let resp = if target.starts_with("/api/") || target == "/mcp" {
+                let resp = if target == "/api/pick-folder" && req.method() == "POST" {
+                    let path = crate::pick::pick_folder();
+                    reply(200, "application/json", serde_json_path(path).into_bytes())
+                } else if target.starts_with("/api/") || target == "/mcp" {
                     let ct = req.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
                     let r = { let g = s3.lock().unwrap(); g.forward(req.method().as_str(), &target, ct.as_deref(), req.body()) };
                     match r { Ok(r) => reply(r.status, &r.content_type, r.body), Err(e) => reply(502, "application/json", format!("{{\"error\":{:?}}}", e).into_bytes()) }
@@ -46,4 +49,8 @@ pub fn run(svc: Service, root: &Path) -> ! {
             *control_flow = ControlFlow::Exit;
         }
     })
+}
+
+fn serde_json_path(path: Option<String>) -> String {
+    match path { Some(p) => serde_json::json!({ "path": p }).to_string(), None => serde_json::json!({ "path": null }).to_string() }
 }
