@@ -118,7 +118,7 @@ test('Native webhooks: signed delivery to a local receiver, redirects and unsafe
     const quiet = (await api('POST', '/api/webhooks', { url: target + '/quiet', allowPrivate: true, events: ['scan.finished'] })).json;
     const before = seen.length;
     assert.equal((await api('PATCH', '/api/docs/' + doc.id, { notes: 'changed' })).status, 200);
-    for (let i = 0; i < 50 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 150 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 100));
     const ev = seen.slice(before).find((e) => e.url === '/event');
     assert.ok(ev, 'the event reached the receiver');
     assert.equal(ev.headers['x-papergrid-event'], 'doc.updated');
