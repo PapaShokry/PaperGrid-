@@ -205,6 +205,8 @@ impl Queue {
               input TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,
               priority INTEGER NOT NULL DEFAULT 0, not_before INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS jobs_pick ON jobs(status, priority DESC, id);")?;
+        // Migration: results are applied to the library by the owner of storage, exactly once.
+        for ddl in ["ALTER TABLE jobs ADD COLUMN applied INTEGER NOT NULL DEFAULT 0", "ALTER TABLE jobs ADD COLUMN apply_error TEXT"] { let _ = conn.execute(ddl, []); }
         // Crash recovery: anything left running goes back to the queue (the attempt already counted).
         conn.execute("UPDATE jobs SET status='queued', updated=?1 WHERE status='running'", params![now_ms()])?;
         Ok(Queue { conn, _lock: lock })
@@ -236,6 +238,20 @@ impl Queue {
             Ok(json!({"id": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "docKey": r.get::<_, Option<String>>(2)?, "status": r.get::<_, String>(3)?, "attempts": r.get::<_, i64>(4)?,
                 "result": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "error": r.get::<_, Option<String>>(6)?, "created": r.get::<_, i64>(7)?, "updated": r.get::<_, i64>(8)?}))
         }).optional()?)
+    }
+
+    /// Finished jobs whose result has not been applied to the library yet: (id, kind, doc_key, input, result).
+    pub fn unapplied_done(&self) -> R<Vec<(i64, String, String, Value, Value)>> {
+        let mut st = self.conn.prepare("SELECT id,kind,doc_key,input,result FROM jobs WHERE status='done' AND applied=0 AND doc_key IS NOT NULL ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let mut out = Vec::new();
+        for r in rows { let (id, k, d, i, res) = r?; out.push((id, k, d, serde_json::from_str(&i).unwrap_or(Value::Null), serde_json::from_str(&res).unwrap_or(Value::Null))); }
+        Ok(out)
+    }
+    /// Marks a result as handled. `error` is set when the library refused it (for example, the document changed).
+    pub fn mark_applied(&self, id: i64, error: Option<&str>) -> R<()> {
+        self.conn.execute("UPDATE jobs SET applied=1, apply_error=?2, updated=?3 WHERE id=?1", params![id, error, now_ms()])?;
+        Ok(())
     }
 
     /// Re-queue failed jobs (user pressed retry).
@@ -291,6 +307,17 @@ pub fn run_cli(args: &[String]) -> R<Value> {
         }
         "queue-status" => q.status(),
         "queue-job" => Ok(q.job(arg("--id").and_then(|i| i.parse().ok()).ok_or("--id required")?)?.unwrap_or(Value::Null)),
+        "queue-enqueue-doc" => {
+            let st = crate::storage::Storage::open(&dir, false)?;
+            let text = match arg("--text-file") { Some(f) => Some(fs::read_to_string(f)?), None => None };
+            let id = crate::model_apply::enqueue_for_document(&q, &st, &arg("--id").ok_or("--id required")?, &arg("--kind").ok_or("--kind required")?, text.as_deref())?;
+            Ok(json!({"id": id}))
+        }
+        "queue-pump" => {
+            let cfg: Value = serde_json::from_str(&fs::read_to_string(arg("--providers").ok_or("--providers required")?)?)?;
+            let mut st = crate::storage::Storage::open(&dir, false)?;
+            crate::model_apply::pump_until_idle(&q, &mut st, &cfg)
+        }
         "queue-retry" => Ok(json!({"requeued": q.retry_failed()?})),
         "queue-run" => {
             let cfg: Value = serde_json::from_str(&fs::read_to_string(arg("--providers").ok_or("--providers required")?)?)?;

@@ -29,3 +29,31 @@ test('model queue CLI runs OCR, summary and embedding jobs one at a time against
   assert.deepEqual(ok('queue-job','--data-dir',data,'--id',String(c)).result.vector,[1,2,3]);
  }finally{server.close();fs.rmSync(base,{recursive:true,force:true});}
 });
+
+const okAsync=(...args)=>new Promise(res=>{const p=spawn(bin,args);let o='',e='';p.stdout.on('data',d=>o+=d);p.stderr.on('data',d=>e+=d);p.on('close',code=>{assert.equal(code,0,e);res(JSON.parse(o));});});
+test('queue results are applied to the native library through Storage and refused after the document changes',async()=>{
+ const base=fs.mkdtempSync(path.join(os.tmpdir(),'pg-queue-apply-'));
+ const server=http.createServer((req,res)=>{let b='';req.on('data',d=>b+=d);req.on('end',()=>{res.setHeader('Content-Type','application/json');
+  res.end(req.url==='/api/embed'?JSON.stringify({embeddings:[[0.25,0.5]]}):JSON.stringify({message:{content:'ملخص التقرير'}}));});});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ try{
+  const root=path.join(base,'files');fs.mkdirSync(root);const a=path.join(root,'تقرير.txt');fs.writeFileSync(a,'النص الأول');
+  const legacy=path.join(base,'legacy');fs.mkdirSync(legacy);fs.writeFileSync(path.join(legacy,'db.json'),JSON.stringify({version:1,documents:[{id:'doc-1',path:a,name:'تقرير.txt',versions:[{n:1,sha256:'old'}]}]}));
+  const data=path.join(base,'native');ok('native-import','--source',legacy,'--output',data);
+  ok('native-scan','--data-dir',data,'--root',root);ok('native-extract','--data-dir',data,'--path',a);
+  const cfg=path.join(base,'p.json');fs.writeFileSync(cfg,JSON.stringify({summary:'o',embedding:'o',providers:[{id:'o',kind:'ollama',baseUrl:`http://127.0.0.1:${server.address().port}`,model:'m'}]}));
+  const txt=path.join(base,'t.txt');fs.writeFileSync(txt,'النص الأول');
+  const s1=ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','summary','--text-file',txt).id;
+  assert.equal(ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','summary','--text-file',txt).id,s1,'same content, same job');
+  ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','embedding','--text-file',txt);
+  // the document changes after the jobs were queued: results must be refused, not applied to new content
+  fs.writeFileSync(a,'نص مختلف تماما');ok('native-scan','--data-dir',data,'--root',root);ok('native-extract','--data-dir',data,'--path',a);
+  const st=await okAsync('queue-pump','--data-dir',data,'--providers',cfg);assert.equal(st.done,2);
+  const doc=ok('native-get','--data-dir',data,'--id','doc-1').document;
+  assert.equal(doc.summary,undefined,'stale summary must not be applied');
+  // fresh jobs for the new content apply
+  ok('queue-enqueue-doc','--data-dir',data,'--id','doc-1','--kind','summary','--text-file',txt);
+  await okAsync('queue-pump','--data-dir',data,'--providers',cfg);
+  assert.equal(ok('native-get','--data-dir',data,'--id','doc-1').document.summary,'ملخص التقرير');
+ }finally{server.close();fs.rmSync(base,{recursive:true,force:true});}
+});

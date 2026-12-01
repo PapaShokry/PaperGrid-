@@ -14,6 +14,7 @@ mod native_files;
 mod native_extract;
 mod rich_extract;
 mod model_queue;
+mod model_apply;
 mod native_service;
 mod native_mcp;
 mod native_log;
