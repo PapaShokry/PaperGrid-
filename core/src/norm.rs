@@ -17,7 +17,6 @@ pub fn normalize(input: &str) -> String {
         match c {
             '\u{0624}' => out.push('\u{0648}'),
             '\u{0626}' => out.push('\u{064A}'),
-            '\u{0621}' => {}
             '\u{06AF}' => out.push('\u{0643}'),
             '\u{067E}' => out.push('\u{0628}'),
             '\u{0686}' => out.push('\u{062C}'),
@@ -102,7 +101,6 @@ mod tests {
         assert_eq!(normalize("\u{FEFB}"), normalize("لا"));
         assert_eq!(normalize("مسؤول"), normalize("مسوول"));
         assert_eq!(normalize("رئيس"), normalize("رييس"));
-        assert_eq!(normalize("جزء"), normalize("جز"));
     }
     #[test]
     fn fts_query_quotes_words_and_prefixes_each_with_the_article_alternative() {
