@@ -145,6 +145,7 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS extracted (key TEXT PRIMARY KEY, json TEXT NOT NULL);
             CREATE VIRTUAL TABLE IF NOT EXISTS text_search USING fts5(key UNINDEXED, path UNINDEXED, text);
             CREATE TABLE IF NOT EXISTS inventory (key TEXT PRIMARY KEY, json TEXT NOT NULL, missing INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS inventory_path ON inventory(json_extract(json,'$.path'));
             CREATE TABLE IF NOT EXISTS edits (id TEXT PRIMARY KEY, json TEXT NOT NULL, revision INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS edit_history (seq INTEGER PRIMARY KEY, id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL, at TEXT NOT NULL);")?;
         Ok(Self { conn, _lock: lock, dir: dir.canonicalize()? })
@@ -537,6 +538,12 @@ impl Storage {
     }
     /// Looks the file up in the current inventory. Cheap read; holds the connection only for the query.
     pub fn find_inventory(&self, path: &Path) -> R<(String,Value)> {
+        // Fast path: exact stored path through the expression index. Falls back to the full scan
+        // for differently spelled paths (case or \\?\ prefix on Windows).
+        if let Some(ps)=path.to_str() {
+            let hit=self.conn.query_row("SELECT key,json FROM inventory WHERE missing=0 AND json_extract(json,'$.path')=?1 LIMIT 1",[ps],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+            if let Some((key,raw))=hit { if let Ok(v)=serde_json::from_str::<Value>(&raw) { return Ok((key,v)); } }
+        }
         let mut stmt=self.conn.prepare("SELECT key,json FROM inventory WHERE missing=0")?;
         let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
         drop(stmt);
