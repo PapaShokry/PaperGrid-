@@ -22,7 +22,9 @@ test('Rust inventory deduplicates overlapping roots, catches changes and deletio
     fs.writeFileSync(a,'longer changed bytes');fs.unlinkSync(b);fs.writeFileSync(path.join(sub,'new.txt'),'new');
     const changed=ok(...args);assert.equal(changed.files,2);assert.equal(changed.updated,1);assert.equal(changed.added,1);assert.equal(changed.missing,1);
     const before=ok('native-inventory','--data-dir',data);
-    assert.equal(before.total,3);assert.equal(before.files.filter(f=>f.missing).length,1);
+    // total counts what is on disk now, missing counts the rows kept for deleted files, and the
+    // file list carries all three rows so the UI can still show the deleted one.
+    assert.equal(before.total,2);assert.equal(before.missing,1);assert.equal(before.files.length,3);assert.equal(before.files.filter(f=>f.missing).length,1);
     assert.notEqual(run(...args,'--root',path.join(base,'nonexistent')).status,0);
     assert.deepEqual(ok('native-inventory','--data-dir',data),before);
     const backup=path.join(base,'backup');ok('native-backup','--data-dir',data,'--backup',backup);
