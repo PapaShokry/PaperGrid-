@@ -29,7 +29,8 @@ test('Rust UI: tree, cut/paste with confirm, undo, drag-drop with clash handling
     await page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))");
     assert.ok(await page.eval("document.activeElement.dataset.folder !== ''"), 'ArrowDown moves to the next folder');
 
-    const rowOf = (name) => "Array.from(document.querySelectorAll('#tablewrap tbody tr[data-id]')).find((r) => r.querySelector('.doc-name .name').textContent === '" + name + "')";
+    // Several files share a name (b.txt also lives in the clash folder), so pick the one at the top of the watched folder.
+    const rowOf = (name) => "Array.from(document.querySelectorAll('#tablewrap tbody tr[data-id]')).find((r) => r.querySelector('.doc-name .name').textContent === '" + name + "' && !/[\\\\/]/.test(String((state.docs.find((d) => d.id === r.dataset.id) || {}).relPath || '').replace(/^[\\\\/]+/, '').replace(name, '')))";
     const select = async (name) => { await page.eval(rowOf(name) + ".querySelector('.row-check').click()"); };
     await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 6", 25000);
 
