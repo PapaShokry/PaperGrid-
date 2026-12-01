@@ -117,7 +117,9 @@ test('FTS queries are literal: operators, quotes, column selectors and huge inpu
     const r = run('native-text-search', '--data-dir', data, '--query', many);
     assert.equal(r.status, 0, '64-term query: ' + r.stderr);
     // A 100 KB query string must not crash the process.
-    const huge = run('native-text-search', '--data-dir', data, '--query', 'x'.repeat(100 * 1024));
+    const queryFile = path.join(base, 'large-query.txt');
+    fs.writeFileSync(queryFile, 'x'.repeat(100 * 1024));
+    const huge = run('native-text-search', '--data-dir', data, '--query-file', queryFile);
     assert.equal(huge.status, 0, 'huge query: ' + huge.stderr);
     assert.deepEqual(JSON.parse(huge.stdout).hits, []);
   } finally { fs.rmSync(base, { recursive: true, force: true }); }

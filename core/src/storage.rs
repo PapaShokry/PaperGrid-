@@ -8,7 +8,8 @@ use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, time::Duration};
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 fn error(s: &str) -> Box<dyn std::error::Error> { std::io::Error::other(s).into() }
 fn path_key(path:&Path)->String {
-    let raw=path.to_string_lossy().replace('\\',"/");
+    let resolved=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
+    let raw=resolved.to_string_lossy().replace('\\',"/");
     let raw=raw.trim_start_matches("//?/");
     if cfg!(windows){raw.to_lowercase()}else{raw.to_string()}
 }
@@ -399,7 +400,8 @@ pub fn run(args: &[String]) -> R<Value> {
             Storage::open(&arg("--data-dir")?,false)?.export_version(id,n,&arg("--output")?)
         },
         "native-text-search" => {
-            let query=args.iter().position(|a|a=="--query").and_then(|i|args.get(i+1)).ok_or("--query required")?;
+            let from_file=if args.iter().any(|a|a=="--query-file"){Some(fs::read_to_string(arg("--query-file")?)?)}else{None};
+            let query=from_file.as_deref().or_else(||args.iter().position(|a|a=="--query").and_then(|i|args.get(i+1)).map(String::as_str)).ok_or("--query or --query-file required")?;
             Storage::open(&arg("--data-dir")?,false)?.text_search(query,50)
         },
         "native-extract" => Storage::open(&arg("--data-dir")?,false)?.extract(&arg("--path")?),

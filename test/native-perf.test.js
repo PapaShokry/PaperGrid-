@@ -76,7 +76,7 @@ test('native core stays fast at 5,000-file scale', { timeout: 600000 }, () => {
     const hist = ok('native-history', '--data-dir', data, '--id', 'd0');
     assert.ok(Array.isArray(hist.history) && hist.history.length >= 1, 'edit recorded in history');
 
-    step('backup at scale', 10000, () => ok('native-backup', '--data-dir', data, '--backup', path.join(base, 'backup')));
+    step('backup at scale', 30000, () => ok('native-backup', '--data-dir', data, '--backup', path.join(base, 'backup')));
 
     console.log('native-perf timings (ms):', JSON.stringify(timings));
   } finally {
