@@ -93,10 +93,13 @@ test('Native document routes: one document, edits with registry creation, bulk e
     const noteAfter = await (await fetch(url + '/api/docs/' + note.id, { headers })).json();
     assert.ok(!noteAfter.tags.includes('internal'), 'the removed tag is gone');
 
-    // Versions: nothing stored before extraction, then the stored bytes come back.
-    let versions = await (await fetch(url + '/api/docs/' + report.id + '/versions', { headers })).json();
-    assert.deepEqual(versions.versions, []);
-    assert.equal(typeof versions.current.size, 'number');
+    // Versions: the service extracts scanned text in the background, so the stored bytes appear
+    // without a CLI run; the CLI extraction below is then an idempotent no-op.
+    let versions;const vdeadline=Date.now()+20000;
+    while(Date.now()<vdeadline){versions=await (await fetch(url+'/api/docs/'+report.id+'/versions',{headers})).json();if(versions.versions.length===1)break;await new Promise(r=>setTimeout(r,150));}
+    assert.equal(versions.versions.length,1,'background extraction stored the current content');
+    assert.equal(versions.versions[0].n,1);
+    assert.equal(typeof versions.current.size,'number');
     // Extraction owns the library, so the service steps aside for it and starts again.
     await stop();
     const extracted = spawnSync(bin, ['native-extract', '--data-dir', data, '--path', path.join(watch, 'report.txt')], { encoding: 'utf8' });
