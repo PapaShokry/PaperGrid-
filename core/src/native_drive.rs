@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Request, Response, StatusCode};
 use std::time::{Duration, Instant};
 
 type E = (u16, String);
@@ -38,6 +41,7 @@ fn b64url(b: &[u8]) -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD
 fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;") }
 fn enc(s: &str) -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() }
 fn short(s: &str) -> String { s.chars().take(200).collect() }
+fn epoch_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn now_iso() -> String {
     // Same civil-time formatting the rest of the service uses, kept local to avoid widening its API.
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
@@ -248,7 +252,7 @@ fn set_status(dir: &Path, result: &Result<Value, E>) {
     // Only a connected account has a state file: a failed attempt must not make the app look connected.
     if st["refresh"].as_str().unwrap_or("").is_empty() { return; }
     match result {
-        Ok(_) => { st["lastBackupAt"] = json!(now_iso()); st["lastError"] = Value::Null; }
+        Ok(_) => { st["lastBackupAt"] = json!(now_iso()); st["lastBackupEpoch"] = json!(epoch_now()); st["lastError"] = Value::Null; }
         Err((_, m)) => { st["lastError"] = json!(short(m)); }
     }
     let _ = save_state(dir, &st);
@@ -357,6 +361,142 @@ pub fn handle(c: &mut Ctx, method: &str, path: &str, body: &[u8]) -> Option<(u16
     }
 }
 
+// ---------- worker: Google calls never run on the service loop ----------
+enum Job {
+    Upload { req: Option<Request>, name: String, gz: Vec<u8>, keep: usize },
+    List { req: Request },
+    Download { req: Request, id: String, mode: String },
+    Callback { req: Request, params: Vec<(String, String)> },
+}
+struct Done { req: Request, buf: Vec<u8>, mode: String }
+
+fn reply(req: Request, code: u16, ctype: &str, body: Vec<u8>, extra: &[(&str, &str)]) {
+    let mut r = Response::from_data(body).with_status_code(StatusCode(code));
+    for (k, v) in [("Content-Type", ctype), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")].iter().chain(extra.iter()) {
+        if let Ok(h) = Header::from_bytes(*k, *v) { r = r.with_header(h); }
+    }
+    let _ = req.respond(r);
+}
+
+fn reply_out(req: Request, r: (u16, Out)) {
+    match r.1 {
+        Out::Json(v) => reply(req, r.0, "application/json; charset=utf-8", v.to_string().into_bytes(), &[]),
+        _ => reply(req, 500, "application/json; charset=utf-8", br#"{"error":"internal error"}"#.to_vec(), &[]),
+    }
+}
+
+fn work(dir: PathBuf, rx: Receiver<Job>, done: Sender<Done>, hub: crate::native_boot::Hub, auto_inflight: Arc<AtomicBool>) {
+    for job in rx {
+        match job {
+            Job::Upload { req, name, gz, keep } => {
+                let r = upload(&dir, &name, &gz, keep);
+                set_status(&dir, &r);
+                crate::native_ops::applog(&dir, if r.is_ok() { "audit" } else { "warn" }, "drive", if r.is_ok() { "drive backup uploaded" } else { "drive backup failed" }, None);
+                match req {
+                    Some(req) => reply_out(req, out(r)),
+                    None => auto_inflight.store(false, Ordering::SeqCst),
+                }
+            }
+            Job::List { req } => reply_out(req, out(list_files(&dir).map(|f| json!({"files": f})))),
+            Job::Download { req, id, mode } => {
+                match gcall(&dir, "GET", &format!("{}/files/{}?alt=media", api_base(), id), None, None, crate::native_ops::BACKUP_LIMIT) {
+                    Ok(r) => { let _ = done.send(Done { req, buf: r.body, mode }); }
+                    Err(e) => reply_out(req, out(Err(e))),
+                }
+            }
+            Job::Callback { req, params } => {
+                let (code, html) = callback(&dir, &params);
+                if code == 200 { hub.broadcast("drive", &json!({"connected": true})); }
+                reply(req, code, "text/html; charset=utf-8", html.into_bytes(), &[("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")]);
+            }
+        }
+    }
+}
+
+pub struct Worker {
+    tx: Sender<Job>,
+    done: Receiver<Done>,
+    pub auto_every: Duration,
+    auto_retry: Duration,
+    last_check: Instant,
+    last_try: Option<Instant>,
+    auto_inflight: Arc<AtomicBool>,
+}
+
+pub fn claims(method: &str, path: &str) -> bool {
+    matches!((method, path), ("POST", "/api/drive/auth-url") | ("POST", "/api/backup/drive") | ("GET", "/api/backup/drive/list") | ("POST", "/api/backup/restore-drive"))
+}
+
+impl Worker {
+    pub fn new(dir: &Path, hub: crate::native_boot::Hub) -> Worker {
+        let (tx, rx) = channel();
+        let (dtx, drx) = channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+        let (d, f) = (dir.to_path_buf(), inflight.clone());
+        std::thread::spawn(move || work(d, rx, dtx, hub, f));
+        Worker { tx, done: drx, auto_every: Duration::from_secs(60), auto_retry: Duration::from_secs(900), last_check: Instant::now(), last_try: None, auto_inflight: inflight }
+    }
+
+    fn bundle(c: &Ctx) -> Result<(Vec<u8>, usize), E> {
+        let settings = c.parity.settings().ok();
+        let keep = settings.as_ref().and_then(|s| s["settings"]["backup"]["keep"].as_u64()).unwrap_or(14).max(1) as usize;
+        let include_text = settings.as_ref().map(|s| s["settings"]["backup"]["includeText"] != false).unwrap_or(true);
+        let bundle = crate::native_ops::build_bundle(c, include_text).map_err(|e| (500, e))?;
+        let gz = crate::native_ops::gzip(bundle.to_string().as_bytes()).map_err(|e| (500, e.to_string()))?;
+        Ok((gz, keep))
+    }
+
+    /// Answer a claimed Drive route. Local work happens here; every Google call is queued for the worker thread,
+    /// which answers the request itself, so a slow Google never stalls the service.
+    pub fn serve(&mut self, req: Request, method: &str, path: &str, body: &[u8], c: &mut Ctx) -> &'static str {
+        let dir = c.lib.dir().to_path_buf();
+        match (method, path) {
+            ("POST", "/api/drive/auth-url") => reply_out(req, out(auth_url(&dir, c.port))),
+            ("GET", "/api/backup/drive/list") => { let _ = self.tx.send(Job::List { req }); }
+            ("POST", "/api/backup/drive") => {
+                if refresh_token(&dir).is_err() { reply_out(req, out(Err((400, "Google Drive is not connected yet".into())))); return "drive"; }
+                match Self::bundle(c) {
+                    Ok((gz, keep)) => { let _ = self.tx.send(Job::Upload { req: Some(req), name: crate::native_ops::file_name(), gz, keep }); }
+                    Err(e) => reply_out(req, out(Err(e))),
+                }
+            }
+            ("POST", "/api/backup/restore-drive") => {
+                let b: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+                let id = b["fileId"].as_str().unwrap_or("").to_string();
+                if !valid_id(&id) { reply_out(req, out(Err((400, "fileId required".into())))); return "drive"; }
+                let _ = self.tx.send(Job::Download { req, id, mode: b["mode"].as_str().unwrap_or("all").to_string() });
+            }
+            _ => reply_out(req, out(Err((404, "not found".into())))),
+        }
+        "drive"
+    }
+
+    /// Google's loopback redirect: no service token, the one-time state is the credential. Handled on the worker.
+    pub fn callback(&mut self, req: Request, params: Vec<(String, String)>) { let _ = self.tx.send(Job::Callback { req, params }); }
+
+    /// Called every loop turn: restores downloaded backups (they need the store) and starts the scheduled backup.
+    pub fn pump(&mut self, c: &mut Ctx) {
+        let dir = c.lib.dir().to_path_buf();
+        while let Ok(d) = self.done.try_recv() {
+            let r = crate::native_ops::restore_buf(c, &dir, &d.buf, &d.mode);
+            reply_out(d.req, r);
+        }
+        if self.last_check.elapsed() < self.auto_every || self.auto_inflight.load(Ordering::SeqCst) { return; }
+        self.last_check = Instant::now();
+        if self.last_try.map(|t| t.elapsed() < self.auto_retry).unwrap_or(false) { return; }
+        let Ok(s) = c.parity.settings() else { return };
+        if s["settings"]["drive"]["auto"] != true || s["settings"]["drive"]["connected"] != true { return; }
+        let every = s["settings"]["backup"]["everyHours"].as_u64().unwrap_or(24).max(1) * 3600;
+        let last = load_state(&dir)["lastBackupEpoch"].as_u64().unwrap_or(0);
+        if epoch_now().saturating_sub(last) < every { return; }
+        self.last_try = Some(Instant::now());
+        match Self::bundle(c) {
+            Ok((gz, keep)) => { self.auto_inflight.store(true, Ordering::SeqCst); let _ = self.tx.send(Job::Upload { req: None, name: crate::native_ops::file_name(), gz, keep }); }
+            Err((_, m)) => crate::native_ops::applog(&dir, "warn", "drive", "scheduled drive backup could not start", Some(json!({"error": short(&m)}))),
+        }
+    }
+}
+
 /// Used by the settings code: the connected flag, and the removal on disconnect.
 #[allow(dead_code)]
 pub fn disconnect(dir: &Path) { let _ = fs::remove_file(state_file(dir)); }
@@ -369,6 +509,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    // The mock Google endpoints are process-wide environment variables, so the two flows take turns.
+    static ENV: Mutex<()> = Mutex::new(());
     fn tmp(n: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pg-drive-{}-{}-{}", n, std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&d).unwrap(); d
@@ -440,6 +582,7 @@ mod tests {
 
     #[test]
     fn drive_flow_against_a_mock_google() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let mock = Arc::new(Mutex::new(Mock::default()));
         let mp = serve_mock(mock.clone());
         std::env::set_var("PAPERGRID_GOOGLE_AUTH", format!("http://127.0.0.1:{}/auth", mp));
@@ -519,6 +662,72 @@ mod tests {
         // Disconnect removes the stored sign-in.
         disconnect(&dir);
         assert_eq!(handle(&mut c, "POST", "/api/backup/drive", b"").unwrap().0, 400);
+    }
+
+    #[test]
+    fn worker_answers_off_the_loop_and_runs_the_scheduled_backup() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = Arc::new(Mutex::new(Mock::default()));
+        let mp = serve_mock(mock.clone());
+        std::env::set_var("PAPERGRID_GOOGLE_AUTH", format!("http://127.0.0.1:{}/auth", mp));
+        std::env::set_var("PAPERGRID_GOOGLE_TOKEN", format!("http://127.0.0.1:{}/token", mp));
+        std::env::set_var("PAPERGRID_GOOGLE_API", format!("http://127.0.0.1:{}/drive", mp));
+        std::env::set_var("PAPERGRID_GOOGLE_UPLOAD", format!("http://127.0.0.1:{}/upload", mp));
+        let dir = tmp("worker");
+        let mut lib = Storage::open(&dir, true).unwrap();
+        let mut parity = Parity::open(&dir).unwrap();
+        let roots: Vec<PathBuf> = Vec::new();
+        parity.patch_settings(&json!({"drive": {"clientId": "cid-1", "clientSecret": "CSEC-1", "folderName": "PG Test"}}), None).unwrap();
+        // Connect through the same callback code the worker runs.
+        let mut c = Ctx { lib: &mut lib, parity: &mut parity, roots: &roots, port: 4321 };
+        let url = match handle(&mut c, "POST", "/api/drive/auth-url", b"").unwrap().1 { Out::Json(v) => v["url"].as_str().unwrap().to_string(), _ => panic!() };
+        assert_eq!(callback(&dir, &[("code".into(), "good".into()), ("state".into(), param(&url, "state"))]).0, 200);
+        let hub = crate::native_boot::Hub::new();
+        let mut w = Worker::new(&dir, hub);
+        w.auto_every = Duration::from_millis(50);
+        // A slow Google must not stop the loop: the mock stalls nothing here, but the requests are answered by the worker.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let sp = server.server_addr().to_ip().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let base = format!("http://127.0.0.1:{}", sp);
+            let a = ureq::get(&format!("{}/api/backup/drive/list", base)).call().unwrap().into_string().unwrap();
+            let b = ureq::post(&format!("{}/api/backup/drive", base)).send_string("").unwrap().into_string().unwrap();
+            (a, b)
+        });
+        let mut seen = 0;
+        let t0 = Instant::now();
+        while !client.is_finished() && t0.elapsed() < Duration::from_secs(30) {
+            if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) {
+                let (m, p) = (req.method().as_str().to_string(), req.url().to_string());
+                assert!(claims(&m, &p));
+                w.serve(req, &m, &p, b"", &mut c);
+                seen += 1;
+            }
+            w.pump(&mut c);
+        }
+        assert_eq!(seen, 2);
+        let (list, up) = client.join().unwrap();
+        assert!(list.contains("files"));
+        assert!(serde_json::from_str::<Value>(&up).unwrap()["name"].as_str().unwrap().starts_with("papergrid-backup-"));
+        // Scheduled backup: auto on, never backed up before, so the pump queues one without any request.
+        c.parity.patch_settings(&json!({"drive": {"auto": true}}), None).unwrap();
+        let before = mock.lock().unwrap().seen.iter().filter(|x| x.starts_with("POST /upload")).count();
+        // The manual backup above recorded a fresh time, so wipe it to make the scheduled one due.
+        let mut st = load_state(&dir); st["lastBackupEpoch"] = json!(0); save_state(&dir, &st).unwrap();
+        let t1 = Instant::now();
+        loop {
+            w.pump(&mut c);
+            let now = mock.lock().unwrap().seen.iter().filter(|x| x.starts_with("POST /upload")).count();
+            if now > before { break; }
+            assert!(t1.elapsed() < Duration::from_secs(30), "no scheduled backup");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(load_state(&dir)["lastBackupEpoch"].as_u64().unwrap() > 0);
+        // Due again only after everyHours: no second upload now.
+        let count = mock.lock().unwrap().seen.iter().filter(|x| x.starts_with("POST /upload")).count();
+        for _ in 0..10 { w.pump(&mut c); std::thread::sleep(Duration::from_millis(60)); }
+        assert_eq!(mock.lock().unwrap().seen.iter().filter(|x| x.starts_with("POST /upload")).count(), count);
     }
 
     #[test]

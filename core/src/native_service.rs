@@ -213,6 +213,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
     let mut remote:Option<crate::native_remote::Remote>=None;let mut remote_check=std::time::Instant::now()-std::time::Duration::from_secs(5);
     let bound_app_port=server.server_addr().to_ip().map(|a|a.port()).unwrap_or(0);
+    let mut drive=crate::native_drive::Worker::new(lib.dir(),hub.clone());
     loop {
         for event in rx.try_iter(){
             let relevant=match event{Ok(e)=>!matches!(e.kind,notify::EventKind::Access(_)),Err(_)=>true};
@@ -237,6 +238,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if hooks_tick.elapsed()>=std::time::Duration::from_secs(2) { hooks_tick=std::time::Instant::now(); hooks.tick(&lib,p); }
         }
         if allow_write { if let Some(m)=models.as_mut(){m.pump(&mut lib,parity.as_mut());} }
+        if allow_write { if let Some(p)=parity.as_mut(){ let mut ctx=crate::native_ops::Ctx{lib:&mut lib,parity:p,roots:&roots,port:bound_app_port}; drive.pump(&mut ctx); } }
         // Remote MCP follows the saved agent settings: off by default, started or stopped within two seconds of a change.
         if remote_check.elapsed()>=std::time::Duration::from_secs(2){
             remote_check=std::time::Instant::now();
@@ -291,18 +293,24 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let _=lib.log(ev,200);
             continue;
         }
-        // Google's redirect after sign-in is a plain browser navigation and cannot carry the service token: the one-time state is its credential.
+        // Google's redirect after sign-in is a plain browser navigation and cannot carry the service token: the one-time state is its credential. The Drive worker thread answers it.
         if req.method()==&Method::Get && path=="/api/drive/callback" && host_ok && !origin {
-            let (code,html)=if allow_write{crate::native_drive::callback(lib.dir(),&params)}else{(403,"<!doctype html><meta charset=\"utf-8\"><p>Write access is disabled.".to_string())};
-            if code==200{hub.broadcast("drive",&json!({"connected":true}));}
-            let response=Response::from_string(html).with_status_code(StatusCode(code))
-                .with_header(Header::from_bytes("Content-Type","text/html; charset=utf-8").unwrap())
-                .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())
-                .with_header(Header::from_bytes("Referrer-Policy","no-referrer").unwrap())
-                .with_header(Header::from_bytes("X-Content-Type-Options","nosniff").unwrap())
-                .with_header(Header::from_bytes("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'").unwrap());
-            let _=req.respond(response);
-            let _=lib.log("drive-callback",code);
+            if allow_write { drive.callback(req,params.clone()); } else { let _=req.respond(Response::from_string("Write access is disabled.").with_status_code(StatusCode(403))); }
+            let _=lib.log("drive-callback",200);
+            continue;
+        }
+        // Drive routes: local work here, every Google call on the worker thread, which answers the request itself.
+        if host_ok && authorized && !origin && parity.is_some() && crate::native_drive::claims(req.method().as_str(),&path) {
+            let method=req.method().as_str().to_string();
+            let payload=if method=="GET"{Some(Vec::new())}else{read_bounded(&mut req,1024*1024)};
+            let ev=match (payload,parity.as_mut()) {
+                (Some(bytes),Some(p)) if allow_write||method=="GET" => {
+                    let mut ctx=crate::native_ops::Ctx{lib:&mut lib,parity:p,roots:&roots,port:bound_app_port};
+                    drive.serve(req,&method,&path,&bytes,&mut ctx)
+                },
+                _ => {let _=req.respond(Response::from_string("{\"error\":\"request refused\"}").with_status_code(StatusCode(403)));"drive-refused"}
+            };
+            let _=lib.log(ev,200);
             continue;
         }
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
