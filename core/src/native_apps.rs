@@ -187,10 +187,14 @@ pub fn reminders_ack(lib: &mut Storage, body: &Value) -> (u16, Value) {
 
 // ---------- suggestions ----------
 
-/// The queued suggestion for one document; the native engine does not invent one from rules here.
+/// The queued suggestion for one document, or one learned from its nearest labelled neighbours.
 pub fn suggest_get(lib: &Storage, id: &str) -> (u16, Value) {
     match lib.document(id) {
-        Ok(found) => (200, json!({"suggest": if found["document"]["suggest"].is_object() { found["document"]["suggest"].clone() } else { Value::Null }})),
+        Ok(found) => {
+            let doc = &found["document"];
+            let queued = if doc["suggest"].is_object() { doc["suggest"].clone() } else { crate::native_system::suggest_for_doc(lib, doc).unwrap_or(Value::Null) };
+            (200, json!({"suggest": queued}))
+        }
         Err(_) => (404, json!({"error": "Document not found"})),
     }
 }
@@ -200,8 +204,9 @@ pub fn suggest_get(lib: &Storage, id: &str) -> (u16, Value) {
 pub fn suggest_accept_dismiss(lib: &mut Storage, parity: &mut Parity, id: &str, accept: bool, body: &Value) -> (u16, Value) {
     let doc = match lib.document(id) { Ok(d) => d, Err(_) => return (404, json!({"error": "Document not found"})) };
     let mut patch = serde_json::Map::new();
-    if accept && doc["document"]["suggest"].is_object() {
-        let sug = &doc["document"]["suggest"];
+    let learned = if accept && !doc["document"]["suggest"].is_object() { crate::native_system::suggest_for_doc(lib, &doc["document"]) } else { None };
+    let queued = if doc["document"]["suggest"].is_object() { Some(doc["document"]["suggest"].clone()) } else { learned };
+    if let (true, Some(sug)) = (accept, queued.as_ref()) {
         let only: Vec<String> = body["fields"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_else(|| ["docType", "correspondent", "tags"].iter().map(|s| s.to_string()).collect());
         let mut fields = json!({});

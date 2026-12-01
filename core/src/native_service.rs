@@ -614,6 +614,24 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             if !allow_write {(403,json!({"error":"write access disabled"}))}
             else { match parity.as_mut() { Some(p)=>crate::native_apps::webhook_delete(p,&path["/api/webhooks/".len()..]), None=>(503,json!({"error":"parity store unavailable"})) } }
         }
+        else if req.method()==&Method::Get && path=="/api/activity" {
+            event="activity";
+            crate::native_system::activity(lib.dir(), param("limit").and_then(|v|v.parse().ok()).unwrap_or(100))
+        }
+        else if req.method()==&Method::Get && path=="/api/jobs" { event="jobs"; crate::native_system::jobs(lib.dir()) }
+        else if req.method()==&Method::Get && path=="/api/engines" {
+            event="engines";
+            match parity.as_ref().map(|p|p.settings()) { Some(Ok(st))=>crate::native_system::engines(&st), _=>(503,json!({"error":"settings store unavailable"})) }
+        }
+        else if req.method()==&Method::Get && path=="/api/embed/stats" {
+            event="embed-stats";
+            match parity.as_ref().map(|p|p.settings()) { Some(Ok(st))=>crate::native_system::embed_stats(lib.dir(), &st), _=>(503,json!({"error":"settings store unavailable"})) }
+        }
+        else if req.method()==&Method::Get && path=="/api/rules/suggest" {
+            event="rules-suggest";
+            let existing=parity.as_ref().and_then(|p|p.rules().ok()).and_then(|v|v["rules"].as_array().cloned()).unwrap_or_default();
+            crate::native_system::suggest_rules(&lib,&existing)
+        }
         // One document, its edits, versions and history.
         else if let Some((doc_id, sub)) = doc_route(&path) {
             if sub.is_empty() && req.method()==&Method::Get {
@@ -685,15 +703,44 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                         else {
                             let size=std::fs::metadata(&file).map(|m|m.len()).unwrap_or(0);
                             if !std::path::Path::new(&file).is_file() { (404,json!({"error":"The file is not on disk"})) }
-                            else if size>256*1024*1024 { (413,json!({"error":"The file is too large to serve from the native engine"})) }
-                            else { match std::fs::read(&file) {
-                                Ok(bytes)=>{
-                                    content_type=doc["mime"].as_str().filter(|m|!m.is_empty()).unwrap_or("application/octet-stream").to_string();
-                                    if param("download")==Some("1") { disposition=Some(format!("attachment; filename=\"{name}\"")); }
-                                    bytes_body=Some(bytes); (200,Value::Null)
-                                },
-                                Err(_)=>(404,json!({"error":"The file is not on disk"}))
-                            } }
+                            else {
+                                // One byte range (bytes=a-b, a-, -n) reads only that slice, so large files stream in pieces.
+                                let range=req.headers().iter().find(|h|h.field.equiv("Range")).map(|h|h.value.as_str().to_string());
+                                let parsed=range.as_deref().and_then(|r|r.strip_prefix("bytes=")).and_then(|r|r.split_once('-')).and_then(|(a,b)|{
+                                    if a.is_empty() { let n:u64=b.parse().ok()?; if n==0||size==0 {return None;} Some((size.saturating_sub(n),size-1)) }
+                                    else { let start:u64=a.parse().ok()?; let end:u64=if b.is_empty(){size.saturating_sub(1)}else{b.parse().ok()?}; Some((start,end.min(size.saturating_sub(1)))) }
+                                });
+                                let ctype=doc["mime"].as_str().filter(|m|!m.is_empty()).unwrap_or("application/octet-stream").to_string();
+                                let unsatisfiable=range.is_some() && match parsed { Some((a,b))=>a>b||a>=size, None=>true };
+                                if unsatisfiable {
+                                    let r=Response::from_data(Vec::new()).with_status_code(StatusCode(416))
+                                        .with_header(Header::from_bytes("Content-Range".as_bytes(),format!("bytes */{size}").as_bytes()).unwrap());
+                                    let _=lib.log("doc-raw",416); let _=req.respond(r); continue;
+                                }
+                                let (start,end)=parsed.unwrap_or((0,size.saturating_sub(1)));
+                                let len=if size==0 {0} else {end-start+1};
+                                if len>256*1024*1024 { (413,json!({"error":"Ask for a smaller range; the native engine serves up to 256 MB at a time"})) }
+                                else {
+                                    use std::io::{Read,Seek,SeekFrom};
+                                    let bytes=std::fs::File::open(&file).and_then(|mut f|{f.seek(SeekFrom::Start(start))?;let mut buf=vec![0u8;len as usize];f.read_exact(&mut buf)?;Ok(buf)});
+                                    match bytes {
+                                        Ok(bytes)=>{
+                                            if param("download")==Some("1") { disposition=Some(format!("attachment; filename=\"{name}\"")); }
+                                            if parsed.is_some() {
+                                                let mut r=Response::from_data(bytes).with_status_code(StatusCode(206))
+                                                    .with_header(Header::from_bytes("Content-Type".as_bytes(),ctype.as_bytes()).unwrap())
+                                                    .with_header(Header::from_bytes("Accept-Ranges".as_bytes(),"bytes".as_bytes()).unwrap())
+                                                    .with_header(Header::from_bytes("Cache-Control".as_bytes(),"no-store".as_bytes()).unwrap())
+                                                    .with_header(Header::from_bytes("Content-Range".as_bytes(),format!("bytes {start}-{end}/{size}").as_bytes()).unwrap());
+                                                if let Some(d)=&disposition { r=r.with_header(Header::from_bytes("Content-Disposition".as_bytes(),d.as_bytes()).unwrap()); }
+                                                let _=lib.log("doc-raw",206); let _=req.respond(r); continue;
+                                            }
+                                            content_type=ctype; bytes_body=Some(bytes); (200,Value::Null)
+                                        },
+                                        Err(_)=>(404,json!({"error":"The file is not on disk"}))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
