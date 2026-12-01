@@ -344,7 +344,7 @@ impl Parity {
     pub fn webhook_update(&mut self, id: &str, patch: &Value) -> R<Option<Value>> {
         let found = self.webhooks()?.into_iter().find(|h| h["id"].as_str() == Some(id));
         let mut hook = match found { Some(h) => h, None => return Ok(None) };
-        for key in ["name", "url", "format", "secret", "events"] {
+        for key in ["name", "url", "format", "secret", "events", "allowPrivate", "lastRunAt", "lastStatus", "lastError"] {
             if let Some(v) = patch.get(key) { hook[key] = v.clone(); }
         }
         if let Some(active) = patch["active"].as_bool() { hook["active"] = json!(active); }

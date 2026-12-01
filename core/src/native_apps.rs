@@ -1,6 +1,6 @@
 //! Reminders, API tokens, duplicates, naming schema, charts and webhooks, in the Node engine's
 //! shapes. What the native engine cannot do yet says so plainly: reminder and suggestion writes
-//! wait on a storage allowlist change, and webhook delivery needs an outbound HTTP client.
+//! wait on a storage allowlist change.
 
 use serde_json::{json, Value};
 
@@ -563,7 +563,7 @@ fn hook_view(h: &Value) -> Value {
 
 pub fn webhooks_get(parity: &Parity) -> (u16, Value) {
     match parity.webhooks() {
-        Ok(hooks) => (200, json!({"webhooks": hooks.iter().map(hook_view).collect::<Vec<_>>(), "recent": []})),
+        Ok(hooks) => (200, json!({"webhooks": hooks.iter().map(hook_view).collect::<Vec<_>>(), "recent": recent_runs(&hooks)})),
         Err(e) => (500, json!({"error": e.to_string()})),
     }
 }
@@ -576,6 +576,7 @@ pub fn webhook_add(parity: &mut Parity, body: &Value) -> (u16, Value) {
     }
     let hook = json!({"id": new_id("hook"), "name": body["name"].as_str().unwrap_or(""), "url": body["url"],
         "format": body["format"].as_str().unwrap_or("json"), "secret": body["secret"].as_str().unwrap_or(""),
+        "allowPrivate": body["allowPrivate"].as_bool().unwrap_or(false), "lastRunAt": Value::Null, "lastStatus": Value::Null, "lastError": Value::Null,
         "events": if body["events"].is_array() { body["events"].clone() } else { json!(["scan", "doc"]) }, "active": true,
         "createdAt": crate::native_rules::now_iso()});
     match parity.webhook_add(&hook) { Ok(h) => (201, hook_view(&h)), Err(e) => (500, json!({"error": e.to_string()})) }
@@ -591,9 +592,49 @@ pub fn webhook_delete(parity: &mut Parity, id: &str) -> (u16, Value) {
     match parity.webhook_delete(id) { Ok(ok) => (200, json!({"ok": ok})), Err(e) => (500, json!({"error": e.to_string()})) }
 }
 
-/// Delivering a webhook needs an outbound HTTP client the native engine does not have yet.
-pub fn webhook_send_blocked() -> (u16, Value) {
-    (501, json!({"error": "sending webhooks is not available in the native engine yet; it has no outbound HTTP client"}))
+fn recent_runs(hooks: &[Value]) -> Vec<Value> {
+    let mut runs: Vec<Value> = hooks.iter().filter(|h| h["lastRunAt"].is_string())
+        .map(|h| json!({"at": h["lastRunAt"], "hook": h["name"], "ok": h["lastError"].is_null(), "error": h["lastError"]})).collect();
+    runs.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    runs
+}
+
+/// POST /api/webhooks/<id>/test and /send: deliver now, record the outcome on the hook.
+/// `send` posts the current library as one export; `test` posts a small test message.
+pub fn webhook_deliver(lib: &Storage, parity: &mut Parity, id: &str, action: &str) -> (u16, Value) {
+    let hook = match parity.webhooks() {
+        Ok(h) => h.into_iter().find(|h| h["id"].as_str() == Some(id)),
+        Err(e) => return (500, json!({"error": e.to_string()})),
+    };
+    let Some(hook) = hook else { return (404, json!({"error": "Webhook not found"})) };
+    let at = crate::native_rules::now_iso();
+    let (event, body, ctype, count) = if action == "test" {
+        let (b, c) = crate::native_webhooks::test_payload(&hook, &at);
+        ("test", b, c, None)
+    } else {
+        let found = match lib.search("", 0, 100_000) { Ok(v) => v, Err(e) => return (500, json!({"error": e.to_string()})) };
+        let docs: Vec<(Value, u64)> = found["documents"].as_array().cloned().unwrap_or_default().into_iter()
+            .map(|d| (d["document"].clone(), d["revision"].as_u64().unwrap_or(0))).collect();
+        if hook["format"].as_str() == Some("csv") {
+            ("export", crate::native_query::csv(&docs, &[]), "text/csv; charset=utf-8", Some(docs.len()))
+        } else {
+            let list: Vec<Value> = docs.iter().map(|(d, _)| {
+                let mut d = d.clone();
+                if let Some(o) = d.as_object_mut() { o.remove("text"); }
+                d
+            }).collect();
+            ("export", json!({"event": "export", "at": at, "count": list.len(), "docs": list}).to_string(), "application/json", Some(list.len()))
+        }
+    };
+    let mut result = crate::native_webhooks::post(&hook, &body, ctype, event);
+    let ok = result["ok"].as_bool().unwrap_or(false);
+    let status = result["status"].as_u64().unwrap_or(0);
+    let _ = parity.webhook_update(id, &json!({
+        "lastRunAt": at,
+        "lastStatus": if ok { format!("ok {status}") } else if status > 0 { format!("failed {status}") } else { "failed ".to_string() },
+        "lastError": if ok { Value::Null } else { result["error"].clone() }}));
+    if let (Some(n), Some(o)) = (count, result.as_object_mut()) { o.insert("count".into(), json!(n)); }
+    (if ok { 200 } else { 502 }, result)
 }
 
 // ---------- naming schema ----------

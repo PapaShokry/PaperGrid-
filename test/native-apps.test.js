@@ -172,15 +172,16 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     assert.equal(reset.ok, true);
     assert.equal(reset.mode, 'index');
 
-    // Webhooks: stored with the secret masked, delivery honestly unsupported.
+    // Webhooks: stored with the secret masked, delivery is covered in native-webhooks.test.js.
     const hook = await (await fetch(url + '/api/webhooks', { method: 'POST', headers, body: JSON.stringify({ url: 'https://example.com/hook', secret: 's3cr3t' }) })).json();
     assert.equal(hook.secret, '********');
     const hooks = await (await fetch(url + '/api/webhooks', { headers })).json();
     assert.deepEqual(hooks.recent, []);
     const patched = await (await fetch(url + '/api/webhooks/' + hook.id, { method: 'PATCH', headers, body: JSON.stringify({ secret: '********', name: 'Hook' }) })).json();
     assert.equal(patched.name, 'Hook', 'the masked secret is not written back');
+    await fetch(url + '/api/webhooks/' + hook.id, { method: 'PATCH', headers, body: JSON.stringify({ url: 'http://169.254.169.254/latest' }) });
     const send = await fetch(url + '/api/webhooks/' + hook.id + '/send', { method: 'POST', headers, body: '{}' });
-    assert.equal(send.status, 501);
+    assert.equal(send.status, 502, 'a metadata address is refused, not contacted');
     const gone = await (await fetch(url + '/api/webhooks/' + hook.id, { method: 'DELETE', headers })).json();
     assert.equal(gone.ok, true);
   } finally {

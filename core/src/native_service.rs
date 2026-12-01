@@ -567,7 +567,18 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             } }
         }
         else if path.starts_with("/api/webhooks/") && req.method()==&Method::Post {
-            event="webhooks"; crate::native_apps::webhook_send_blocked()
+            event="webhooks";
+            let rest=path.trim_start_matches("/api/webhooks/");
+            match rest.split_once('/') {
+                Some((id,act)) if act=="send"||act=="test" => {
+                    if !allow_write {(403,json!({"error":"write access disabled"}))}
+                    else { match parity.as_mut() {
+                        Some(p)=>crate::native_apps::webhook_deliver(&lib,p,id,act),
+                        None=>(503,json!({"error":"parity store unavailable"}))
+                    } }
+                },
+                _=>(404,json!({"error":"not found"}))
+            }
         }
         else if path.starts_with("/api/webhooks/") && req.method()==&Method::Patch {
             event="webhooks";
