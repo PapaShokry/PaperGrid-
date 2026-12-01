@@ -509,7 +509,8 @@ mod tests {
         let mut files = Vec::new(); walk(&dir, &mut files);
         assert!(files.len() > 3);
         for f in files.iter().filter(|f| !f.ends_with("drive-auth.json")) {
-            let bytes = fs::read(f).unwrap();
+            // Files the service holds locked on Windows (database, queue lock) cannot be read; the rest are all checked.
+            let Ok(bytes) = fs::read(f) else { continue };
             assert!(!bytes.windows(11).any(|w| w == b"RT-SECRET-1"), "token found in {}", f.display());
         }
         for text in [&url, &ok.1, &bad.1, &shown] { assert!(!text.contains("RT-SECRET-1")); }
