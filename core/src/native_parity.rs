@@ -149,6 +149,19 @@ impl Parity {
             present.insert(path.to_string(), json!(!value.is_empty()));
             holder[field] = json!("");
         }
+        // The UI asks whether a Drive secret is saved and whether the account is connected, and it
+        // never receives the refresh token itself.
+        let drive_secret = present["drive.clientSecret"].as_bool().unwrap_or(false);
+        let drive_connected = !settings["drive"]["refreshToken"].as_str().unwrap_or("").is_empty();
+        settings["drive"]["refreshToken"] = json!("");
+        settings["drive"]["secretSet"] = json!(drive_secret);
+        settings["drive"]["connected"] = json!(drive_connected);
+        // API tokens come back the way the Node view shows them: a prefix and a use time, no hash.
+        if let Some(tokens) = settings["api"]["tokens"].as_array() {
+            let public: Vec<Value> = tokens.iter().map(|t| json!({"id": t["id"], "name": t["name"], "prefix": t["prefix"],
+                "scope": t["scope"], "createdAt": t["createdAt"], "lastUsedAt": t["lastUsedAt"]})).collect();
+            settings["api"]["tokens"] = json!(public);
+        }
         Ok(json!({"settings": settings, "revision": revision, "secretsSet": present}))
     }
 
@@ -326,17 +339,18 @@ impl Parity {
             let patch = match kind {
                 "tags" => {
                     let tags: Vec<Value> = doc["tags"].as_array().cloned().unwrap_or_default();
-                    if !tags.iter().any(|t| t.as_str() == Some(old)) { continue; }
+                    // A tag typed in another case still belongs to the renamed entry.
+                    if !tags.iter().any(|t| t.as_str().map(|t| t.to_lowercase()) == Some(old.to_lowercase())) { continue; }
                     let mapped: Vec<Value> = tags.into_iter().map(|t| match (t.as_str(), new) {
-                        (Some(current), Some(name)) if current == old => json!(name),
-                        (Some(current), None) if current == old => Value::Null,
+                        (Some(current), Some(name)) if current.to_lowercase() == old.to_lowercase() => json!(name),
+                        (Some(current), None) if current.to_lowercase() == old.to_lowercase() => Value::Null,
                         _ => t
                     }).filter(|v| !v.is_null()).collect();
                     json!({"tags": mapped})
                 }
                 kind => {
                     let field = if kind == "correspondents" { "correspondent" } else { "docType" };
-                    if doc[field].as_str() != Some(old) { continue; }
+                    if doc[field].as_str().map(|v| v.to_lowercase()) != Some(old.to_lowercase()) { continue; }
                     json!({ (field): new.map(|n| json!(n)).unwrap_or(Value::Null) })
                 }
             };
@@ -446,7 +460,7 @@ impl Parity {
         let affected: Vec<Value> = self.documents()?.into_iter().filter_map(|(doc, revision)| {
             doc["custom"].as_object().filter(|c| c.contains_key(id)).map(|_| json!({"id": doc["id"], "revision": revision, "patch": {"custom": {id: null}}}))
         }).take(2000).collect();
-        Ok(json!({"deleted": true, "affected": affected}))
+        Ok(json!({"deleted": true, "affected": affected, "name": field["name"]}))
     }
 
     // ---------- views ----------
@@ -677,6 +691,16 @@ mod tests {
         assert_eq!(out["secretsSet"]["ai.apiKey"], json!(true));
         assert_eq!(out["settings"]["watch"], json!(false));
         assert!(!out.to_string().contains("sk-test-secret-value"));
+        // The UI needs to know a Drive secret is saved, and the refresh token never comes back.
+        let drive = parity.patch_settings(&json!({"drive": {"clientSecret": "drive-secret-value"}}), Some(2)).unwrap();
+        assert_eq!(drive["settings"]["drive"]["secretSet"], json!(true));
+        assert_eq!(drive["settings"]["drive"]["connected"], json!(false), "no refresh token has been stored");
+        assert_eq!(drive["settings"]["drive"]["refreshToken"], json!(""), "the refresh token is never echoed");
+        // A stored API token comes back as a prefix, never as the stored hash.
+        if let Ok(view) = parity.patch_settings(&json!({"api": {"tokens": [{"id": "t1", "name": "sync", "prefix": "abc123", "scope": "write", "hash": "sha256-deadbeef", "createdAt": 1, "lastUsedAt": 2}]}}), Some(3)) {
+            assert_eq!(view["settings"]["api"]["tokens"][0]["prefix"], json!("abc123"));
+            assert!(view["settings"]["api"]["tokens"][0].get("hash").is_none(), "a token hash is never echoed");
+        }
         cleanup(&dir);
     }
 

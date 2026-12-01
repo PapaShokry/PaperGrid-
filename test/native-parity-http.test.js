@@ -89,12 +89,91 @@ test('Native service serves settings, schema, the document query, CSV export and
     assert.equal(plan.items[0].id, 'a');
     assert.deepEqual(plan.items[0].patch.tags, ['bills'], 'a plan carries the merged tag list the edit path stores');
     assert.equal(plan.items[0].revision, 0);
+    // Applying the plan writes through the revision-checked edit path, so the record really changes.
+    const applied = await (await fetch(url + '/api/rules/apply', { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(applied.applied, 1);
+    assert.equal(applied.conflicts, 0);
+    const afterApply = await (await fetch(url + '/api/doc?id=a', { headers })).json();
+    assert.equal(afterApply.document.docType, 'Invoice');
+    assert.deepEqual(afterApply.document.tags, ['bills']);
+    const dryRun = await (await fetch(url + '/api/rules/apply', { method: 'POST', headers, body: JSON.stringify({ dryRun: true }) })).json();
+    assert.equal(dryRun.dryRun, true);
+    assert.equal(dryRun.applied, undefined, 'a dry run writes nothing');
+    // Renaming a registry entry rewrites the documents that use the old name.
+    const renamedTag = await (await fetch(url + '/api/registries/tags/' + tag.entry.id, { method: 'PATCH', headers, body: JSON.stringify({ name: 'Utilities' }) })).json();
+    assert.equal(renamedTag.entry.name, 'Utilities');
+    assert.equal(renamedTag.applied, 1);
+    const afterRename = await (await fetch(url + '/api/doc?id=a', { headers })).json();
+    assert.deepEqual(afterRename.document.tags, ['Utilities']);
+    // Deleting a custom field reports the values it cleared.
+    const custom = await (await fetch(url + '/api/fields', { method: 'POST', headers, body: JSON.stringify({ name: 'Invoice ref', type: 'text' }) })).json();
+    assert.equal(custom.builtin, false);
+    const dropped = await (await fetch(url + '/api/fields/' + custom.id, { method: 'DELETE', headers })).json();
+    assert.equal(dropped.deleted, true);
+    assert.equal(dropped.customValuesCleared, 0);
     assert.equal((await fetch(url + '/api/rules/' + rule.id, { method: 'DELETE', headers })).status, 200);
     assert.equal((await fetch(url + '/api/fields/name', { method: 'DELETE', headers })).status, 400, 'built-in fields stay');
     assert.equal((await fetch(url + '/api/registries/tags/' + tag.entry.id, { method: 'DELETE', headers })).status, 200);
     await stop();
   } finally {
     // A failed assertion must never leave the service running and the test hanging.
+    if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Native service renames, moves, trashes and restores a document on disk and in the record', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-native-files-'));
+  let child;
+  try {
+    const legacy = path.join(base, 'legacy');
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(path.join(legacy, 'db.json'), JSON.stringify({ version: 1, documents: [] }));
+    const data = path.join(base, 'native');
+    const imported = spawnSync(bin, ['native-import', '--source', legacy, '--output', data], { encoding: 'utf8' });
+    assert.equal(imported.status, 0, imported.stderr);
+    const root = path.join(base, 'watched');
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, 'invoice.pdf'), '%PDF-1.4 test');
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenFile = path.join(base, 'token');
+    fs.writeFileSync(tokenFile, token);
+    const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+    child = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tokenFile, '--root', root, '--allow-write'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const url = await new Promise((resolve, reject) => {
+      let out = ''; let err = '';
+      const timer = setTimeout(() => reject(new Error('startup timed out ' + err)), 10000);
+      child.stderr.on('data', (d) => { err += d; });
+      child.once('exit', (c) => { clearTimeout(timer); reject(new Error('exited ' + c + ' ' + err)); });
+      child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve('http://' + JSON.parse(out.trim()).address); } });
+    });
+    const page = await (await fetch(url + '/api/docs', { headers })).json();
+    assert.equal(page.total, 1, 'the scan found the file');
+    const id = page.docs[0].id;
+
+    const renamed = await (await fetch(url + '/api/docs/' + id + '/rename', { method: 'POST', headers, body: JSON.stringify({ name: 'electricity bill.pdf' }) })).json();
+    assert.equal(renamed.document.name, 'electricity bill.pdf');
+    assert.ok(fs.existsSync(path.join(root, 'electricity bill.pdf')), 'the file on disk was renamed');
+    assert.ok(!fs.existsSync(path.join(root, 'invoice.pdf')));
+
+    const moved = await (await fetch(url + '/api/docs/' + id + '/move', { method: 'POST', headers, body: JSON.stringify({ folder: 'bills' }) })).json();
+    assert.equal(moved.document.relPath, 'bills/electricity bill.pdf');
+    assert.ok(fs.existsSync(path.join(root, 'bills', 'electricity bill.pdf')), 'the file on disk was moved');
+
+    const trashed = await (await fetch(url + '/api/docs/' + id + '/trash', { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(trashed.document.trashed, true);
+    assert.ok(!fs.existsSync(path.join(root, 'bills', 'electricity bill.pdf')), 'the file left the watched folder');
+    assert.ok(fs.existsSync(trashed.document.trashPath), 'the file is in the trash folder');
+
+    const restored = await (await fetch(url + '/api/docs/' + id + '/restore', { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(restored.document.trashed, false);
+    assert.ok(fs.existsSync(path.join(root, 'bills', 'electricity bill.pdf')), 'the file came back to its folder');
+
+    assert.equal((await fetch(url + '/api/docs/' + id + '/frobnicate', { method: 'POST', headers, body: '{}' })).status, 404);
+    assert.equal((await fetch(url + '/api/docs/does-not-exist/rename', { method: 'POST', headers, body: JSON.stringify({ name: 'x.pdf' }) })).status, 404);
+    const escape = await fetch(url + '/api/docs/' + id + '/rename', { method: 'POST', headers, body: JSON.stringify({ name: '..' }) });
+    assert.equal(escape.status, 409, 'a name that escapes the folder is refused');
+  } finally {
     if (child) { try { child.kill('SIGKILL'); } catch (e) { /* already gone */ } child = null; }
     fs.rmSync(base, { recursive: true, force: true });
   }

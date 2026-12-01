@@ -102,6 +102,15 @@ pub fn handle(parity: &mut Parity, method: &str, path: &str, query: &[(String, S
             let ids: Option<Vec<String>> = parsed["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
             match parity.rules_plan(ids.as_deref()) { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) }
         }
+        ("POST", ["api", "rules", "apply"]) => {
+            // Plan first; the service applies each item through the revision-checked edit path.
+            let parsed = match body() { Ok(v) => v, Err(e) => return refused(&e) };
+            let ids: Option<Vec<String>> = parsed["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            match parity.rules_plan(ids.as_deref()) {
+                Ok(mut plan) => { plan["dryRun"] = json!(parsed["dryRun"] == true); reply(200, plan) }
+                Err(e) => refused(&e.to_string())
+            }
+        }
         ("PATCH", ["api", "rules", rule]) => {
             let parsed = match body() { Ok(v) => v, Err(e) => return refused(&e) };
             match parity.rule_update(rule, &parsed) { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) }

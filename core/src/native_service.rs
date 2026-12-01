@@ -9,6 +9,107 @@ fn is_parity_path(path:&str)->bool{
         || path.starts_with("/api/registries/")||path.starts_with("/api/fields/")||path.starts_with("/api/views/")||path.starts_with("/api/rules/")
 }
 
+/// Apply the document changes a parity response planned, through the revision-checked edit path so
+/// history, conflict checks and search stay in one place. A conflict is counted, never forced.
+fn apply_record_changes(lib:&mut crate::storage::Storage,path:&str,method:&str,body:&mut Value){
+    if method=="DELETE" && path.starts_with("/api/fields/") {
+        // Values are stored under whichever key the client used: the field name or its id.
+        let id=path.trim_start_matches("/api/fields/");
+        let mut cleared=0usize;
+        if let Some(name)=body["name"].as_str(){cleared+=lib.delete_custom_field(name).unwrap_or(0);}
+        if !id.is_empty() { cleared+=lib.delete_custom_field(id).unwrap_or(0); }
+        body["customValuesCleared"]=json!(cleared);
+        return;
+    }
+    let list=if path=="/api/rules/apply" && body["dryRun"]!=true {
+        body.get("items").and_then(Value::as_array).cloned().unwrap_or_default()
+    } else if method=="PATCH" {
+        body.get("affected").and_then(Value::as_array).cloned().unwrap_or_default()
+    } else { Vec::new() };
+    if list.is_empty(){return;}
+    let (mut applied,mut conflicts)=(0u32,0u32);
+    for item in list {
+        let (Some(id),Some(revision),Some(patch))=(item["id"].as_str(),item["revision"].as_u64(),item.get("patch")) else {continue;};
+        match lib.edit(id,patch,revision){Ok(_)=>applied+=1,Err(_)=>conflicts+=1}
+    }
+    body["applied"]=json!(applied);body["conflicts"]=json!(conflicts);
+}
+
+/// The document metadata a relocation may store, taken from a file action's result.
+fn relocation_meta(file:&Value)->Value{
+    let mut out=serde_json::Map::new();
+    if let Some(obj)=file.as_object(){for key in ["path","name","relPath","folder"]{if let Some(v)=obj.get(key){out.insert(key.to_string(),v.clone());}}}
+    Value::Object(out)
+}
+
+fn root_of(roots:&[std::path::PathBuf],path:&str)->Option<std::path::PathBuf>{
+    let target=std::path::PathBuf::from(path);
+    roots.iter().filter(|root|target.starts_with(root)).max_by_key(|root|root.as_os_str().len()).cloned()
+}
+
+/// Rename, move, trash, restore and reveal one document: the disk action happens first, and the
+/// record is updated with a revision check. If the record update fails, the file is put back.
+fn doc_action(lib:&mut crate::storage::Storage,roots:&[std::path::PathBuf],id:&str,action:&str,body:&Value)->(u16,Value){
+    let current=match lib.document(id){Ok(v)=>v,Err(_)=>return (404,json!({"error":"document not found"}))};
+    let doc=current["document"].clone();
+    let revision=current["revision"].as_u64().unwrap_or(0);
+    let path=doc["path"].as_str().unwrap_or("").to_string();
+    if path.is_empty(){return (409,json!({"error":"this document has no file path"}))}
+    let file=std::path::PathBuf::from(&path);
+    let root=match root_of(roots,&path){Some(r)=>r,None=>return (409,json!({"error":"this document is not inside a watched folder"}))};
+    let name=doc["name"].as_str().unwrap_or("").to_string();
+    match action {
+        "reveal"=>match crate::native_files::reveal(&file){Ok(v)=>(200,v),Err(e)=>(404,json!({"error":e.to_string()}))},
+        "rename"=>{
+            let result=match crate::native_files::rename(&root,&file,body["name"].as_str().unwrap_or("")){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
+            let meta=relocation_meta(&result["file"]);
+            match lib.relocate(id,&meta,revision){
+                Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"],"file":result["file"]})),
+                Err(e)=>{
+                    let _=crate::native_files::rename(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&name);
+                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                }
+            }
+        }
+        "move"=>{
+            let result=match crate::native_files::move_to(&root,&file,body["folder"].as_str().unwrap_or(""),body["name"].as_str()){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
+            let meta=relocation_meta(&result["file"]);
+            match lib.relocate(id,&meta,revision){
+                Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"],"file":result["file"]})),
+                Err(e)=>{
+                    let back=doc["relPath"].as_str().unwrap_or("").replace('\\',"/");
+                    let back=back.rsplit_once('/').map(|(dir,_)|dir.to_string()).unwrap_or_default();
+                    let _=crate::native_files::move_to(&root,std::path::Path::new(result["file"]["path"].as_str().unwrap_or("")),&back,Some(&name));
+                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                }
+            }
+        }
+        "trash"=>{
+            let result=match crate::native_files::trash(lib.dir(),&root,&file,id,&name){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
+            let meta=json!({"trashed":true,"trashPath":result["trashPath"]});
+            match lib.relocate(id,&meta,revision){
+                Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"]})),
+                Err(e)=>{
+                    let _=crate::native_files::restore(std::path::Path::new(result["trashPath"].as_str().unwrap_or("")),&root,&file);
+                    (409,json!({"error":format!("the record could not be updated, so the file was left as it was: {e}")}))
+                }
+            }
+        }
+        "restore"=>{
+            if doc["trashed"]!=true{return (400,json!({"error":"this document is not in the trash"}))}
+            let trash_path=doc["trashPath"].as_str().unwrap_or("").to_string();
+            if trash_path.is_empty(){return (409,json!({"error":"this document has no stored trash path"}))}
+            let result=match crate::native_files::restore(std::path::Path::new(&trash_path),&root,&file){Ok(v)=>v,Err(e)=>return (409,json!({"error":e.to_string()}))};
+            let meta=json!({"trashed":false,"trashPath":Value::Null,"missing":false,"path":result["path"]});
+            match lib.relocate(id,&meta,revision){
+                Ok(d)=>(200,json!({"document":d["document"],"revision":d["revision"]})),
+                Err(e)=>(409,json!({"error":format!("the file was restored but the record could not be updated: {e}")}))
+            }
+        }
+        _=>(404,json!({"error":"unknown document action"}))
+    }
+}
+
 /// Read a request body with a hard cap, so an oversized body is refused before it is buffered.
 fn read_bounded(req:&mut tiny_http::Request,limit:usize)->Option<Vec<u8>>{
     use std::io::Read;
@@ -67,6 +168,21 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}
         else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
+        else if path.starts_with("/api/docs/") && req.method()==&Method::Post {
+            event="file-action";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else {
+                let rest=&path["/api/docs/".len()..];
+                let (id,action)=rest.split_once('/').unwrap_or((rest,""));
+                match read_bounded(&mut req,1024*1024){
+                    None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                    Some(bytes) => {
+                        let body=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
+                        doc_action(&mut lib,&roots,id,action,&body)
+                    }
+                }
+            }
+        }
         else if is_parity_path(&path) {
             event="parity";
             let method=req.method().as_str().to_string();
@@ -76,7 +192,11 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             else { match payload {
                 None => (413,json!({"error":"known body size up to 1 MiB required"})),
                 Some(bytes) => match parity.as_mut().and_then(|p|crate::native_parity_http::handle(p,&method,&path,&params,&bytes)) {
-                    Some(r) => { if let Some((ct,text))=r.text { content_type=ct; text_body=Some(text); } (r.status,r.body) }
+                    Some(mut r) => {
+                        if let Some((ct,text))=r.text { content_type=ct; text_body=Some(text); }
+                        if allow_write { apply_record_changes(&mut lib,&path,&method,&mut r.body); }
+                        (r.status,r.body)
+                    }
                     None => (404,json!({"error":"route unavailable"}))
                 }
             } }
