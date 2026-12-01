@@ -130,9 +130,10 @@ test('Native settings, registries, fields, views, rules and file actions work on
     const trashed = ok('files-trash', '--data-dir', data, '--root', root, '--path', path.join(root, 'فواتير/2026/فاتورة الكهرباء.pdf'), '--id', 'doc_a', '--name', 'فاتورة الكهرباء.pdf');
     assert.equal(fs.existsSync(path.join(root, 'فواتير/2026/فاتورة الكهرباء.pdf')), false);
     assert.ok(trashed.trashPath.includes('doc_a__'));
-    const restored = ok('files-restore', '--trash-path', trashed.trashPath, '--dest', path.join(root, 'فواتير/2026/فاتورة الكهرباء.pdf'));
+    const restored = ok('files-restore', '--trash-path', trashed.trashPath, '--root', root, '--dest', path.join(root, 'فواتير/2026/فاتورة الكهرباء.pdf'));
     assert.equal(restored.restored, true);
     assert.ok(fs.existsSync(path.join(root, 'فواتير/2026/فاتورة الكهرباء.pdf')));
+    fails('files-restore', '--trash-path', trashed.trashPath, '--root', root, '--dest', path.join(base, 'outside-restore.pdf'));
 
     assert.equal(fs.readFileSync(path.join(source, 'db.json'), 'utf8'), raw, 'the imported snapshot is never rewritten');
   } finally { fs.rmSync(base, { recursive: true, force: true }); }

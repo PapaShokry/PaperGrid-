@@ -220,7 +220,9 @@ pub fn query(docs: &[(Value, u64)], opts: &Value) -> Value {
         out.insert("revision".into(), json!(revision));
         Value::Object(out)
     }).collect();
-    json!({"total": total, "offset": offset, "limit": limit, "docs": page,
+    // "documents" is the key the native service has always returned; "docs" is the key the Node
+    // engine returns. Both are sent so either client keeps working.
+    json!({"total": total, "offset": offset, "limit": limit, "docs": page, "documents": page.clone(),
         "groupBy": if group_by.is_empty() { Value::Null } else { json!(group_by) },
         "groupKeys": if group_keys.is_empty() { Value::Null } else { json!(group_keys) }})
 }
@@ -273,6 +275,9 @@ pub fn stats(docs: &[(Value, u64)]) -> Value {
 
 fn csv_cell(v: &Value) -> String {
     let text = as_text(v);
+    // A spreadsheet runs any cell starting with =, +, - or @ as a formula, so exported values are
+    // defused with a leading apostrophe before quoting.
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text };
     if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text }
 }
 
@@ -416,5 +421,8 @@ mod tests {
         assert!(text.contains("\r\n"));
         let quoted = csv(&[(json!({"id": "x", "name": "a,b\"c.pdf"}), 0)], &[json!("name")]);
         assert!(quoted.contains("\"a,b\"\"c.pdf\""));
+        let guarded = csv(&[(json!({"id": "y", "name": "=HYPERLINK(\"http://x\")", "correspondent": "+201234567890"}), 0)], &[json!("name"), json!("correspondent")]);
+        assert!(guarded.contains("'=HYPERLINK"), "a formula is defused: {guarded}");
+        assert!(guarded.contains("'+201234567890"), "a leading plus is defused too");
     }
 }

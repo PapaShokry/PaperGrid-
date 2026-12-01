@@ -41,17 +41,47 @@ fn free_target(target: &Path) -> R<()> {
 }
 
 fn cross_device(err: &std::io::Error) -> bool {
-    // EXDEV on Unix, ERROR_NOT_SAME_DEVICE on Windows.
-    matches!(err.raw_os_error(), Some(18) | Some(17))
+    // EXDEV is 18 on Unix. On Windows the same condition is ERROR_NOT_SAME_DEVICE (17); 17 is
+    // EEXIST on Unix, so it must never be read as a cross-device move there.
+    #[cfg(windows)]
+    { matches!(err.raw_os_error(), Some(17) | Some(18)) }
+    #[cfg(not(windows))]
+    { matches!(err.raw_os_error(), Some(18)) }
 }
 
+fn sha256_file(path: &Path) -> R<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Move without ever replacing a file that appeared after the caller checked the target.
 fn move_file(from: &Path, to: &Path) -> R<()> {
+    // std::fs::rename replaces an existing file on Windows, so the target is claimed with a
+    // create-new handle first and only then handed to rename; a racing file is refused, not lost.
+    match fs::OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(handle) => { drop(handle); fs::remove_file(to)?; }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(error("a file already exists at that path")),
+        Err(e) => return Err(e.into())
+    }
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if cross_device(&e) => {
-            fs::copy(from, to)?;
-            let copied = fs::metadata(to)?.len();
-            if copied != fs::metadata(from)?.len() { let _ = fs::remove_file(to); return Err(error("the copy did not finish; the original is untouched")); }
+            let before = sha256_file(from)?;
+            {
+                // create_new again, so the copy itself can never overwrite a racing file.
+                let mut source = fs::File::open(from)?;
+                let mut target = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+                std::io::copy(&mut source, &mut target)?;
+                target.sync_all()?;
+            }
+            let after = sha256_file(to)?;
+            if after != before {
+                let _ = fs::remove_file(to);
+                return Err(error("the copy did not match the original; the original is untouched"));
+            }
             fs::remove_file(from)?;
             Ok(())
         }
@@ -145,14 +175,22 @@ pub fn trash(data_dir: &Path, root: &Path, current: &Path, id: &str, name: &str)
     Ok(json!({"trashed": true, "trashPath": target.to_string_lossy(), "originalPath": real.to_string_lossy()}))
 }
 
-/// Put a trashed file back where it was. It never replaces an existing file.
-pub fn restore(trash_path: &Path, dest: &Path) -> R<Value> {
+/// Put a trashed file back into a watched folder. It never replaces an existing file and never
+/// writes outside the roots the user added.
+pub fn restore(trash_path: &Path, root: &Path, dest: &Path) -> R<Value> {
     let meta = fs::symlink_metadata(trash_path).map_err(|_| error("the file is not in the trash"))?;
     if meta.file_type().is_symlink() { return Err(error("refusing to restore a symbolic link")); }
-    if let Some(parent) = dest.parent() { fs::create_dir_all(parent)?; }
-    free_target(dest)?;
-    move_file(trash_path, dest)?;
-    Ok(json!({"restored": true, "path": dest.to_string_lossy()}))
+    let canonical_root = root.canonicalize().map_err(|_| error("the watched folder is not reachable"))?;
+    let parent = dest.parent().ok_or_else(|| error("the restore path has no folder"))?;
+    fs::create_dir_all(parent)?;
+    let real_parent = parent.canonicalize()?;
+    if real_parent != canonical_root && !real_parent.starts_with(&canonical_root) {
+        return Err(error("the restore path is outside its watched folder; refusing to write there"));
+    }
+    let target = real_parent.join(dest.file_name().ok_or_else(|| error("the restore path has no file name"))?);
+    free_target(&target)?;
+    move_file(trash_path, &target)?;
+    Ok(json!({"restored": true, "path": target.to_string_lossy()}))
 }
 
 /// Open the file's folder with the file selected, the way the Node engine does.
@@ -177,7 +215,7 @@ pub fn run(args: &[String]) -> R<Value> {
         "files-rename" => rename(Path::new(&need("--root")?), Path::new(&need("--path")?), &need("--name")?),
         "files-move" => move_to(Path::new(&need("--root")?), Path::new(&need("--path")?), &flag("--folder").unwrap_or_default(), flag("--name").as_deref()),
         "files-trash" => trash(Path::new(&need("--data-dir")?), Path::new(&need("--root")?), Path::new(&need("--path")?), &need("--id")?, &need("--name")?),
-        "files-restore" => restore(Path::new(&need("--trash-path")?), Path::new(&need("--dest")?)),
+        "files-restore" => restore(Path::new(&need("--trash-path")?), Path::new(&need("--root")?), Path::new(&need("--dest")?)),
         "files-reveal" => reveal(Path::new(&need("--path")?)),
         other => Err(error(&format!("unknown files command: {other}")))
     }
@@ -269,13 +307,14 @@ mod tests {
         let stored = PathBuf::from(out["trashPath"].as_str().unwrap());
         assert!(stored.is_file());
         assert!(stored.file_name().unwrap().to_string_lossy().starts_with("doc_abc__"));
-        assert!(restore(&stored, &file).is_ok());
+        assert!(restore(&stored, &root, &file).is_ok());
         assert!(file.is_file());
-        assert!(restore(&stored, &file).is_err(), "a file that is already gone cannot be restored twice");
+        assert!(restore(&stored, &root, &file).is_err(), "a file that is already gone cannot be restored twice");
         let out = trash(&data, &root, &file, "doc_abc", "فاتورة.pdf").unwrap();
         let stored = PathBuf::from(out["trashPath"].as_str().unwrap());
         fs::write(&file, b"new file").unwrap();
-        assert!(restore(&stored, &file).is_err(), "restore never replaces a file that came back");
+        assert!(restore(&stored, &root, &file).is_err(), "restore never replaces a file that came back");
+        assert!(restore(&stored, &root, &dir.join("elsewhere/فاتورة.pdf")).is_err(), "restore stays inside a watched folder");
         let _ = fs::remove_dir_all(dir);
     }
 

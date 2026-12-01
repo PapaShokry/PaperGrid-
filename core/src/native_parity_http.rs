@@ -38,8 +38,16 @@ pub fn handle(parity: &mut Parity, method: &str, path: &str, query: &[(String, S
         ("PATCH", ["api", "settings"]) => {
             let parsed = match body() { Ok(v) => v, Err(e) => return refused(&e) };
             let revision = parsed.get("revision").and_then(Value::as_u64);
-            let patch = parsed.get("patch").unwrap_or(&parsed);
-            match parity.patch_settings(patch, revision) { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) }
+            // The revision is the caller's concurrency token, not a setting, so it never reaches the patch.
+            let patch = match parsed.get("patch") {
+                Some(patch) => patch.clone(),
+                None => {
+                    let mut body = parsed.clone();
+                    if let Some(obj) = body.as_object_mut() { obj.remove("revision"); }
+                    body
+                }
+            };
+            match parity.patch_settings(&patch, revision) { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) }
         }
         ("GET", ["api", "registries"]) => match parity.registries() { Ok(v) => reply(200, v), Err(e) => refused(&e.to_string()) },
         ("POST", ["api", "registries", kind]) => {
@@ -267,8 +275,9 @@ mod tests {
         let (status, view) = call(&mut parity, "GET", "/api/settings", "");
         assert_eq!(status, 200);
         assert_eq!(view["settings"]["port"], json!(8737));
-        let (status, saved) = call(&mut parity, "PATCH", "/api/settings", r##"{"watch":false,"ai":{"apiKey":"sk-hidden"}}"##);
+        let (status, saved) = call(&mut parity, "PATCH", "/api/settings", r##"{"revision":1,"watch":false,"ai":{"apiKey":"sk-hidden"}}"##);
         assert_eq!(status, 200);
+        assert_eq!(saved["revision"], json!(2));
         assert_eq!(saved["settings"]["watch"], json!(false));
         assert!(!saved.to_string().contains("sk-hidden"));
         let (status, _) = call(&mut parity, "PATCH", "/api/settings", r##"{"revision":1,"watch":true}"##);

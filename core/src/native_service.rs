@@ -3,6 +3,23 @@ use serde_json::{json,Value};
 use std::{fs,path::Path,io::Write};
 use tiny_http::{Header,Method,Response,Server,StatusCode};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
+/// Paths the parity router answers: the table's own API surface.
+fn is_parity_path(path:&str)->bool{
+    matches!(path,"/api/settings"|"/api/registries"|"/api/fields"|"/api/views"|"/api/rules"|"/api/rules/test"|"/api/rules/plan"|"/api/schema"|"/api/folders"|"/api/stats"|"/api/export.csv"|"/api/docs")
+        || path.starts_with("/api/registries/")||path.starts_with("/api/fields/")||path.starts_with("/api/views/")||path.starts_with("/api/rules/")
+}
+
+/// Read a request body with a hard cap, so an oversized body is refused before it is buffered.
+fn read_bounded(req:&mut tiny_http::Request,limit:usize)->Option<Vec<u8>>{
+    use std::io::Read;
+    // A request without a declared length (GET, DELETE) has no body to read.
+    let len=match req.body_length(){Some(n)=>n as usize,None=>return Some(Vec::new())};
+    if len>limit{return None;}
+    let mut bytes=Vec::with_capacity(len);
+    let mut limited=Read::take(req.as_reader(),(limit+1) as u64);
+    match limited.read_to_end(&mut bytes){Ok(_) if bytes.len()<=limit=>Some(bytes),_=>None}
+}
+
 pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_write:bool,roots:Vec<std::path::PathBuf>)->R<()> {
     let token=fs::read_to_string(token_file)?;let token=token.trim();
     if token.len()<32 || token.chars().any(char::is_whitespace){return Err("token must have at least 32 non-whitespace bytes".into());}
@@ -17,6 +34,9 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
     let mut pending:Option<std::time::Instant>=None;
     let mut last_reconcile=std::time::Instant::now();
+    // The parity store (settings, registries, fields, views, rules, the document query) lives in the
+    // same library. The data directory is on the command line that started this service.
+    let mut parity=crate::native_parity::Parity::open(lib.dir()).ok();
     let server=Server::http(("127.0.0.1",port)).map_err(|e|std::io::Error::other(e.to_string()))?;
     println!("{}",json!({"engine":"rust","storage":"sqlite","address":server.server_addr().to_string(),"readOnly":!allow_write}));std::io::stdout().flush()?;
     loop {
@@ -39,12 +59,28 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
         let params:Vec<_>=form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let param=|key:&str|params.iter().find(|(k,_)|k==key).map(|(_,v)|v.as_str());
         if reject_window.elapsed()>=std::time::Duration::from_secs(60){rejected=0;reject_window=std::time::Instant::now();}
+        let mut content_type="application/json; charset=utf-8".to_string();
+        let mut text_body:Option<String>=None;
         let mut event=match path.as_str(){"/api/health"=>"health","/api/status"=>"status","/api/docs"=>"documents","/api/doc"=>"document","/api/history"=>"history","/api/inventory"=>"inventory","/api/watch"=>"watch","/api/text-search"=>"text-search","/mcp"=>"mcp",_=>"unknown-route"};
         let authorized=crate::library::constant_eq(auth.as_bytes(),expected.as_bytes());
         let (code,body)=if !host_ok{event="origin-rejected";(403,json!({"error":"invalid host"}))}
         else if !authorized && rejected>=10 {event="rate-limited";(429,json!({"error":"too many unauthorized requests"}))}
         else if !crate::library::constant_eq(auth.as_bytes(),expected.as_bytes()) {rejected+=1;event="authentication-rejected";(401,json!({"error":"unauthorized"}))}
         else if origin {event="origin-rejected";(403,json!({"error":"browser origins disabled"}))}
+        else if is_parity_path(&path) {
+            event="parity";
+            let method=req.method().as_str().to_string();
+            // A GET carries no body, so it is never asked for a content length.
+            let payload=if method=="GET"{Some(Vec::new())}else{read_bounded(&mut req,1024*1024)};
+            if !allow_write && method!="GET" { (403,json!({"error":"write access disabled"})) }
+            else { match payload {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut().and_then(|p|crate::native_parity_http::handle(p,&method,&path,&params,&bytes)) {
+                    Some(r) => { if let Some((ct,text))=r.text { content_type=ct; text_body=Some(text); } (r.status,r.body) }
+                    None => (404,json!({"error":"route unavailable"}))
+                }
+            } }
+        }
         else if req.method()==&Method::Get {
             let result=match path.as_str(){
                 "/api/health"=>Ok(json!({"ok":true,"engine":"rust","storage":"sqlite","readOnly":!allow_write})),
@@ -91,8 +127,9 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             }
         }else{event="method-rejected";(405,json!({"error":"method unavailable"}))};
-        let response=Response::from_string(body.to_string()).with_status_code(StatusCode(code))
-            .with_header(Header::from_bytes("Content-Type","application/json; charset=utf-8").unwrap())
+        let payload=text_body.unwrap_or_else(||body.to_string());
+        let response=Response::from_string(payload).with_status_code(StatusCode(code))
+            .with_header(Header::from_bytes("Content-Type".as_bytes(),content_type.as_bytes()).unwrap())
             .with_header(Header::from_bytes("Cache-Control","no-store").unwrap())
             .with_header(Header::from_bytes("X-Content-Type-Options","nosniff").unwrap());
         let _=req.respond(response);
