@@ -27,6 +27,8 @@ const MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// A file that keeps failing (binary content, a transient lock) is retried at most this many
 /// times per content version, then left alone until the file changes again.
 const MAX_ATTEMPTS: u32 = 3;
+/// Longest the loop waits on one PDF during automatic extraction.
+const AUTO_PDF_WAIT_SECS: u64 = 15;
 
 struct Item {
     path: String,
@@ -120,7 +122,10 @@ impl Pending {
         }
         let Some(item) = self.queue.pop_front() else { return };
         self.queued.remove(&item.path);
+        // Automatic extraction waits briefly on a PDF; a user-requested extract keeps the long limit.
+        crate::rich_extract::set_pdf_wait_secs(AUTO_PDF_WAIT_SECS);
         let outcome = lib.extract(Path::new(&item.path));
+        crate::rich_extract::set_pdf_wait_secs(90);
         // Spacing is measured from the end of one extraction to the start of the next, so a slow
         // file still leaves the loop quiet time before the next one begins.
         self.last = Some(Instant::now());
@@ -135,6 +140,8 @@ impl Pending {
                 } else {
                     *entry = ((item.size, item.mtime), 1);
                 }
+                // A timed-out file is parked at once: retrying would only start another runaway parse.
+                if e.to_string().contains("timed out") { if let Some(en) = self.attempts.get_mut(&item.path) { en.1 = MAX_ATTEMPTS; } }
                 let _ = lib.log("extract-failed", 422);
                 eprintln!("Text extraction failed for {}: {e}", item.path);
             }
