@@ -469,3 +469,34 @@ test('Content-version lifecycle: scan merge and extraction bump revisions once, 
     assert.equal(hist[0].after.notes, 'reviewed');
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
+
+test('Parity routes are served with auth, and CSV export neutralizes spreadsheet formulas', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-parity-csv-'));
+  let child;
+  try {
+    const data = makeLibrary(base, [
+      { id: 'a', name: '=HYPERLINK("http://evil.invalid","click")', notes: '+cmd', versions: [] },
+      { id: 'c', name: 'عادي.pdf', notes: 'طبيعي', versions: [] }
+    ]);
+    const token = 'a'.repeat(48);
+    const tf = path.join(base, 'token');
+    fs.writeFileSync(tf, token);
+    child = spawn(bin, ['native-serve', '--data-dir', data, '--token-file', tf, '--port', '0'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const url = await new Promise((resolve, reject) => {
+      let out = '';
+      const timer = setTimeout(() => reject(new Error('no start')), 10000);
+      child.stdout.on('data', (d) => { out += d; if (out.includes('\n')) { clearTimeout(timer); resolve('http://' + JSON.parse(out.trim()).address); } });
+      child.once('exit', (c) => reject(new Error('exited ' + c)));
+    });
+    const headers = { Authorization: 'Bearer ' + token };
+    for (const r of ['settings', 'stats', 'folders', 'schema', 'registries', 'fields', 'views', 'rules']) {
+      assert.equal((await fetch(url + '/api/' + r)).status, 401, r + ' needs auth');
+      assert.equal((await fetch(url + '/api/' + r, { headers })).status, 200, r + ' served');
+    }
+    const csv = await (await fetch(url + '/api/export.csv?fields=name,notes', { headers })).text();
+    for (const line of csv.split('\r\n').slice(1).filter(Boolean)) {
+      assert.ok(!/^"?[=+\-@]/.test(line), 'cell starts with a formula character: ' + line);
+    }
+    assert.ok(csv.includes('عادي.pdf'), 'Arabic stays readable');
+  } finally { if (child) child.kill(); fs.rmSync(base, { recursive: true, force: true }); }
+});
