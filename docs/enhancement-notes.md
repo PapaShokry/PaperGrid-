@@ -10,3 +10,8 @@ Done on main:
 - UI: public/js/tree.js (cut/copy/paste, Move to / Copy to picker, confirm dialog from the dry run, undo toast, drag and drop onto tree folders, right-click menu, Ctrl+X/C/V), sidebar.js tree (remembered open state, arrow keys, Expand/Collapse, New folder, drop highlight), data.js (bulk buttons, paste chip, draggable rows), ui16.css; test/native-ui-transfer.test.js.
 Rules kept: confirm before any file change, never overwrite (skip or "(2)"), undo for moves and copies, root-bound (files of another watched folder are left out).
 Next: report SHAs to main, cherry-pick to rust-standalone through the release owner, then polish (copy across watched folders is refused by design).
+
+## STATUS 00:12 EET (enhancement agent)
+- On main: dbb73cb files copy, 1a82830 fileops backend, f751fdb tree/transfer UI, 7370b8e index status + needs filter.
+- CI on 7370b8e (Windows): 132 pass, 2 fail. Mine: transfer test asserted clip cleared before the UI finished (fixed by waiting). Other failure is the rename UI test (parity owner).
+- Next: confirm CI green on the fix, then hand the head to the release owner for rust-standalone.
