@@ -15,15 +15,15 @@ test('Rust UI: rename modal previews, confirms, renames on disk and undoes', { s
     // Token chip inserts, then preview shows the new names with nothing renamed yet.
     await page.eval("(() => { document.getElementById('rnT').value = ''; document.querySelector('[data-tok=\"original\"]').click(); document.getElementById('rnCase').value = 'upper'; document.getElementById('rnPrev').click(); })()");
     await page.waitFor("document.getElementById('rnOut').textContent.includes('BETA.txt') || document.getElementById('rnOut').textContent.includes('BETA')", 10000);
-    assert.ok(fs.existsSync(path.join(root, 'beta.txt')), 'preview left the file alone');
+    assert.ok(fs.readdirSync(root).includes('beta.txt'), 'preview left the file alone');
     assert.equal(await page.eval("document.getElementById('rnGo').disabled"), false);
     // Save as a named rule.
     await page.eval("document.getElementById('rnSave').click()");
     assert.ok(await poll(async () => (await ui.api('api/naming/schemes')).json.schemes.length === 1, 8000), 'rule saved');
     // Apply, then undo.
     await page.eval("document.getElementById('rnGo').click()");
-    assert.ok(await poll(async () => fs.existsSync(path.join(root, 'BETA.txt')) || fs.readdirSync(root).includes('BETA.txt'), 10000), 'renamed on disk: ' + fs.readdirSync(root));
-    assert.equal(fs.existsSync(path.join(root, 'beta.txt')) && !fs.readdirSync(root).includes('BETA.txt'), false);
+    assert.ok(await poll(async () => fs.readdirSync(root).includes('BETA.txt'), 10000), 'renamed on disk: ' + fs.readdirSync(root));
+    assert.equal(fs.readdirSync(root).includes('beta.txt'), false);
     await page.waitFor("Array.from(document.querySelectorAll('#rnOut button')).some((b) => /Undo/.test(b.textContent))", 5000);
     await page.screenshot(path.join(require('os').tmpdir(), 'naming-modal.png'));
     await page.eval("Array.from(document.querySelectorAll('#rnOut button')).find((b) => /Undo/.test(b.textContent)).click()");
