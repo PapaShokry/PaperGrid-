@@ -24,6 +24,7 @@ mod rich_extract;
 mod model_queue;
 mod model_apply;
 mod native_models;
+mod native_index;
 mod native_service;
 mod native_mcp;
 mod native_remote;

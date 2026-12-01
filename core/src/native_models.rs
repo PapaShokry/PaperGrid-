@@ -37,6 +37,8 @@ pub struct Models {
     batches: Vec<Batch>,
     stop: Arc<AtomicBool>,
     pub worker_error: Option<String>,
+    auto_last: Option<std::time::Instant>,
+    auto_kind: HashMap<String, std::time::Instant>,
 }
 
 pub struct Ctx<'a> { pub path: &'a str, pub params: &'a [(String, String)], pub parity: &'a mut Parity, pub lib: &'a mut Storage, pub allow_write: bool }
@@ -145,10 +147,11 @@ fn wait_job(dir: &Path, id: i64, secs: u64, need_apply: bool) -> Result<Value, S
 
 pub fn claims(method: &str, path: &str) -> bool {
     match (method, path) {
-        ("GET", "/api/providers") | ("POST", "/api/providers/models") | ("GET", "/api/ollama/status") | ("GET", "/api/ai/requests") | ("GET", "/api/v1/docs") => true,
+        ("GET", "/api/indexing/status") | ("GET", "/api/indexing/needs") | ("GET", "/api/providers") | ("POST", "/api/providers/models") | ("GET", "/api/ollama/status") | ("GET", "/api/ai/requests") | ("GET", "/api/v1/docs") => true,
         ("POST", "/api/ollama/host") | ("POST", "/api/ollama/pull") | ("POST", "/api/ollama/use") | ("POST", "/api/ollama/cancel") | ("POST", "/api/ollama/delete") => true,
         ("POST", "/api/settings/test-ai") | ("POST", "/api/settings/test-vlm") | ("POST", "/api/settings/test-embed") => true,
         ("POST", "/api/ask") | ("POST", "/api/v1/ask") => true,
+        ("GET", p) if p.starts_with("/api/docs/") && p.ends_with("/needs") => true,
         ("POST", p) if p.starts_with("/api/batch/") => matches!(&p["/api/batch/".len()..], "ocr" | "summary" | "enrich" | "embed"),
         ("POST", p) if p.starts_with("/api/docs/") => matches!(p["/api/docs/".len()..].split_once('/'), Some((_, "ocr")) | Some((_, "summarize")) | Some((_, "enrich"))),
         _ => false,
@@ -164,7 +167,7 @@ impl Models {
         // The worker holds the lock; the service uses its own connection to the same queue file.
         let q = Queue::attach(dir).or_else(|_| { std::thread::sleep(Duration::from_millis(200)); Queue::attach(dir) })?;
         q.ensure_schema()?;
-        Ok(Models { dir: dir.to_path_buf(), q, cfg, hub, pulls: Arc::new(Mutex::new(Vec::new())), cancels: Arc::new(Mutex::new(HashMap::new())), batches: Vec::new(), stop, worker_error })
+        Ok(Models { dir: dir.to_path_buf(), q, cfg, hub, pulls: Arc::new(Mutex::new(Vec::new())), cancels: Arc::new(Mutex::new(HashMap::new())), batches: Vec::new(), stop, worker_error, auto_last: None, auto_kind: HashMap::new() })
     }
     pub fn refresh(&self, parity: &Parity) { if let Ok(v) = parity.model_settings() { if let Ok(mut c) = self.cfg.lock() { *c = v; } } }
     fn cfg(&self) -> Value { self.cfg.lock().map(|c| c.clone()).unwrap_or(Value::Null) }
@@ -173,6 +176,7 @@ impl Models {
     /// Called from the service loop: applies finished jobs to the library and reports batch progress.
     pub fn pump(&mut self, lib: &mut Storage, parity: Option<&mut crate::native_parity::Parity>) {
         if let Ok(v) = model_apply::apply_done_with(&self.q, lib, parity) { if v["applied"].as_u64().unwrap_or(0) + v["refused"].as_u64().unwrap_or(0) > 0 { self.hub.broadcast("library.changed", &json!({"models": true})); } }
+        self.auto_queue(lib);
         let mut finished = Vec::new();
         for (i, b) in self.batches.iter_mut().enumerate() {
             let (mut done, mut failed) = (0u64, 0u64);
@@ -188,6 +192,24 @@ impl Models {
         for i in finished.into_iter().rev() { self.batches.remove(i); }
     }
 
+    /// Background model work without a click, at most every 10 s and only for what is switched on:
+    /// embeddings whenever the embedding model is enabled (they feed search), OCR and summaries only
+    /// when their indexing mode is "auto". Mode "ask" or "off" never queues them by itself.
+    fn auto_queue(&mut self, lib: &Storage) {
+        if self.auto_last.map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false) { return; }
+        self.auto_last = Some(std::time::Instant::now());
+        let cfg = self.cfg();
+        let want = [("embed", cfg["embed"]["enabled"] == true), ("ocr", cfg["vlm"]["enabled"] == true && crate::native_index::mode(&cfg, "ocr") == "auto"),
+            ("summary", cfg["ai"]["enabled"] == true && crate::native_index::mode(&cfg, "ai") == "auto")];
+        for (kind, on) in want {
+            if !on || self.batches.iter().any(|b| b.kind == kind) { continue; }
+            // A failing provider must not be retried (and toasted) every pass: one automatic batch per kind every 5 minutes.
+            if self.auto_kind.get(kind).map(|t| t.elapsed() < Duration::from_secs(300)).unwrap_or(false) { continue; }
+            self.auto_kind.insert(kind.to_string(), std::time::Instant::now());
+            if let Ok(Some(batch)) = self.enqueue_batch(kind, 200, lib) { self.batches.push(batch); }
+        }
+    }
+
     /// Handles one claimed request and responds to it (now, or from a worker thread).
     pub fn serve(&mut self, mut req: Request, method: &str, ctx: Ctx) -> &'static str {
         self.refresh(ctx.parity);
@@ -196,6 +218,21 @@ impl Models {
         let cfg = self.cfg();
         let mutating = |req: Request, allow: bool| -> Option<Request> { if allow { Some(req) } else { respond(req, 403, json!({"error": "write access disabled"})); None } };
         match (method, path.as_str()) {
+            ("GET", "/api/indexing/status") => {
+                let running = self.batches.len() as u64;
+                match crate::native_index::status(&self.dir, &cfg, running) { Ok(v) => respond(req, 200, v), Err(e) => respond(req, 500, json!({"error": e.to_string()})) }
+                "indexing-status"
+            }
+            ("GET", "/api/indexing/needs") => {
+                let limit = param("limit").and_then(|a| a.parse().ok()).unwrap_or(200);
+                match crate::native_index::needs_list(&self.dir, &cfg, param("kind").as_deref(), limit) { Ok(v) => respond(req, 200, v), Err(e) => respond(req, 500, json!({"error": e.to_string()})) }
+                "indexing-needs"
+            }
+            ("GET", p) if p.starts_with("/api/docs/") && p.ends_with("/needs") => {
+                let id = &p["/api/docs/".len()..p.len() - "/needs".len()];
+                match crate::native_index::needs_one(&self.dir, &cfg, id) { Ok(Some(v)) => respond(req, 200, v), Ok(None) => respond(req, 404, json!({"error": "Document not found"})), Err(e) => respond(req, 500, json!({"error": e.to_string()})) }
+                "doc-needs"
+            }
             ("GET", "/api/providers") => { respond(req, 200, serde_json::from_str(include_str!("providers.json")).unwrap_or(Value::Null)); "providers" }
             ("GET", "/api/ai/requests") => { respond(req, 200, json!({"requests": model_queue::request_list(param("after").and_then(|a| a.parse().ok()).unwrap_or(0))})); "ai-requests" }
             ("POST", "/api/providers/models") => {
