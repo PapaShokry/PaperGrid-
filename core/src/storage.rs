@@ -41,6 +41,47 @@ fn is_protected_folder(key:&str)->bool{
 
 /// The one identity a file has, whatever path the caller or the OS handed us: resolved when the
 /// path exists, separators normalised, the Windows extended prefix removed and case folded there.
+/// How much a legacy record carries that the user typed: tags, notes, custom fields, a summary, versions.
+fn legacy_weight(d:&Value)->usize{
+    d["tags"].as_array().map(|a|a.len()).unwrap_or(0)*3
+    +usize::from(d["notes"].as_str().map(|n|!n.trim().is_empty()).unwrap_or(false))*5
+    +d["custom"].as_object().map(|o|o.len()).unwrap_or(0)*3
+    +usize::from(d["summary"].as_str().map(|n|!n.trim().is_empty()).unwrap_or(false))*2
+    +d["versions"].as_array().map(|a|a.len()).unwrap_or(0)
+}
+/// Several legacy records for one file become one: the record with the most user work wins, tags and
+/// versions are unioned, notes and custom fields from the others fill gaps or are appended. Returns
+/// the merged record and the ids that were folded into it.
+fn merge_legacy_records(docs:&[Value])->(Value,Vec<String>){
+    if docs.len()==1{return (docs[0].clone(),vec![]);}
+    let mut order:Vec<usize>=(0..docs.len()).collect();
+    order.sort_by(|a,b|legacy_weight(&docs[*b]).cmp(&legacy_weight(&docs[*a])).then(a.cmp(b)));
+    let mut out=docs[order[0]].clone();let mut absorbed=Vec::new();
+    for &i in &order[1..]{
+        let o=&docs[i];absorbed.push(o["id"].as_str().unwrap_or("").to_string());
+        if let Some(tags)=o["tags"].as_array(){
+            let mine=out["tags"].as_array().cloned().unwrap_or_default();let mut all=mine.clone();
+            for t in tags{if !all.contains(t){all.push(t.clone());}}
+            if all.len()!=mine.len(){out["tags"]=json!(all);}
+        }
+        let (a,b)=(out["notes"].as_str().unwrap_or("").trim().to_string(),o["notes"].as_str().unwrap_or("").trim().to_string());
+        if a.is_empty()&&!b.is_empty(){out["notes"]=json!(b);}else if !b.is_empty()&&a!=b&&!a.contains(&b){out["notes"]=json!(format!("{a}\n\n{b}"));}
+        if out["summary"].as_str().unwrap_or("").trim().is_empty()&&!o["summary"].as_str().unwrap_or("").trim().is_empty(){out["summary"]=o["summary"].clone();}
+        if let Some(c)=o["custom"].as_object(){
+            if !out["custom"].is_object(){out["custom"]=json!({});}
+            for (k,v) in c{if out["custom"].get(k).is_none(){out["custom"][k]=v.clone();}}
+        }
+        if let Some(vs)=o["versions"].as_array(){
+            let mut all=out["versions"].as_array().cloned().unwrap_or_default();
+            for v in vs{if !all.contains(v){all.push(v.clone());}}
+            let stamp=|v:&Value|v["at"].as_str().or_else(||v["createdAt"].as_str()).unwrap_or("").to_string();
+            all.sort_by_key(|v|stamp(v));
+            out["versions"]=json!(all);
+        }
+    }
+    (out,absorbed)
+}
+
 pub fn path_key(path:&Path)->String {
     let resolved=path.canonicalize().unwrap_or_else(|_|path.to_path_buf());
     path_key_lexical(&resolved)
@@ -75,6 +116,7 @@ impl Storage {
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS merged_ids (old_id TEXT PRIMARY KEY, kept_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS embedding_chunks (id TEXT NOT NULL, n INTEGER NOT NULL, sha256 TEXT NOT NULL, model TEXT NOT NULL, start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, vector TEXT NOT NULL, PRIMARY KEY(id,n));
             CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS roots (seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, path_key TEXT UNIQUE NOT NULL, json TEXT NOT NULL);
@@ -276,13 +318,29 @@ impl Storage {
         tx.execute("INSERT INTO meta VALUES ('schema','1')", [])?;
         tx.execute("INSERT INTO meta VALUES ('legacy_json',?1)", [std::str::from_utf8(&bytes)?])?;
         tx.execute("INSERT INTO meta VALUES ('source_sha256',?1)", [digest(&bytes)])?;
+        // Every legacy record is kept byte for byte in `documents` (the verified snapshot, and the way
+        // back). The live table holds one record per file: records that resolve to the same path are
+        // merged, never dropped and never fatal.
+        let mut seen_ids=std::collections::HashSet::new();
+        let mut groups:Vec<(String,Vec<Value>)>=Vec::new();
+        let mut index:std::collections::HashMap<String,usize>=std::collections::HashMap::new();
         for d in db["documents"].as_array().ok_or("missing documents")? {
-            tx.execute("INSERT INTO documents VALUES (?1,?2)", params![d["id"].as_str().ok_or("missing document id")?, d.to_string()])?;
+            let id=d["id"].as_str().ok_or("a legacy record has no id")?;
+            if !seen_ids.insert(id.to_string()){return Err(error(&format!("the old library lists the id {id} twice; open the old app, let it repair the library, then migrate again")));}
+            tx.execute("INSERT INTO documents VALUES (?1,?2)", params![id, d.to_string()])?;
             if let Some(path)=d["path"].as_str().filter(|p|!p.is_empty()) {
                 let key=path_key(Path::new(path));
-                tx.execute("INSERT INTO live_documents(id,path_key,json,revision) VALUES (?1,?2,?3,0)",params![d["id"].as_str(),key,d.to_string()])?;
+                match index.get(&key){Some(i)=>groups[*i].1.push(d.clone()),None=>{index.insert(key.clone(),groups.len());groups.push((key,vec![d.clone()]));}}
             }
         }
+        let mut merged_records=0u64;let mut merge_report:Vec<Value>=Vec::new();
+        for (key,docs) in &groups {
+            let (doc,absorbed)=merge_legacy_records(docs);
+            for old in &absorbed{tx.execute("INSERT OR IGNORE INTO merged_ids(old_id,kept_id) VALUES (?1,?2)",params![old,doc["id"].as_str()])?;}
+            if !absorbed.is_empty(){merged_records+=absorbed.len() as u64;if merge_report.len()<200{merge_report.push(json!({"kept":doc["id"],"merged":absorbed}));}}
+            tx.execute("INSERT INTO live_documents(id,path_key,json,revision) VALUES (?1,?2,?3,0)",params![doc["id"].as_str(),key,doc.to_string()])?;
+        }
+        tx.execute("INSERT INTO meta VALUES ('import_merge',?1)", [json!({"merged":merged_records,"groups":merge_report}).to_string()])?;
         // Re-read the source before committing. The old engine must stay closed during import.
         if fs::read(source.join("db.json"))? != bytes { return Err(error("source changed during import; transaction rolled back")); }
         if let Some(roots)=db["roots"].as_array(){for root in roots{
@@ -293,7 +351,7 @@ impl Storage {
         }}
         tx.commit()?;
         self.verify()?;
-        self.status()
+        let mut st=self.status()?;st["mergedDuplicates"]=json!(merged_records);Ok(st)
     }
     pub fn verify(&self) -> R<()> {
         let check: String = self.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -314,12 +372,12 @@ impl Storage {
     }
     pub fn status(&self) -> R<Value> {
         self.verify()?;
-        let mut stmt=self.conn.prepare("SELECT json FROM live_documents UNION ALL SELECT json FROM documents WHERE id NOT IN (SELECT id FROM live_documents)")?;
+        let mut stmt=self.conn.prepare("SELECT json FROM live_documents UNION ALL SELECT json FROM documents WHERE id NOT IN (SELECT id FROM live_documents UNION SELECT old_id FROM merged_ids)")?;
         let mut rows=stmt.query([])?;let mut documents=0usize;let mut versions=0usize;
         while let Some(row)=rows.next()?{let d:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;documents+=1;versions+=d["versions"].as_array().map_or(0,Vec::len);}
         let imported:u64=self.conn.query_row("SELECT count(*) FROM documents",[],|r|r.get(0))?;
         let on_disk:u64=self.conn.query_row("SELECT count(*) FROM live_documents",[],|r|r.get(0))?;
-        let unlinked:u64=self.conn.query_row("SELECT count(*) FROM documents WHERE id NOT IN (SELECT id FROM live_documents)",[],|r|r.get(0))?;
+        let unlinked:u64=self.conn.query_row("SELECT count(*) FROM documents WHERE id NOT IN (SELECT id FROM live_documents UNION SELECT old_id FROM merged_ids)",[],|r|r.get(0))?;
         Ok(json!({"engine":"rust","phase":2,"storage":"sqlite","documents":documents,
             "imported":imported,"onDisk":on_disk,"unlinkedImported":unlinked,
             "versions":versions,"verified":true}))
@@ -609,7 +667,7 @@ impl Storage {
     }
     pub fn search(&self, query: &str, offset: usize, limit: usize) -> R<Value> {
         let q=crate::norm::normalize(query);let terms:Vec<&str>=q.split_whitespace().collect();
-        let mut stmt=self.conn.prepare("SELECT json,revision FROM live_documents UNION ALL SELECT COALESCE(e.json,d.json),COALESCE(e.revision,0) FROM documents d LEFT JOIN edits e ON e.id=d.id WHERE d.id NOT IN (SELECT id FROM live_documents)")?;
+        let mut stmt=self.conn.prepare("SELECT json,revision FROM live_documents UNION ALL SELECT COALESCE(e.json,d.json),COALESCE(e.revision,0) FROM documents d LEFT JOIN edits e ON e.id=d.id WHERE d.id NOT IN (SELECT id FROM live_documents UNION SELECT old_id FROM merged_ids)")?;
         let mut rows=stmt.query([])?;let mut total=0;let mut documents=Vec::new();
         while let Some(row)=rows.next()? {
             let doc:Value=serde_json::from_str(&row.get::<_,String>(0)?)?;
@@ -710,7 +768,14 @@ pub fn run(args: &[String]) -> R<Value> {
             let source = arg("--source")?; let output = arg("--output")?;
             // Separate new destination required. Never open a legacy directory as the native store.
             fs::create_dir(&output)?;
-            Storage::open(&output, true)?.import(&source)
+            Storage::open(&output, true)?.import(&source).map_err(|e|{
+                let m=e.to_string();
+                let plain=if m.contains("UNIQUE constraint"){"the old library has records that could not be reconciled (two entries claim the same identity). Nothing was changed. Keep the old app and send the diagnostics file."}
+                    else if m.contains("No such file")||m.contains("os error 2"){"a file or folder the migration needs is missing. Nothing was changed."}
+                    else if m.contains("os error 5")||m.contains("os error 32")||m.contains("Access is denied"){"a file is locked by another program. Close PaperGrid and OneDrive sync for that folder, then try again. Nothing was changed."}
+                    else {return e;};
+                error(&format!("{plain} (technical detail: {m})")).into()
+            })
         },
         "native-mcp" => { crate::native_mcp::serve(Storage::open(&arg("--data-dir")?,false)?)?; Ok(Value::Null) },
         "native-serve" => {
@@ -1059,6 +1124,40 @@ mod trash_survival_tests {
         let b_doc=docs["documents"].as_array().unwrap().iter().find(|d|d["document"]["name"]=="b.txt").unwrap();
         assert_ne!(b_doc["document"]["missing"],serde_json::json!(true),"a document in an unreachable folder is not marked missing");
         assert_eq!(store.roots().unwrap().len(),2);
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn duplicate_legacy_records_for_one_file_are_merged_not_fatal() {
+        let base=std::env::temp_dir().join(format!("pg-dupimport-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let src=base.join("legacy");fs::create_dir(&src).unwrap();
+        let file=base.join("a.txt");fs::write(&file,"x").unwrap();
+        let other=base.join("b.txt");fs::write(&other,"y").unwrap();
+        let p=file.to_string_lossy().to_string();
+        // The same file under three ids, one spelled with different separators and case on Windows.
+        let spelled=if cfg!(windows){p.replace('\\',"/").to_uppercase()}else{format!("{}/./a.txt",base.to_string_lossy())};
+        let db=serde_json::json!({"version":1,"documents":[
+            {"id":"d1","name":"a.txt","path":p,"tags":[],"notes":"","versions":[]},
+            {"id":"d2","name":"a.txt","path":spelled,"tags":["t1","t2"],"notes":"important","custom":{"k":"v"},"versions":[{"at":"2026-01-02","sha256":"s2"}]},
+            {"id":"d3","name":"a.txt","path":p,"tags":["t2","t3"],"notes":"","versions":[{"at":"2026-01-01","sha256":"s1"},{"at":"2026-01-02","sha256":"s2"}]},
+            {"id":"d4","name":"b.txt","path":other.to_string_lossy(),"tags":[],"notes":"","versions":[]}]});
+        fs::write(src.join("db.json"),db.to_string()).unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();
+        let st=store.import(&src).unwrap();
+        assert_eq!(st["mergedDuplicates"],serde_json::json!(2));
+        let docs=store.search("",0,10).unwrap();
+        assert_eq!(docs["documents"].as_array().unwrap().len(),2,"one record per file");
+        let kept=store.document("d2").unwrap();
+        assert_eq!(kept["document"]["tags"],serde_json::json!(["t1","t2","t3"]),"tags are merged");
+        assert_eq!(kept["document"]["notes"],serde_json::json!("important"));
+        assert_eq!(kept["document"]["custom"]["k"],serde_json::json!("v"));
+        let vs=kept["document"]["versions"].as_array().unwrap();
+        assert_eq!(vs.len(),2,"versions from both are kept once");
+        assert_eq!(vs[0]["sha256"],serde_json::json!("s1"));
+        // Nothing is lost: all four legacy records stay in the verified snapshot.
+        let n:u64=store.conn.query_row("SELECT count(*) FROM documents",[],|r|r.get(0)).unwrap();
+        assert_eq!(n,4);
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }

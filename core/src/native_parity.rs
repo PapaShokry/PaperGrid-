@@ -475,7 +475,7 @@ impl Parity {
         let sql = if live.is_some() {
             // Current documents: the lifecycle owner's live rows plus any imported record it has not
             // touched yet, exactly the union its own search reads.
-            "SELECT json, revision FROM live_documents UNION ALL SELECT COALESCE(e.json, d.json), COALESCE(e.revision, 0) FROM documents d LEFT JOIN edits e ON e.id = d.id WHERE d.id NOT IN (SELECT id FROM live_documents)"
+            "SELECT json, revision FROM live_documents UNION ALL SELECT COALESCE(e.json, d.json), COALESCE(e.revision, 0) FROM documents d LEFT JOIN edits e ON e.id = d.id WHERE d.id NOT IN (SELECT id FROM live_documents UNION SELECT old_id FROM merged_ids)"
         } else {
             "SELECT COALESCE(e.json, d.json), COALESCE(e.revision, 0) FROM documents d LEFT JOIN edits e ON e.id = d.id ORDER BY d.id"
         };
