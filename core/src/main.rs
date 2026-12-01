@@ -12,6 +12,7 @@ mod native_rules;
 mod native_parity_http;
 mod native_query;
 mod native_boot;
+mod native_apps;
 mod native_docs;
 mod native_files;
 mod native_extract;

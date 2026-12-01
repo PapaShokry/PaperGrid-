@@ -371,6 +371,170 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                 }
             } }
         }
+        // Reminders, tokens, duplicates, naming, charts and webhooks.
+        else if path=="/api/reminders" && req.method()==&Method::Get {
+            event="reminders";
+            let days=param("days").and_then(|s|s.parse().ok()).unwrap_or(60.0);
+            match parity.as_ref() { Some(p)=>crate::native_apps::reminders_collect(&lib,p,days), None=>(503,json!({"error":"parity store unavailable"})) }
+        }
+        else if path=="/api/reminders/ack" && req.method()==&Method::Post {
+            event="reminders"; crate::native_apps::reminders_write_blocked()
+        }
+        else if path=="/api/tokens" && req.method()==&Method::Get {
+            event="tokens"; match parity.as_ref() { Some(p)=>crate::native_apps::tokens_list(p), None=>(503,json!({"error":"parity store unavailable"})) }
+        }
+        else if path=="/api/tokens" && req.method()==&Method::Post {
+            event="tokens";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_apps::token_create(p,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
+        else if path.starts_with("/api/tokens/") && req.method()==&Method::Delete {
+            event="tokens";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match parity.as_mut() { Some(p)=>crate::native_apps::token_delete(p,&path["/api/tokens/".len()..]), None=>(503,json!({"error":"parity store unavailable"})) } }
+        }
+        else if path=="/api/duplicates" && req.method()==&Method::Get {
+            event="duplicates";
+            let min=param("minSize").and_then(|s|s.parse().ok()).unwrap_or(0.0);
+            match parity.as_ref() { Some(p)=>crate::native_apps::duplicates_find(&lib,p,min), None=>(503,json!({"error":"parity store unavailable"})) }
+        }
+        else if path=="/api/duplicates/trash" && req.method()==&Method::Post {
+            event="duplicates";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => {
+                    let parsed=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
+                    let ids:Vec<String>=parsed["ids"].as_array().map(|a|a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                    match parity.as_ref() {
+                        None => (503,json!({"error":"parity store unavailable"})),
+                        Some(p) => {
+                            let (ok,refused)=crate::native_apps::duplicates_check_trash(&lib,p,&ids);
+                            let mut trashed=0u32; let mut failed=Vec::new();
+                            for id in &ok {
+                                let (code,out)=doc_action(&mut lib,&watched,id,"trash",&json!({}));
+                                if code==200 { trashed+=1; } else { failed.push(json!({"id":id,"reason":out["error"]})); }
+                            }
+                            (200,json!({"trashed":trashed,"refused":refused,"failed":failed}))
+                        }
+                    }
+                }
+            } }
+        }
+        else if path=="/api/naming/preview" && req.method()==&Method::Post {
+            event="naming";
+            match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_ref() {
+                    Some(p) => crate::native_apps::naming_preview(&lib,p,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            }
+        }
+        else if path=="/api/naming/apply" && req.method()==&Method::Post {
+            event="naming";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => {
+                    let parsed=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}));
+                    let mut renamed=0u32; let mut failed=Vec::new();
+                    for item in parsed["items"].as_array().cloned().unwrap_or_default() {
+                        let id=item["id"].as_str().unwrap_or(""); let to=item["to"].as_str().unwrap_or("");
+                        if id.is_empty()||to.is_empty() { continue; }
+                        let folder=item.get("toFolder").and_then(Value::as_str);
+                        let (code,out)=match folder {
+                            Some(f) => doc_action(&mut lib,&watched,id,"move",&json!({"folder":f,"name":to})),
+                            None => doc_action(&mut lib,&watched,id,"rename",&json!({"name":to}))
+                        };
+                        if code==200 { renamed+=1; } else { failed.push(json!({"id":id,"error":out["error"]})); }
+                    }
+                    (200,json!({"renamed":renamed,"failed":failed}))
+                }
+            } }
+        }
+        else if path=="/api/charts" && req.method()==&Method::Get {
+            event="charts"; match parity.as_mut() { Some(p)=>crate::native_apps::charts_get(&lib,p), None=>(503,json!({"error":"parity store unavailable"})) }
+        }
+        else if path=="/api/charts" && req.method()==&Method::Post {
+            event="charts";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_apps::chart_add(p,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
+        else if path=="/api/charts/data" && req.method()==&Method::Post {
+            event="charts";
+            match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_ref() {
+                    Some(p) => crate::native_apps::chart_compute(&lib,p,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            }
+        }
+        else if path=="/api/charts/ai" && req.method()==&Method::Post {
+            event="charts"; crate::native_apps::chart_ai()
+        }
+        else if path.starts_with("/api/charts/") && req.method()==&Method::Patch {
+            event="charts";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_apps::chart_update(p,&path["/api/charts/".len()..],&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
+        else if path.starts_with("/api/charts/") && req.method()==&Method::Delete {
+            event="charts";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match parity.as_mut() { Some(p)=>crate::native_apps::chart_delete(p,&path["/api/charts/".len()..]), None=>(503,json!({"error":"parity store unavailable"})) } }
+        }
+        else if path=="/api/webhooks" && req.method()==&Method::Get {
+            event="webhooks"; match parity.as_ref() { Some(p)=>crate::native_apps::webhooks_get(p), None=>(503,json!({"error":"parity store unavailable"})) }
+        }
+        else if path=="/api/webhooks" && req.method()==&Method::Post {
+            event="webhooks";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_apps::webhook_add(p,&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
+        else if path.starts_with("/api/webhooks/") && req.method()==&Method::Post {
+            event="webhooks"; crate::native_apps::webhook_send_blocked()
+        }
+        else if path.starts_with("/api/webhooks/") && req.method()==&Method::Patch {
+            event="webhooks";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match read_bounded(&mut req,1024*1024) {
+                None => (413,json!({"error":"known body size up to 1 MiB required"})),
+                Some(bytes) => match parity.as_mut() {
+                    Some(p) => crate::native_apps::webhook_update(p,&path["/api/webhooks/".len()..],&serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_|json!({}))),
+                    None => (503,json!({"error":"parity store unavailable"}))
+                }
+            } }
+        }
+        else if path.starts_with("/api/webhooks/") && req.method()==&Method::Delete {
+            event="webhooks";
+            if !allow_write {(403,json!({"error":"write access disabled"}))}
+            else { match parity.as_mut() { Some(p)=>crate::native_apps::webhook_delete(p,&path["/api/webhooks/".len()..]), None=>(503,json!({"error":"parity store unavailable"})) } }
+        }
         // One document, its edits, versions and history.
         else if let Some((doc_id, sub)) = doc_route(&path) {
             if sub.is_empty() && req.method()==&Method::Get {
@@ -389,6 +553,12 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             } else if sub == "versions" && req.method()==&Method::Get {
                 event="doc-versions";
                 crate::native_docs::versions(&lib, &doc_id)
+            } else if sub == "reminders" && req.method()==&Method::Post {
+                event="reminders";
+                crate::native_apps::reminders_write_blocked()
+            } else if sub.starts_with("reminders/") && (req.method()==&Method::Patch || req.method()==&Method::Delete) {
+                event="reminders";
+                crate::native_apps::reminders_write_blocked()
             } else if sub == "history" && req.method()==&Method::Get {
                 event="doc-history";
                 crate::native_docs::history(&lib, &doc_id)

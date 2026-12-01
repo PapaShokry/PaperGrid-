@@ -16,7 +16,7 @@ pub const SECRETS: [&str; 5] = ["ocrApiKey", "ai.apiKey", "vlm.apiKey", "embed.a
 const PALETTE: [&str; 8] = ["#2f6feb", "#8b5cf6", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#64748b"];
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn new_id(prefix: &str) -> String {
+pub fn new_id(prefix: &str) -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let digest = Sha256::digest(format!("{nanos}-{}-{n}", std::process::id()).as_bytes());
@@ -114,7 +114,9 @@ impl Parity {
             CREATE TABLE IF NOT EXISTS parity_registries (kind TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (kind, id));
             CREATE TABLE IF NOT EXISTS parity_fields (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS parity_views (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS parity_rules (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS parity_rules (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS parity_charts (id TEXT PRIMARY KEY, position INTEGER NOT NULL, json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS parity_webhooks (id TEXT PRIMARY KEY, json TEXT NOT NULL);")?;
         let seeded: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = 'parity_schema'", [], |r| r.get(0)).optional()?;
         if seeded.as_deref() == Some("1") { return Ok(()); }
         let tx = self.conn.unchecked_transaction()?;
@@ -253,6 +255,104 @@ impl Parity {
         tx.execute("UPDATE parity_settings SET json = ?1, revision = revision + 1 WHERE id = 1", params![settings.to_string()])?;
         tx.commit()?;
         self.settings()
+    }
+
+    // ---------- API tokens ----------
+    // The Node engine keeps automation tokens inside settings.api.tokens; so does the parity store.
+    // Only hashes are stored: the plain token is shown once at creation.
+    pub fn api_tokens(&self) -> R<Vec<Value>> {
+        let (settings, _) = self.raw_settings()?;
+        Ok(settings["api"]["tokens"].as_array().cloned().unwrap_or_default())
+    }
+
+    fn save_tokens(&mut self, tokens: Vec<Value>) -> R<()> {
+        let (mut settings, _) = self.raw_settings()?;
+        settings["api"]["tokens"] = json!(tokens);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("UPDATE parity_settings SET json = ?1, revision = revision + 1 WHERE id = 1", params![settings.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn token_create(&mut self, name: &str, scope: &str) -> R<Value> {
+        let mut bytes = [0u8; 24];
+        getrandom::getrandom(&mut bytes).map_err(|e| error(&format!("random source unavailable: {e}")))?;
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut plain = String::from("pg_");
+        for chunk in bytes.chunks(3) {
+            let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32;
+            for shift in [18, 12, 6, 0] { plain.push(B64[((n >> shift) & 63) as usize] as char); }
+        }
+        let hash = format!("{:x}", Sha256::digest(plain.as_bytes()));
+        let entry = json!({"id": new_id("tok"), "name": if name.trim().is_empty() { "Automation" } else { name.trim() }[..name.trim().len().min(60)],
+            "hash": hash, "prefix": &plain[..7], "scope": if scope == "write" { "write" } else { "read" },
+            "createdAt": crate::native_rules::now_iso(), "lastUsedAt": Value::Null});
+        let mut tokens = self.api_tokens()?;
+        tokens.push(entry.clone());
+        self.save_tokens(tokens)?;
+        Ok(json!({"token": plain, "entry": entry}))
+    }
+
+    pub fn token_delete(&mut self, id: &str) -> R<()> {
+        let tokens: Vec<Value> = self.api_tokens()?.into_iter().filter(|t| t["id"].as_str() != Some(id)).collect();
+        self.save_tokens(tokens)
+    }
+
+    // ---------- charts ----------
+    pub fn charts(&self) -> R<Vec<Value>> {
+        let mut stmt = self.conn.prepare("SELECT json FROM parity_charts ORDER BY position")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    }
+
+    pub fn chart_add(&mut self, chart: &Value) -> R<Value> {
+        let position = self.charts()?.len() as i64;
+        self.conn.execute("INSERT INTO parity_charts (id, position, json) VALUES (?1, ?2, ?3)",
+            params![chart["id"].as_str(), position, chart.to_string()])?;
+        Ok(chart.clone())
+    }
+
+    pub fn chart_update(&mut self, id: &str, patch: &Value) -> R<Option<Value>> {
+        let found = self.charts()?.into_iter().find(|c| c["id"].as_str() == Some(id));
+        let mut chart = match found { Some(c) => c, None => return Ok(None) };
+        if let Some(name) = patch["name"].as_str() { chart["name"] = json!(&name[..name.len().min(80)]); }
+        if let Some(t) = patch["type"].as_str() { chart["type"] = json!(t); }
+        if patch["spec"].is_object() { chart["spec"] = patch["spec"].clone(); }
+        chart["auto"] = json!(false);
+        self.conn.execute("UPDATE parity_charts SET json = ?2 WHERE id = ?1", params![id, chart.to_string()])?;
+        Ok(Some(chart))
+    }
+
+    pub fn chart_delete(&mut self, id: &str) -> R<()> {
+        self.conn.execute("DELETE FROM parity_charts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- webhooks ----------
+    pub fn webhooks(&self) -> R<Vec<Value>> {
+        let mut stmt = self.conn.prepare("SELECT json FROM parity_webhooks ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|raw| serde_json::from_str(&raw).ok()).collect())
+    }
+
+    pub fn webhook_add(&mut self, hook: &Value) -> R<Value> {
+        self.conn.execute("INSERT INTO parity_webhooks (id, json) VALUES (?1, ?2)", params![hook["id"].as_str(), hook.to_string()])?;
+        Ok(hook.clone())
+    }
+
+    pub fn webhook_update(&mut self, id: &str, patch: &Value) -> R<Option<Value>> {
+        let found = self.webhooks()?.into_iter().find(|h| h["id"].as_str() == Some(id));
+        let mut hook = match found { Some(h) => h, None => return Ok(None) };
+        for key in ["name", "url", "format", "secret", "events"] {
+            if let Some(v) = patch.get(key) { hook[key] = v.clone(); }
+        }
+        if let Some(active) = patch["active"].as_bool() { hook["active"] = json!(active); }
+        self.conn.execute("UPDATE parity_webhooks SET json = ?2 WHERE id = ?1", params![id, hook.to_string()])?;
+        Ok(Some(hook))
+    }
+
+    pub fn webhook_delete(&mut self, id: &str) -> R<bool> {
+        Ok(self.conn.execute("DELETE FROM parity_webhooks WHERE id = ?1", params![id])? > 0)
     }
 
     // ---------- registries ----------
