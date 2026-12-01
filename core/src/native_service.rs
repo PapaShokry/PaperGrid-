@@ -702,6 +702,20 @@ mod tests{
   assert!(root_of(&roots,dir.to_str().unwrap()).is_some(),"the root folder itself belongs to its root");
   let extended=format!("//?/{}",inner.join("sub/a.pdf").to_str().unwrap());
   assert_eq!(root_of(&roots,&extended),Some(inner.clone()),"an extended-length path resolves to the same root");
+  // The Windows 8.3 case in miniature: a path that reaches the same folder through a different
+  // spelling (here a symlinked ancestor) must still resolve to the root, even for a file that does
+  // not exist yet, because the nearest existing ancestor canonicalizes to the root's own form.
+  #[cfg(unix)]
+  {
+    let alias=dir.join("alias");
+    std::os::unix::fs::symlink(&inner,&alias).unwrap();
+    let through_alias=alias.join("sub").join("not-created-yet.pdf");
+    assert_eq!(root_of(&roots,through_alias.to_str().unwrap()),Some(inner.clone()),
+      "a differently spelled path still lands under its root");
+    let missing_dir=alias.join("no-such-folder").join("x.pdf");
+    assert!(root_of(&roots,missing_dir.to_str().unwrap()).is_some(),
+      "a missing folder under an aliased root still resolves");
+  }
   let _=std::fs::remove_dir_all(dir);
  }
 }
