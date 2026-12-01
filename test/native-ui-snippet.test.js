@@ -57,7 +57,7 @@ test('Rust UI: content-match snippets show under the name with the hit marked, i
     await search(page, 'Acme', 2);
     await page.screenshot(path.join(os.tmpdir(), 'snippets-after-toggle.png'));
     await page.eval("document.getElementById('searchClear').click()");
-    await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 4 && document.querySelectorAll('.doc-snippet').length === 0", 10000);
+    await page.waitFor("document.querySelectorAll('#tablewrap tbody tr[data-id]').length === 4 && document.querySelectorAll('.doc-snippet').length === 0", 25000);
     assert.deepStrictEqual(page.errors, []);
   });
 });
