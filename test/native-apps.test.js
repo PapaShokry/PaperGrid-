@@ -133,6 +133,16 @@ test('Native apps routes: reminders, tokens, duplicates, naming, charts and webh
     const askedAi = await (await fetch(url + '/api/naming/preview', { method: 'POST', headers, body: JSON.stringify({ ids: [live.id], template: '{title}', useAI: true }) })).json();
     assert.match(askedAi.items[0].note, /not available in the native engine/);
 
+    // Raw file and text routes.
+    const raw = await fetch(url + '/api/docs/' + live.id + '/raw?download=1', { headers });
+    assert.equal(raw.status, 200);
+    assert.equal(await raw.text(), 'identical body');
+    assert.match(raw.headers.get('content-disposition'), /^attachment; filename="/);
+    const textRoute = await fetch(url + '/api/docs/' + live.id + '/text', { headers });
+    assert.equal(textRoute.status, 200);
+    assert.match(textRoute.headers.get('content-type'), /^text\/plain/);
+    assert.equal((await fetch(url + '/api/docs/nope/raw', { headers })).status, 404);
+
     // Charts: defaults seed on first read, data computes, the AI route says no.
     const charts = await (await fetch(url + '/api/charts', { headers })).json();
     assert.equal(charts.charts.length, 6);

@@ -648,6 +648,37 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
                         None => (503,json!({"error":"parity store unavailable"}))
                     }
                 } }
+            } else if sub == "text" && req.method()==&Method::Get {
+                event="doc-text";
+                match lib.document(&doc_id) {
+                    Err(_)=>(404,json!({"error":"Document not found"})),
+                    Ok(_)=>{ content_type="text/plain; charset=utf-8".to_string(); text_body=Some(lib.read_text(&doc_id).ok().flatten().unwrap_or_default()); (200,Value::Null) }
+                }
+            } else if sub == "raw" && req.method()==&Method::Get {
+                // The source file, only when it sits inside a watched folder. Whole file, no ranges.
+                event="doc-raw";
+                match lib.document(&doc_id) {
+                    Err(_)=>(404,json!({"error":"Document not found"})),
+                    Ok(found)=>{
+                        let doc=&found["document"];
+                        let file=doc["path"].as_str().unwrap_or("").to_string();
+                        let name=doc["name"].as_str().unwrap_or("file").replace(['"','\r','\n','\\'],"_");
+                        if file.is_empty() || root_of(&watched,&file).is_none() { (404,json!({"error":"The file is not on disk"})) }
+                        else {
+                            let size=std::fs::metadata(&file).map(|m|m.len()).unwrap_or(0);
+                            if !std::path::Path::new(&file).is_file() { (404,json!({"error":"The file is not on disk"})) }
+                            else if size>256*1024*1024 { (413,json!({"error":"The file is too large to serve from the native engine"})) }
+                            else { match std::fs::read(&file) {
+                                Ok(bytes)=>{
+                                    content_type=doc["mime"].as_str().filter(|m|!m.is_empty()).unwrap_or("application/octet-stream").to_string();
+                                    if param("download")==Some("1") { disposition=Some(format!("attachment; filename=\"{name}\"")); }
+                                    bytes_body=Some(bytes); (200,Value::Null)
+                                },
+                                Err(_)=>(404,json!({"error":"The file is not on disk"}))
+                            } }
+                        }
+                    }
+                }
             } else if sub == "history" && req.method()==&Method::Get {
                 event="doc-history";
                 crate::native_docs::history(&lib, &doc_id)
