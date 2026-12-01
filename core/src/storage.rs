@@ -133,11 +133,13 @@ impl Storage {
         let count=tx.execute("DELETE FROM roots WHERE id=?1",[id])?;tx.commit()?;Ok(count>0)
     }
     pub fn scan_roots(&mut self)->R<Value>{
-        let roots=self.roots()?;let paths:Vec<PathBuf>=roots.iter().filter_map(|r|r["path"].as_str().map(PathBuf::from)).collect();
+        let roots=self.roots()?;let paths:Vec<PathBuf>=roots.iter().filter_map(|r|r["path"].as_str().map(PathBuf::from)).filter(|p|p.is_dir()).collect();
+        // Folders that are not reachable are left out of the scan, so their documents are never marked missing by it.
         if paths.is_empty(){return Ok(json!({"engine":"rust","files":0,"added":0,"updated":0,"unchanged":0,"missing":0,"sourceFilesOpened":0}));}
         let result=self.scan(&paths)?;
         let at:String=self.conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0))?;
         for mut root in roots{let id=root["id"].as_str().ok_or("root id missing")?.to_string();
+            if !root["path"].as_str().map(|p|Path::new(p).is_dir()).unwrap_or(false){continue;}
             let count:u64=self.conn.query_row("SELECT count(*) FROM live_documents WHERE json_extract(json,'$.rootId')=?1 AND COALESCE(json_extract(json,'$.missing'),0)=0",[&id],|r|r.get(0))?;
             root["fileCount"]=json!(count);root["lastScanAt"]=json!(at);self.conn.execute("UPDATE roots SET json=?2 WHERE id=?1",params![id,root.to_string()])?;
         }Ok(result)
@@ -1034,6 +1036,29 @@ mod trash_survival_tests {
         store.purge_missing().unwrap();
         let n:u64=store.conn.query_row("SELECT count(*) FROM embedding_chunks",[],|r|r.get(0)).unwrap();
         assert_eq!(n,0);
+        drop(store);fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_unreachable_saved_folder_keeps_its_documents_and_does_not_stop_scanning_the_others() {
+        let base=std::env::temp_dir().join(format!("pg-unreach-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&base).unwrap();
+        let legacy=base.join("legacy");fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("db.json"),r#"{"version":1,"documents":[]}"#).unwrap();
+        let (a,b)=(base.join("a"),base.join("b"));fs::create_dir(&a).unwrap();fs::create_dir(&b).unwrap();
+        fs::write(a.join("a.txt"),"a").unwrap();fs::write(b.join("b.txt"),"b").unwrap();
+        let mut store=Storage::open(&base.join("native"),true).unwrap();store.import(&legacy).unwrap();
+        store.add_root(&a,None).unwrap();store.add_root(&b,None).unwrap();
+        assert_eq!(store.scan_roots().unwrap()["files"],2);
+        // Folder b disappears (an unplugged drive). Its record and documents stay, and a still scans.
+        let moved=base.join("b-away");fs::rename(&b,&moved).unwrap();
+        fs::write(a.join("a2.txt"),"a2").unwrap();
+        let r=store.scan_roots().unwrap();
+        assert_eq!(r["files"],2,"only the reachable folder was scanned");
+        let docs=store.search("",0,10).unwrap();
+        let b_doc=docs["documents"].as_array().unwrap().iter().find(|d|d["document"]["name"]=="b.txt").unwrap();
+        assert_ne!(b_doc["document"]["missing"],serde_json::json!(true),"a document in an unreachable folder is not marked missing");
+        assert_eq!(store.roots().unwrap().len(),2);
         drop(store);fs::remove_dir_all(base).unwrap();
     }
 }

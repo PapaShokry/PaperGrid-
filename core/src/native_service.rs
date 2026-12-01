@@ -191,7 +191,9 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
     for root in &roots{lib.add_root(root,None)?;}
     let mut watched:Vec<std::path::PathBuf>=lib.roots()?.iter().filter_map(|r|r["path"].as_str().map(std::path::PathBuf::from)).collect();
     let mut scan_status=Value::Null;
-    for root in &watched{watcher.watch(root,RecursiveMode::Recursive)?;}
+    // A saved folder that is not there right now (an unplugged drive, a moved OneDrive folder) must not
+    // stop the service: its record stays, its documents are left alone, and it is simply not watched.
+    for root in &watched{if let Err(e)=watcher.watch(root,RecursiveMode::Recursive){eprintln!("Not watching a saved folder: {e}");}}
     if !watched.is_empty(){scan_status=lib.scan_roots()?;}
     if let Err(e)=lib.log("service-start",200){eprintln!("Operational logging unavailable: {e}");}
     let mut rejected=0u32;let mut reject_window=std::time::Instant::now();
@@ -214,7 +216,7 @@ pub fn serve(mut lib:crate::storage::Storage,port:u16,token_file:&Path,allow_wri
             let relevant=match event{Ok(e)=>!matches!(e.kind,notify::EventKind::Access(_)),Err(_)=>true};
             if relevant && pending.is_none(){pending=Some(std::time::Instant::now());}
         }
-        if !roots.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
+        if !watched.is_empty() && (pending.map(|t|t.elapsed()>=std::time::Duration::from_millis(250)).unwrap_or(false)||last_reconcile.elapsed()>=std::time::Duration::from_secs(60)){
             scan_status=match lib.scan_roots(){Ok(v)=>v,Err(_)=>json!({"error":"source enumeration failed; last committed inventory retained"})};
             let _=lib.log(if scan_status.get("error").is_some(){"scan-failed"}else{"scan"},if scan_status.get("error").is_some(){500}else{200});
             pending=None;last_reconcile=std::time::Instant::now();

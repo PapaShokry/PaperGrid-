@@ -129,7 +129,7 @@ Mounted in `native_service.rs`: `/api/backup/{download,local,local/list,restore,
 
 Backups are the Node `papergrid-backup` v2 gzip JSON: settings (secrets never included), schema, registries, rules and document metadata. Restore merges: settings key by key (never host, port, Drive, API tokens or secrets), missing fields/views/rules/labels, and document metadata only where the current value is empty, through revision-checked edits. Original files, stored version bytes and transcripts are not in a backup.
 
-Not available yet, by design and reported honestly: scheduled automatic Drive backups (manual backup, list and restore work); the remote MCP listener (settings are saved, `listening` is false with an explanation); agent-token MCP at `/api/agent/mcp` (agents use the stdio program shown in Agent access). The UI-only guard on agent routes is not enforced because the window proxy always sends the service token.
+Not available yet, by design and reported honestly: scheduled automatic Drive backups (manual backup, list and restore work); agent-token MCP at `/api/agent/mcp` (agents use the stdio program shown in Agent access). The UI-only guard on agent routes is not enforced because the window proxy always sends the service token.
 
 The debug log is `logs/papergrid.log` in the library folder: JSON lines, rotated at 5 MB with 3 older files, secret-looking keys hidden, mutating requests audited by masked path only.
 
@@ -137,3 +137,11 @@ The debug log is `logs/papergrid.log` in the library folder: JSON lines, rotated
 ### Google Drive backup (native)
 
 `core/src/native_drive.rs`. Same routes and shapes as the Node engine. Sign-in is the installed-app flow with PKCE and a loopback redirect to the service. `GET /api/drive/callback` is the only route that works without the service token: Google's redirect is a browser navigation, so its credential is a one-time 32-hex `state` from `POST /api/drive/auth-url` (10 minute life, single use, 8 pending at most, 10 bad tries a minute then 429). The Host check and the no-Origin rule still apply. The refresh token is stored in `drive-auth.json` in the library folder, protected with Windows DPAPI (other systems: plain text with 0600, test use only). It is never in settings responses, backup bundles or logs; `connected` is derived from the file. Google endpoints can be redirected with `PAPERGRID_GOOGLE_AUTH/TOKEN/API/UPLOAD`, as in the Node engine. Tests run against a mock Google server; the real Google consent flow is not CI-proven. Scope is `drive.file`.
+
+## Remote MCP (opt-in)
+
+`native_remote.rs` runs a separate listener only when agent access is on, an agent token exists and "remote" is switched on in the saved agent settings. It binds to 127.0.0.1 unless the user chose "all", checks the agent token (a separate secret from the service token, compared by SHA-256 hash and re-read on every request, so rotating or revoking it takes effect at once), refuses browser origins and foreign Host names on a loopback bind, accepts only POST to `/mcp` or `/api/agent/mcp` with a Content-Length up to 1 MiB, and rate-limits repeated bad tokens. It never opens the database: each message goes to the service's owner loop and is answered by the same read-only handler as the stdio program (`search_documents`, `get_document`, `get_status`). Calls are written to `agent-audit.jsonl` as method, tool name and status only. The listener follows the saved settings within about two seconds. It is plain HTTP, so use a VPN or an SSH tunnel.
+
+## Folders carried over from 1.7.x
+
+Import copies the old library's watched folders with their ids and labels. The service watches the saved list even when no `--root` is given. A saved folder that is not reachable at start (an unplugged drive, a moved OneDrive folder) no longer stops the service: its record and documents stay, scans skip it, and nothing in it is marked missing. Before this fix such a folder made the service exit at start. The periodic reconcile and the file-change rescan also ran only when `--root` was on the command line; they now run for the saved list.
