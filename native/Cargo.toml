@@ -1,6 +1,6 @@
 [package]
 name = "papergrid-native"
-version = "1.8.0-preview.5"
+version = "1.8.0-preview.6"
 edition = "2021"
 description = "PaperGrid native: WebView2 window over the Rust core service, no Node at runtime"
 build = "build.rs"

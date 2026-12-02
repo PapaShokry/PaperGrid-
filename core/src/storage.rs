@@ -840,6 +840,11 @@ pub fn run(args: &[String]) -> R<Value> {
         },
         "native-mcp" => { crate::native_mcp::serve(Storage::open(&arg("--data-dir")?,false)?)?; Ok(Value::Null) },
         "native-serve" => {
+            // The window keeps this process's stdin open. When the window dies for any reason the pipe closes, and the
+            // core exits, so it can never be left running as an orphan that holds the library lock.
+            if args.iter().any(|a| a=="--exit-when-stdin-closes") {
+                std::thread::spawn(|| { let mut sink=[0u8;256]; let mut i=std::io::stdin(); while matches!(std::io::Read::read(&mut i,&mut sink),Ok(n) if n>0) {} std::process::exit(0); });
+            }
             let lib=Storage::open(&arg("--data-dir")?,false)?;
             let token=arg("--token-file")?;
             let port=args.iter().position(|a|a=="--port").and_then(|i|args.get(i+1)).map(|s|s.parse::<u16>()).transpose()?.unwrap_or(0);

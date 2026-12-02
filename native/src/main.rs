@@ -95,10 +95,23 @@ fn main() {
     if let Err(e) = migrate::ensure(&exe, &legacy, &root) { fail(&root, &e); }
     diag::log(&root, "library ready");
     let roots: Vec<PathBuf> = args.iter().enumerate().filter(|(i, a)| a.as_str() == "--root" && i + 1 < args.len()).map(|(i, _)| PathBuf::from(&args[i + 1])).collect();
-    let svc = service::start(&exe, &migrate::library_dir(&root), &root, &roots).unwrap_or_else(|e| fail(&root, &e));
+    let lib = migrate::library_dir(&root);
+    let svc = match service::start(&exe, &lib, &root, &roots) {
+        Err(e) if e.contains("already owned") => {
+            // A core from an earlier window was left running and holds the library lock. No live window owns it
+            // (that was checked above), so end the orphans and try once more.
+            let n = service::kill_orphan_cores();
+            diag::log(&root, &format!("library lock held; ended {} orphaned core process(es), retrying", n));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            service::start(&exe, &lib, &root, &roots).unwrap_or_else(|e| fail(&root, &e))
+        }
+        Err(e) => fail(&root, &e),
+        Ok(s) => s,
+    };
     diag::log(&root, &format!("core service started at {}", svc.addr));
     // One window, one watcher, and the old 1.7.x app hands off to this one instead of starting a second watcher.
-    let guard = instance::Guard::acquire(&root, &legacy).unwrap_or_else(|e| fail(&root, &e));
+    let mut svc = svc;
+    let guard = match instance::Guard::acquire(&root, &legacy) { Ok(g) => g, Err(e) => { svc.stop(); fail(&root, &e) } };
     #[cfg(windows)]
     { gui::run(svc, &root, guard); }
     #[cfg(not(windows))]

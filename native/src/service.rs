@@ -31,7 +31,7 @@ pub fn extract_core(root: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-pub struct Service { pub child: Child, pub addr: String, token: String }
+pub struct Service { pub child: Child, pub addr: String, token: String, _stdin: Option<std::process::ChildStdin> }
 
 fn make_token(root: &Path) -> Result<(String, PathBuf), String> {
     let mut b = [0u8; 32];
@@ -47,14 +47,15 @@ fn make_token(root: &Path) -> Result<(String, PathBuf), String> {
 pub fn start(core: &Path, library: &Path, root: &Path, roots: &[PathBuf]) -> Result<Service, String> {
     let (token, tfile) = make_token(root)?;
     let mut cmd = Command::new(core);
-    cmd.arg("native-serve").arg("--data-dir").arg(library).arg("--token-file").arg(&tfile).arg("--port").arg("0").arg("--allow-write");
+    cmd.arg("native-serve").arg("--data-dir").arg(library).arg("--token-file").arg(&tfile).arg("--port").arg("0").arg("--allow-write").arg("--exit-when-stdin-closes");
     for r in roots { cmd.arg("--root").arg(r); }
     // The core's own error output goes to a file, so a core that dies on start can be explained.
     let errlog = root.join("native-core.log");
     if fs::metadata(&errlog).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = fs::remove_file(&errlog); }
     let stderr = match fs::OpenOptions::new().create(true).append(true).open(&errlog) { Ok(f) => Stdio::from(f), Err(_) => Stdio::null() };
-    let mut child = quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr)
+    let mut child = quiet(&mut cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr)
         .spawn().map_err(|e| format!("cannot start the core: {}", e))?;
+    let stdin = child.stdin.take();
     let out = child.stdout.take().ok_or("no core output")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -71,7 +72,7 @@ pub fn start(core: &Path, library: &Path, root: &Path, roots: &[PathBuf]) -> Res
         Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err(format!("the core exited early (antivirus blocking pgcore.exe, or another PaperGrid window open?). {}", crate::diag::tail(&errlog, 600))); }
     };
     let addr = v.get("address").and_then(|a| a.as_str()).ok_or("core gave no address")?.to_string();
-    Ok(Service { child, addr, token })
+    Ok(Service { child, addr, token, _stdin: stdin })
 }
 
 #[allow(dead_code)]
@@ -104,4 +105,26 @@ impl Service {
         while t.elapsed() < Duration::from_secs(5) { if let Ok(Some(_)) = self.child.try_wait() { return; } std::thread::sleep(Duration::from_millis(50)); }
         let _ = self.child.wait();
     }
+}
+
+/// Ends cores left running by an earlier window (named pgcore-<size>.exe, started from this app's own folder). An
+/// orphan holds the library lock, so the next start says "already owned by another process". Returns how many it ended.
+pub fn kill_orphan_cores() -> usize {
+    if !cfg!(windows) { return 0; }
+    let mut c = Command::new("tasklist");
+    c.args(["/FO", "CSV", "/NH"]);
+    let out = match quiet(&mut c).stdin(Stdio::null()).output() { Ok(o) => o, Err(_) => return 0 };
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut n = 0;
+    for line in text.lines() {
+        let mut f = line.split("\",\"");
+        let name = f.next().unwrap_or("").trim_start_matches('"').to_lowercase();
+        let pid = f.next().unwrap_or("");
+        if name.starts_with("pgcore-") && name.ends_with(".exe") && pid.chars().all(|c| c.is_ascii_digit()) && !pid.is_empty() {
+            let mut k = Command::new("taskkill");
+            k.args(["/F", "/PID", pid]);
+            if quiet(&mut k).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) { n += 1; }
+        }
+    }
+    n
 }

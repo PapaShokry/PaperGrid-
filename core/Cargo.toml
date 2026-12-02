@@ -1,6 +1,6 @@
 [package]
 name = "pgcore"
-version = "1.8.0-preview.5"
+version = "1.8.0-preview.6"
 edition = "2021"
 description = "PaperGrid core: fast scanner, on-disk index, Arabic-aware search and a stdio MCP server"
 
