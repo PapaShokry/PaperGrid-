@@ -14,7 +14,11 @@ fn reply(status: u16, ct: &str, body: Vec<u8>) -> Response<Cow<'static, [u8]>> {
     Response::builder().status(status).header("Content-Type", ct).header("Cache-Control", "no-store").body(Cow::Owned(body)).unwrap()
 }
 
-pub fn run(svc: Service, root: &Path) -> ! {
+pub fn run(svc: Service, root: &Path, guard: crate::instance::Guard) -> ! {
+    match wry::webview_version() {
+        Ok(v) => crate::diag::log(root, &format!("WebView2 runtime {}", v)),
+        Err(e) => crate::fail(root, &format!("The Microsoft Edge WebView2 runtime is missing or broken ({}). Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start PaperGrid again.", e)),
+    }
     let svc = Arc::new(std::sync::Mutex::new(svc));
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new().with_title("PaperGrid").with_inner_size(LogicalSize::new(1360.0, 860.0))
@@ -42,10 +46,16 @@ pub fn run(svc: Service, root: &Path) -> ! {
         .with_url("pg://localhost/")
         .build(&window)
         .unwrap_or_else(|e| crate::fail(root, &format!("cannot open the page (is the WebView2 runtime installed?): {}", e)));
+    crate::diag::log(root, "window open");
+    let mut guard = Some(guard);
+    let root_log = root.to_path_buf();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
             if let Ok(mut g) = svc.lock() { g.stop(); }
+            // The process exits without running destructors: release the lock and the old app's markers here.
+            drop(guard.take());
+            crate::diag::log(&root_log, "window closed");
             *control_flow = ControlFlow::Exit;
         }
     })

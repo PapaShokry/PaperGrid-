@@ -49,7 +49,11 @@ pub fn start(core: &Path, library: &Path, root: &Path, roots: &[PathBuf]) -> Res
     let mut cmd = Command::new(core);
     cmd.arg("native-serve").arg("--data-dir").arg(library).arg("--token-file").arg(&tfile).arg("--port").arg("0").arg("--allow-write");
     for r in roots { cmd.arg("--root").arg(r); }
-    let mut child = quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+    // The core's own error output goes to a file, so a core that dies on start can be explained.
+    let errlog = root.join("native-core.log");
+    if fs::metadata(&errlog).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = fs::remove_file(&errlog); }
+    let stderr = match fs::OpenOptions::new().create(true).append(true).open(&errlog) { Ok(f) => Stdio::from(f), Err(_) => Stdio::null() };
+    let mut child = quiet(&mut cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr)
         .spawn().map_err(|e| format!("cannot start the core: {}", e))?;
     let out = child.stdout.take().ok_or("no core output")?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -60,11 +64,11 @@ pub fn start(core: &Path, library: &Path, root: &Path, roots: &[PathBuf]) -> Res
     });
     let line = match rx.recv_timeout(Duration::from_secs(60)) {
         Ok(l) => l,
-        Err(_) => { let _ = child.kill(); return Err("the core did not report an address within 60 seconds".into()); }
+        Err(_) => { let _ = child.kill(); return Err(format!("the core did not report an address within 60 seconds. {}", crate::diag::tail(&errlog, 600))); }
     };
     let v: serde_json::Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
-        Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err("the core exited early (is another PaperGrid native window open?)".into()); }
+        Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err(format!("the core exited early (antivirus blocking pgcore.exe, or another PaperGrid window open?). {}", crate::diag::tail(&errlog, 600))); }
     };
     let addr = v.get("address").and_then(|a| a.as_str()).ok_or("core gave no address")?.to_string();
     Ok(Service { child, addr, token })

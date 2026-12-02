@@ -36,7 +36,7 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
 /// gone (server.json) or it is older than 5 minutes (lite.lock, the old app's own rule). Stale markers are renamed
 /// to *.stale-<time>, the only change ever made in the legacy folder, so the core's own marker check passes.
 fn check_markers(legacy: &Path) -> Result<(), String> {
-    let open = |m: &str| format!("The old PaperGrid looks open ({} exists and its process is alive). Close it, then start again. Nothing was changed.", m);
+    let open = |m: &str| format!("The old PaperGrid looks open ({} exists and its process is alive). Close it, then start again. It may be hidden in the system tray (bottom right, click the ^ arrow): right-click its icon and choose Quit, or end PaperGrid.exe in Task Manager. Nothing was changed.", m);
     for m in ["server.json", "lite.lock"] {
         let f = legacy.join(m);
         if !f.exists() { continue; }
@@ -45,7 +45,7 @@ fn check_markers(legacy: &Path) -> Result<(), String> {
         let age = fs::metadata(&f).and_then(|x| x.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
         let alive = match (m, pid) {
             ("lite.lock", _) => age < 300,
-            (_, Some(p)) => pid_alive(p),
+            (_, Some(p)) => pid_alive(p) && crate::instance::image_name(p).map(|n| n.contains("papergrid")).unwrap_or(true),
             _ => true,
         };
         if alive { return Err(open(m)); }

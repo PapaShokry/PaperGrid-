@@ -33,7 +33,7 @@ fn read_pid(file: &Path) -> Option<u32> {
 }
 
 /// Lower-case image name of a running process, when it can be read.
-fn image_name(pid: u32) -> Option<String> {
+pub(crate) fn image_name(pid: u32) -> Option<String> {
     if cfg!(windows) {
         let mut c = std::process::Command::new("tasklist");
         c.args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"]);
@@ -118,9 +118,9 @@ impl Guard {
         let server_json = legacy.join("server.json");
         let mut wrote_legacy = false;
         if legacy.is_dir() {
-            if let Some(pid) = live_owner(&server_json, false) {
+            if let Some(pid) = live_owner(&server_json, true) {
                 let _ = fs::remove_file(&root_lock);
-                return Err(format!("The old PaperGrid looks open (process {}). Close it first.", pid));
+                return Err(format!("The old PaperGrid looks open (process {}). Close it first. It may be hidden in the system tray (bottom right, click the ^ arrow): right-click its icon and choose Quit, or end PaperGrid.exe in Task Manager.", pid));
             }
         }
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
@@ -231,10 +231,11 @@ mod tests {
         let mut child = sleeper();
         let theirs = format!("{{\"pid\":{},\"port\":1}}", child.id());
         fs::write(legacy.join("server.json"), &theirs).unwrap();
-        assert!(Guard::acquire(&root, &legacy).is_err());
-        assert_eq!(fs::read_to_string(legacy.join("server.json")).unwrap(), theirs);
-        assert!(!root.join("native.lock").exists());
-        fs::remove_file(legacy.join("server.json")).unwrap();
+        // A marker whose process is not a PaperGrid is a reused pid (a crash left it): it must not block a start.
+        let g0 = Guard::acquire(&root, &legacy).unwrap();
+        drop(g0);
+        let _ = &theirs;
+        let _ = fs::remove_file(legacy.join("server.json"));
         // native.lock names a live process that is not this app: stale, not blocking.
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("native.lock"), format!("{{\"pid\":{}}}", child.id())).unwrap();

@@ -1,6 +1,7 @@
 // PaperGrid native: a WebView2 window over the embedded Rust core. No Node at runtime.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod assets;
+mod diag;
 mod instance;
 mod migrate;
 mod pick;
@@ -24,6 +25,8 @@ fn local_app_data() -> PathBuf {
 pub fn fail(root: &Path, msg: &str) -> ! {
     let _ = fs::create_dir_all(root);
     let _ = fs::write(root.join("native-error.txt"), msg);
+    diag::log(root, &format!("FAILED: {}", msg));
+    diag::show_error(&format!("{}\n\nMore detail: {}", msg, root.join("native-startup.log").display()));
     std::process::exit(1);
 }
 
@@ -62,6 +65,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let root = arg_value(&args, "--native-dir").map(PathBuf::from).unwrap_or_else(|| local_app_data().join("PaperGrid-Native"));
     let legacy = arg_value(&args, "--legacy-dir").map(PathBuf::from).unwrap_or_else(|| local_app_data().join("PaperGrid"));
+    let quiet = args.iter().any(|a| a == "--selftest" || a == "--rollback" || a == "--instance");
+    diag::init(&root, !quiet);
+    diag::log(&root, &format!("start: PaperGrid native {} exe {:?} data {}", VERSION, std::env::current_exe().ok(), root.display()));
     if let Some(msg) = instance::already_open(&root) { fail(&root, &msg); }
     if args.iter().any(|a| a == "--rollback") {
         match migrate::rollback(&root) { Ok(v) => { let _ = fs::write(root.join("native-rollback.json"), v.to_string()); return; } Err(e) => fail(&root, &e) }
@@ -85,13 +91,16 @@ fn main() {
         return;
     }
     let exe = service::extract_core(&root).unwrap_or_else(|e| fail(&root, &e));
+    diag::log(&root, &format!("core extracted: {}", exe.display()));
     if let Err(e) = migrate::ensure(&exe, &legacy, &root) { fail(&root, &e); }
+    diag::log(&root, "library ready");
     let roots: Vec<PathBuf> = args.iter().enumerate().filter(|(i, a)| a.as_str() == "--root" && i + 1 < args.len()).map(|(i, _)| PathBuf::from(&args[i + 1])).collect();
     let svc = service::start(&exe, &migrate::library_dir(&root), &root, &roots).unwrap_or_else(|e| fail(&root, &e));
+    diag::log(&root, &format!("core service started at {}", svc.addr));
     // One window, one watcher, and the old 1.7.x app hands off to this one instead of starting a second watcher.
     let guard = instance::Guard::acquire(&root, &legacy).unwrap_or_else(|e| fail(&root, &e));
     #[cfg(windows)]
-    { let _ = &guard; gui::run(svc, &root); }
+    { gui::run(svc, &root, guard); }
     #[cfg(not(windows))]
     { let _ = (&svc, &guard); fail(&root, "the window is Windows only"); }
 }
